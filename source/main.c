@@ -15,6 +15,7 @@
 #define CAM_BYTES (CAM_W * CAM_H * 2)
 // Display res
 #define TOP_W 800
+#define TOP_H 240
 
 // Average pixels so 800px isn't fucked
 static inline u16 avg565(u16 a, u16 b)
