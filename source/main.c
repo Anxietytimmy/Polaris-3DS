@@ -4,6 +4,7 @@
 // And a N3DS regular but fuck it we ball.
 
 #include <3ds.h>
+#include <citro3d.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +17,13 @@
 #define MAX_CAM_W 640
 #define MAX_CAM_H 480
 #define TOP_H 240
+#define TEX_W 1024
+#define TEX_H 512
 
 #define RGB565(r, g, b) (u16)(((r) << 11) | ((g) << 5) | (b))
+
+//You called me, so here I am
+// Render targets
 
 // Option tables
 
@@ -326,7 +332,8 @@ static void printStats(int fps, double cpuBusy, double drawMs)
            linFree / 1024, (unsigned long)mi.uordblks / 1024);
 }
 
-
+//You are home
+//You remind us of home
 // main
 
 int main(void)
