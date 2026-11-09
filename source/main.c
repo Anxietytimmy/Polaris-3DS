@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 
 // Cam maxes out at 640x480.
 //Fair warning
@@ -302,6 +303,30 @@ static bool changeSetting(Settings *s, int item, int dir)
 
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
+// Performance monitor
+static void printStats(int fps, double cpuBusy, double drawMs)
+{
+    // Ram
+    s64 appUsed = osGetMemRegionUsed(MEMREGION_APPLICATION);
+    s64 appSize = osGetMemRegionSize(MEMREGION_APPLICATION);
+    // Heap, FB usage
+    unsigned long linFree  = (unsigned long)linearSpaceFree();
+    // VRAM
+    unsigned long vramFree = (unsigned long)vramSpaceFree();
+    // In use display.
+    struct mallinfo mi = mallinfo();
+ 
+    printf("\x1b[22;1H Display: %2d fps   Draw: %5.2f ms   \n", fps, drawMs);
+    printf(" CPU (app thread): %5.1f%%           \n", cpuBusy < 0 ? 0 : cpuBusy);
+    printf(" GPU: idle (frames drawn by CPU)     \n");
+    printf(" VRAM: %4lu / 6144 KB used           \n", (6144UL * 1024 - vramFree) / 1024);
+    printf(" RAM:  %5lld / %5lld KB used         \n",
+           (long long)(appUsed / 1024), (long long)(appSize / 1024));
+    printf(" Linear free: %5lu KB  malloc: %4lu KB\n",
+           linFree / 1024, (unsigned long)mi.uordblks / 1024);
+}
+
+
 // main
 
 int main(void)
@@ -348,6 +373,9 @@ int main(void)
  
     int frames = 0, timeouts = 0;
     u64 lastFps = osGetTime();
+    u64 lastTick = svcGetSystemTick();
+    u64 idleTicks = 0, drawTicks = 0;
+
 
     while (aptMainLoop()) {
         //
@@ -370,7 +398,9 @@ int main(void)
         int portIdx = (CAMS[s.cam].port == PORT_CAM1) ? 0 : 1;
         Handle wait[2] = { errEvent[portIdx], camRecv };
         s32 which = -1;
+        u64 w0 = svcGetSystemTick();
         Result r = svcWaitSynchronizationN(&which, wait, 2, false, 300000000ULL);
+        idleTicks += svcGetSystemTick() - w0; 
 
         // timeouts only restart if nothing responds at all
         if (r != 0) {                      
@@ -404,9 +434,17 @@ int main(void)
         frames++;
         u64 now = osGetTime();
         if (now - lastFps >= 1000) {
-            printf("\x1b[22;1H Display: %2d fps  ", (int)(frames * 1000 / (now - lastFps)));
+            u64 tick = svcGetSystemTick();
+            double elapsed = (double)(tick - lastTick);
+            int fps = (int)(frames * 1000 / (now - lastFps));
+            double busy = 100.0 * (1.0 - (double)idleTicks / elapsed);
+            double drawMs = frames ? (double)drawTicks / CPU_TICKS_PER_MSEC / frames : 0.0;
+            printStats(fps, busy, drawMs);
             frames = 0;
             lastFps = now;
+            lastTick = tick;
+            idleTicks = drawTicks = 0;
+
         }
     }
 
