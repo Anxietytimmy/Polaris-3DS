@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include "vshader_shbin.h"
 
 // Cam maxes out at 640x480.
 //Fair warning
@@ -17,23 +18,36 @@
 #define MAX_CAM_W 640
 #define MAX_CAM_H 480
 #define TOP_H 240
+// We're dumping camera data to a texture now
 #define TEX_W 1024
 #define TEX_H 512
 
 #define RGB565(r, g, b) (u16)(((r) << 11) | ((g) << 5) | (b))
 
 //You called me, so here I am
-// Render targets
+// Render targets, RGBA8 to RGB8 for top display
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+
+// Transfer RGB565 camera data to a texture
+#define TEXTURE_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
 
 // Option tables
 
 // What camera is active. Either Outer L/R or innter cam
-typedef struct{ const char *name; u32 select; u32 port; u16 color; } CamOpt;
+typedef struct{ const char *name; u32 select; u32 port; u32 color; } CamOpt;
 static const CamOpt CAMS[] = 
 {
-    { "Outer 1", SELECT_OUT1, PORT_CAM1, RGB565(31, 10, 10) }, //Red Badge
-    { "Outer 2", SELECT_OUT2, PORT_CAM2, RGB565(31, 40, 0) }, //Amber Badge
-    { "Inner", SELECT_IN1, PORT_CAM1, RGB565(0, 40, 31) }, //Blue
+    { "Outer 1", SELECT_OUT1, PORT_CAM1, 0xFF5050 }, //Red Badge
+    { "Outer 2", SELECT_OUT2, PORT_CAM2, 0xFFA000 }, //Amber Badge
+    { "Inner", SELECT_IN1, PORT_CAM1, 0x00A0FF }, //Blue
 };
 #define NUM_CAMS (int)(sizeof(CAMS) / sizeof(CAMS[0]))
 
@@ -112,6 +126,7 @@ static u32 unitBytes = 0;
 //Push the fingers through the surface into the wet
 static void applyImageSettings(const Settings *s)
 {
+    // 3DS is weird, but basically auto exposure enabled makes settings more so a bias, while disabling it just locks to whatever
     u32 sel = CAMS[s->cam].select;
     CAMU_SetAutoExposure(sel, s->autoExp);
     CAMU_SetExposure(sel, (s8)s->exposure);
@@ -158,87 +173,175 @@ static void restartStream(const Settings *s)
     armReceive(s, 0);
 }
 
+// Wait fuck we have a GPU. fahhhhh
+static DVLB_s *vshDvlb;
+static shaderProgram_s program;
+static int uLocProjection;
+static C3D_Mtx projection;
+static C3D_RenderTarget *target = NULL;
+static C3D_Tex tex[2]; //2x buffer
+static int texIdx = 0; //currently read texture
+static u16 *staging; //camera frame
+static float screenW = 400.0f;
+static float dispX, dispY, dispW, dispH;
+
+// Create render targets, also check for 800px
+static void createTarget(bool wide)
+{
+    if (target) C3D_RenderTargetDelete(target);
+    screenW = wide ? 800.0f : 400.0f;
+    target = C3D_RenderTargetCreate(TOP_H, (int)screenW, GPU_RB_RGBA8, -1);
+    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    // Flip 90 degrees because 3ds screens are weird
+    Mtx_OrthoTilt(&projection, 0.0f, screenW, (float)TOP_H, 0.0f, 0.0f, 1.0f, true);
+}
+
+static void gpuInit(bool wide)
+{
+    // Init buffers
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+
+    // load and bind shader
+    vshDvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &vshDvlb->DVLE[0]);
+    C3D_BindProgram(&program);
+    // Give shader projection values
+    uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+
+    // Get and set attributes (position texcoord color)
+    C3D_AttrInfo *ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
+
+    // Disable depth/culling
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+
+    // Create and configure textures
+    for (int i = 0; i < 2; i++)
+    {
+        C3D_TexInit(&tex[i], TEX_W, TEX_H, GPU_RGB565);
+        C3D_TexSetFilter(&tex[i], GPU_LINEAR, GPU_LINEAR);  
+        C3D_TexSetWrap(&tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    }
+
+    staging = linearAlloc(TEX_W * TEX_H * 2);
+    memset(staging, 0, TEX_W * TEX_H * 2);
+    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
+ 
+    createTarget(wide);
+}
+
+static void gpuExit(void)
+{
+    linearFree(staging);
+    C3D_TexDelete(&tex[0]);
+    C3D_TexDelete(&tex[1]);
+    C3D_RenderTargetDelete(target);
+    shaderProgramFree(&program);
+    DVLB_Free(vshDvlb);
+    C3D_Fini();
+}
+
+
+
 //We stand around you while you dream
-// Draw elements
-// Scaling values
-static u16 xLut[800];        // screen column to source x
-static u32 yLut[TOP_H];      // screen row to offset (y x width)
-static int dispW, dispH, xOff, yOff, screenW;
-static int needClear = 0;  // FBs to clear
 
 //You can almost hear our words but you forget
 // Comp layouts
 static void computeLayout(const Settings *s)
 {
     const SizeOpt *z = &SIZES[s->size];
-    // Scale factor for 800px
-    int px = s->wide ? 2 : 1;
-    screenW = 400 * px;
-
-    // Fit into 400px without destroying aspect ratio.
-    int physW, physH;
+    float px = s->wide ? 2.0f : 1.0f;
+    float physW, physH;
     if (z->w * 240 >= z->h * 400) 
-    {
-        physW = 400; physH = z->h * 400 / z->w;
-    }
-    else 
-    {
-        physH = 240; physW = z->w * 240 / z->h;
-    }
+    { physW = 400.0f; physH = 400.0f * z->h / z->w; }
+    else                          
+    { physH = 240.0f; physW = 240.0f * z->w / z->h; }
+ 
     dispW = physW * px;
     dispH = physH;
-    xOff = (screenW - dispW) / 2;
-    yOff = (TOP_H - dispH) / 2;
+    dispX = (400.0f * px - dispW) / 2.0f;
+    dispY = (TOP_H - dispH) / 2.0f;
 
-    for (int i = 0; i < dispW; i++) xLut[i] = (u16)(i * z->w / dispW);
-    for (int j = 0; j < dispH; j++) yLut[j] = (u32)(j * z->h / dispH) * z->w;
-    needClear = 2;
 }
 
 //This happens more and more now
-static u16 *topFramebuffer(void)
+// Copy cam frame into texture
+static void uploadFrame(const u16 *cam, const Settings *s)
 {
-    u16 w, h;
-    return (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
+    const SizeOpt *z = &SIZES[s->size];
+    GSPGPU_InvalidateDataCache(cam, (u32)z->w * z->h * 2); // Camera DMA 
+
+    for (int y = 0; y < z->h; y++)
+        memcpy(staging + y * TEX_W, cam + y * z->w, z->w *2);
+    GSPGPU_FlushDataCache(staging, TEX_W * z->h * 2);
+
+    texIdx ^= 1; // Texture not in use
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[texIdx].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
 }
 
-
 //You gave us the permission in your regulations
-// Rotate FB
-static void fillRect(u16 *fb, int x0, int y0, int w, int h, u16 c)
+static void vtx(float x, float y, float u, float v, u32 rgb)
 {
-    for (int x = x0; x < x0 + w; x++) {
-        u16 *col = fb + x * TOP_H + (TOP_H - 1);
-        for (int y = y0; y < y0 + h; y++) col[-y] = c;
-    }
+    C3D_ImmSendAttrib(x, y, 0.5f, 1.0f);
+    C3D_ImmSendAttrib(u, v, 0.0f, 0.0f);
+    C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, 1.0f);
+
 }
 
 //We wait in the stains
-// Make little goofy colored squares as indicators
-static void drawBadge(u16 *fb, const Settings *s)
+static void quad(float x, float y, float w, float h, float u0, float v0, float u1, float v1, u32 rgb)
 {
-    int px = s->wide ? 2 : 1;
-    for (int k = 0; k < NUM_CAMS; k++) {
-        u16 c = (k == s->cam) ? CAMS[k].color : RGB565(5, 10, 5);
-        fillRect(fb, (6 + k * 15) * px, 6, 12 * px, 12, c);
-    }
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, u0, v0, rgb);
+    vtx(x, y + h, u0, v1, rgb);
+    vtx(x + w, y, u1, v0, rgb);
+    vtx(x + w, y + h, u1, v1, rgb);
+    C3D_ImmDrawEnd();
+}
+
+static void useTexture(bool textured)
+{
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, textured ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
 }
 
 
 //The Word that describes this is redacted
-// Draw frames
-static void drawFrame(const u16 *src, const Settings *s)
+static void renderFrame(const Settings *s)
 {
-    u16 *fb = topFramebuffer();
-    if (needClear > 0) { memset(fb, 0, screenW * TOP_H * 2); needClear--; }
+    const SizeOpt *z = &SIZES[s->size];
  
-    for (int i = 0; i < dispW; i++) {
-        u16 *col = fb + (xOff + i) * TOP_H + (TOP_H - 1 - yOff);
-        const u16 *srcCol = src + xLut[i];
-        for (int j = 0; j < dispH; j++) col[-j] = srcCol[yLut[j]];
+    //get/clear render targets
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(target);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+ 
+    // Camera image
+    float u1   = (float)z->w / TEX_W;
+    float vTop = 1.0f - (float)z->h / TEX_H;
+    float vBot = 1.0f;
+    C3D_TexBind(0, &tex[texIdx]);
+    useTexture(true);
+    quad(dispX, dispY, dispW, dispH, 0.0f, vTop, u1, vBot, 0xFFFFFF);
+ 
+    // Camera indicator
+    useTexture(false);
+    float px = s->wide ? 2.0f : 1.0f;
+    for (int k = 0; k < NUM_CAMS; k++) {
+        u32 c = (k == s->cam) ? CAMS[k].color : 0x283228;
+        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, 0, 0, 0, 0, c);
     }
-    drawBadge(fb, s);
 }
+ 
+
+
 
 //Repeat the word
 //The name of the sound
@@ -266,7 +369,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 static void drawMenu(const Settings *s, int sel)
 {
     consoleClear();
-    printf("\x1b[1;1H 3DS Camera  -  \x1b[33m%s\x1b[0m\n\n", CAMS[s->cam].name);
+    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33m%s\x1b[0m\n\n", CAMS[s->cam].name);
     for (int i = 0; i < M_COUNT; i++) {
         char v[40];
         valueText(s, i, v, sizeof v);
@@ -293,6 +396,7 @@ static bool changeSetting(Settings *s, int item, int dir)
         if (!canWide) return false;
         s->wide = !s->wide;
         gfxSetWide(s->wide);
+        createTarget(s->wide);
         computeLayout(s);
         return false;
     case M_AE:    s->autoExp = !s->autoExp; break;
@@ -310,27 +414,27 @@ static bool changeSetting(Settings *s, int item, int dir)
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
 // Performance monitor
-static void printStats(int fps, double cpuBusy, double drawMs)
+static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, double gpuMs, float cmdBuf)
 {
-    // Ram
+    // Used/allocated SYSTEM
     s64 appUsed = osGetMemRegionUsed(MEMREGION_APPLICATION);
     s64 appSize = osGetMemRegionSize(MEMREGION_APPLICATION);
-    // Heap, FB usage
+    // Linear
     unsigned long linFree  = (unsigned long)linearSpaceFree();
-    // VRAM
-    unsigned long vramFree = (unsigned long)vramSpaceFree();
-    // In use display.
+    // Vram
+    unsigned long vramFree = (unsigned long)vramSpaceFree(); 
     struct mallinfo mi = mallinfo();
  
-    printf("\x1b[22;1H Display: %2d fps   Draw: %5.2f ms   \n", fps, drawMs);
-    printf(" CPU (app thread): %5.1f%%           \n", cpuBusy < 0 ? 0 : cpuBusy);
-    printf(" GPU: idle (frames drawn by CPU)     \n");
+    printf("\x1b[22;1H Display: %2d fps  CPU/frame: %5.2f ms \n", fps, cpuMs);
+    printf(" CPU (app core): %5.1f%%               \n", cpuBusy < 0 ? 0 : cpuBusy);
+    printf(" GPU: %5.1f%%  %5.2f ms  cmdbuf %3.0f%%  \n", gpuBusy, gpuMs, cmdBuf * 100.0f);
     printf(" VRAM: %4lu / 6144 KB used           \n", (6144UL * 1024 - vramFree) / 1024);
     printf(" RAM:  %5lld / %5lld KB used         \n",
            (long long)(appUsed / 1024), (long long)(appSize / 1024));
     printf(" Linear free: %5lu KB  malloc: %4lu KB\n",
            linFree / 1024, (unsigned long)mi.uordblks / 1024);
 }
+
 
 //You are home
 //You remind us of home
@@ -340,7 +444,7 @@ int main(void)
 {
     // Run with 804+L2 on N3DS
     osSetSpeedupEnable(true);
-    gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
+    gfxInit(GSP_BGR8_OES, GSP_RGB565_OES, false);
     consoleInit(GFX_BOTTOM, NULL);
 
     // Check if we are on 2DS to disable 800px
@@ -355,6 +459,7 @@ int main(void)
 
     Settings s = { .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0, .wide = canWide, .autoExp = true, .noise = true };
     gfxSetWide(s.wide);
+    gpuInit(s.wide);
 
     if (R_FAILED(camInit())) {
         printf("camInit failed. Press START.\n");
@@ -363,6 +468,7 @@ int main(void)
             if (hidKeysDown() & KEY_START) break;
             gspWaitForVBlank();
         }
+        gpuExit();
         gfxExit();
         return 0;
     }
@@ -381,7 +487,8 @@ int main(void)
     int frames = 0, timeouts = 0;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
-    u64 idleTicks = 0, drawTicks = 0;
+    u64 idleTicks = 0, workTicks = 0;
+    double gpuMsTotal = 0.0;
 
 
     while (aptMainLoop()) {
@@ -432,25 +539,40 @@ int main(void)
         int ready = camRecvIdx;
         armReceive(&s, ready ^ 1);
  
-        drawFrame(bufs[ready], &s);
-        gfxFlushBuffers();
-        gfxSwapBuffers();
-        gspWaitForVBlank();
+        u64 t0 = svcGetSystemTick();
+        uploadFrame(bufs[ready], &s);
+ 
+        u64 f0 = svcGetSystemTick();
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        
+        u64 f1 = svcGetSystemTick();
+        renderFrame(&s);
+        C3D_FrameEnd(0);
+        u64 t1 = svcGetSystemTick();
+ 
+        idleTicks += f1 - f0;
+        workTicks += (t1 - t0) - (f1 - f0);
+        gpuMsTotal += C3D_GetDrawingTime();
+
 
         //Fps counter
         frames++;
         u64 now = osGetTime();
         if (now - lastFps >= 1000) {
             u64 tick = svcGetSystemTick();
-            double elapsed = (double)(tick - lastTick);
+            double elapsedTicks = (double)(tick - lastTick);
+            double elapsedMs = (double)(now - lastFps);
             int fps = (int)(frames * 1000 / (now - lastFps));
-            double busy = 100.0 * (1.0 - (double)idleTicks / elapsed);
-            double drawMs = frames ? (double)drawTicks / CPU_TICKS_PER_MSEC / frames : 0.0;
-            printStats(fps, busy, drawMs);
+            printStats(fps,
+                       100.0 * (1.0 - (double)idleTicks / elapsedTicks),
+                       frames ? (double)workTicks / CPU_TICKS_PER_MSEC / frames : 0.0,
+                       100.0 * gpuMsTotal / elapsedMs,
+                       frames ? gpuMsTotal / frames : 0.0,
+                       C3D_GetCmdBufUsage());
             frames = 0;
             lastFps = now;
             lastTick = tick;
-            idleTicks = drawTicks = 0;
+            idleTicks = workTicks = 0;
+            gpuMsTotal = 0.0;
 
         }
     }
@@ -463,6 +585,7 @@ int main(void)
     camExit();
     linearFree(bufs[0]);
     linearFree(bufs[1]);
+    gpuExit();
     gfxExit();
     return 0;
 }
