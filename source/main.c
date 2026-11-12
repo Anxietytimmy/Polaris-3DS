@@ -449,8 +449,7 @@ static void uploadFrame(const u16 *cam, C3D_Tex *dst)
 
 }
 
-static float texV(float py) { return 1.0f - (camH - py) / TEX_H; }
-
+static float texV(float py) { return py / TEX_H; }
 
 
 //You gave us the permission in your regulations
