@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <math.h>
 #include "vshader_shbin.h"
 
 // Cam maxes out at 640x480.
@@ -22,7 +23,7 @@
 #define TEX_W 1024
 #define TEX_H 512
 
-#define RGB565(r, g, b) (u16)(((r) << 11) | ((g) << 5) | (b))
+#define PI_F 3.14159265f
 
 //You called me, so here I am
 // Render targets, RGBA8 to RGB8 for top display
@@ -95,39 +96,68 @@ static const WbOpt WBS[] = {
 };
 #define NUM_WBS (int)(sizeof(WBS) / sizeof(WBS[0]))
 
+// View modes, for extended vs single camera
+enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, NUM_MODES };
+static const char *MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
+
+// Distance from subject
+typedef struct { const char *name; float mm; } DistOpt;
+static const DistOpt DISTS[] = {
+    { "0.3 m", 300.0f }, { "0.5 m", 500.0f }, { "1 m", 1000.0f },
+    { "2 m", 2000.0f },  { "5 m", 5000.0f },  { "10 m", 10000.0f },
+};
+
+#define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
+
+static const char *CAL_NAMES[3] = { "Off", "On", "Inverted" };
+
+
 //White pears but yellow and red in the eye
 // Settings
 typedef struct {
-    int  cam, size, rate, wb;
+    int  mode, cam, size, rate, wb;
     int  exposure; 
-    bool wide, autoExp, noise;
+    int  dist, fineX, calMode;
+    bool wide, autoExp, noise, swapLR;
 } Settings;
 
 //THrough a mirror, inverted is made right
 // Menu items
-enum { M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_COUNT };
+enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_COUNT };
 static const char *MENU_LABELS[M_COUNT] = {
-    "Camera", "Resolution", "Top screen", "Auto exposure",
+    "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
+    "Distance", "Fine X", "Calibration", "Left Camera"
 };
+
 
 static bool canWide = true;
 static int wrap(int v, int n) { return ((v % n) + n) % n; }
+static bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
+
 
 //Leave your insides by the door
 // Camera memmory allocation
 // Errors for outer cameras
 static Handle errEvent[2];
-static Handle camRecv = 0; // Frame recieved events
-static int camRecvIdx = 0; // Buffer which pending frame is written to
-static u16 *bufs[2]; // Number of buffers
+static Handle camRecv[2] = {0, 0}; // Frame recieved events
+static int camRecvIdx[2]; // Buffer which pending frame is written to
+static int readyIdx[2];
+static bool fresh[2];
+static u16 *bufs[2][2]; // Number of buffers
 static u32 unitBytes = 0;
+
+static u32 portMask(int p) { return p == 0 ? PORT_CAM1 : PORT_CAM2; }
+static int singlePort(const Settings *s) { return CAMS[s->cam].port == PORT_CAM1 ? 0 : 1; }
+static u32 activeSelect(const Settings *s) { return isDual(s) ? SELECT_OUT1_OUT2 : CAMS[s->cam].select; }
+static u32 activePorts(const Settings *s) { return isDual(s) ? PORT_BOTH : CAMS[s->cam].port; }
+
 
 //Push the fingers through the surface into the wet
 static void applyImageSettings(const Settings *s)
 {
     // 3DS is weird, but basically auto exposure enabled makes settings more so a bias, while disabling it just locks to whatever
-    u32 sel = CAMS[s->cam].select;
+    u32 sel = activeSelect(s);
     CAMU_SetAutoExposure(sel, s->autoExp);
     CAMU_SetExposure(sel, (s8)s->exposure);
     CAMU_SetWhiteBalance(sel, WBS[s->wb].wb);
@@ -137,40 +167,64 @@ static void applyImageSettings(const Settings *s)
 
 static void cancelReceive(void)
 {
-    if (camRecv) { svcCloseHandle(camRecv); camRecv = 0; }
+    for (int p = 0; p < 2; p++)
+        if (camRecv[p]) {svcCloseHandle(camRecv[p]); camRecv[p] = 0; }
 }
 
 //You've always been the new you
-static void armReceive(const Settings *s, int idx)
+static void armReceive(const Settings *s, int p, int idx)
 {
     const SizeOpt *z = &SIZES[s->size];
-    CAMU_SetReceiving(&camRecv, bufs[idx], CAMS[s->cam].port, (u32)z->w * z->h * 2, (s16)unitBytes);
-    camRecvIdx = idx;
+    CAMU_SetReceiving(&camRecv[p], bufs[p][idx], portMask(p), (u32)z->w * z->h * 2, (s16)unitBytes);
+    camRecvIdx[p] = idx;
 }
 
 //You want this to be true
 // Call whenever any RES/FPS change occurs to reconfigure cameras
 static void restartStream(const Settings *s)
 {
-    const CamOpt *c = &CAMS[s->cam];
     const SizeOpt *z = &SIZES[s->size];
+    u32 sel = activeSelect(s), ports = activePorts(s);
 
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);
- 
-    CAMU_SetSize(c->select, z->size, CONTEXT_A);
-    CAMU_SetOutputFormat(c->select, OUTPUT_RGB_565, CONTEXT_A);
-    CAMU_SetFrameRate(c->select, RATES[s->rate].fr);
-    CAMU_SetTrimming(c->port, false);
+
+    CAMU_SetSize(sel, z->size, CONTEXT_A);
+    CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
+    CAMU_SetFrameRate(sel, RATES[s->rate].fr);
+    CAMU_SetTrimming(ports, false);
     CAMU_GetMaxBytes(&unitBytes, z->w, z->h);
-    CAMU_SetTransferBytes(c->port, unitBytes, z->w, z->h);
+    CAMU_SetTransferBytes(ports, unitBytes, z->w, z->h);
  
-    CAMU_Activate(c->select);
+    CAMU_Activate(sel);
+    // If using both cameras, then capture both 
+    if (isDual(s)) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
-    CAMU_ClearBuffer(c->port);
-    CAMU_StartCapture(c->port);
-    armReceive(s, 0);
+    CAMU_ClearBuffer(ports);
+    CAMU_StartCapture(ports);
+
+    fresh[0] = fresh[1] = false;
+    if (isDual(s)) { armReceive(s, 0, 0); armReceive(s, 1, 0); }
+    else 
+    armReceive(s, singlePort(s), 0);
+
+
+}
+
+// Calibration data, any bullshit can be adjusted manually
+static CAMU_StereoCameraCalibrationData cal;
+static bool calOk = false;
+static float baselineMm = 35.0f; // Base distance between outer cameras
+static float hfovDeg = 60.0f; // Horizontal FOV
+
+static void loadCalibration(void)
+{
+    memset(&cal, 0, sizeof cal);
+    calOk = R_SUCCEEDED(CAMU_GetStereoCameraCalibrationData(&cal)) && cal.imageWidth > 0;
+    if (!calOk) return;
+    if (cal.distanceCameras > 20.0f && cal.distanceCameras < 60.0f) baselineMm = cal.distanceCameras;
+    if (cal.angleOfViewLeft > 30.0f && cal.angleOfViewLeft < 90.0f) hfovDeg = cal.angleOfViewLeft;
 }
 
 // Wait fuck we have a GPU. fahhhhh
@@ -179,11 +233,11 @@ static shaderProgram_s program;
 static int uLocProjection;
 static C3D_Mtx projection;
 static C3D_RenderTarget *target = NULL;
-static C3D_Tex tex[2]; //2x buffer
-static int texIdx = 0; //currently read texture
+static C3D_Tex tex[2][2]; //2x buffer [set][eye]
+static int texSet = 0; // Set in use by frame
 static u16 *staging; //camera frame
 static float screenW = 400.0f;
-static float dispX, dispY, dispW, dispH;
+
 
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
@@ -219,14 +273,18 @@ static void gpuInit(bool wide)
     // Disable depth/culling
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_CullFace(GPU_CULL_NONE);
+    // Alpha blend dual mode textures
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+
 
     // Create and configure textures
     for (int i = 0; i < 2; i++)
-    {
-        C3D_TexInit(&tex[i], TEX_W, TEX_H, GPU_RGB565);
-        C3D_TexSetFilter(&tex[i], GPU_LINEAR, GPU_LINEAR);  
-        C3D_TexSetWrap(&tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    }
+        for(int e = 0; e < 2; e++)
+        {
+            C3D_TexInit(&tex[i][e], TEX_W, TEX_H, GPU_RGB565);
+            C3D_TexSetFilter(&tex[i][e], GPU_LINEAR, GPU_LINEAR);  
+            C3D_TexSetWrap(&tex[i][e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        }
 
     staging = linearAlloc(TEX_W * TEX_H * 2);
     memset(staging, 0, TEX_W * TEX_H * 2);
@@ -238,8 +296,9 @@ static void gpuInit(bool wide)
 static void gpuExit(void)
 {
     linearFree(staging);
-    C3D_TexDelete(&tex[0]);
-    C3D_TexDelete(&tex[1]);
+    for (int i = 0; i < 2; i++)
+        for(int e = 0; e < 2; e++)
+            C3D_TexDelete(&tex[i][e]);
     C3D_RenderTargetDelete(target);
     shaderProgramFree(&program);
     DVLB_Free(vshDvlb);
@@ -250,96 +309,230 @@ static void gpuExit(void)
 
 //We stand around you while you dream
 
+// Geomentry
+// To blend both of the images together.
+// The canvas contains the left camera data while the right gets transformed onto it.
+// The distance is configurable for now although I might just lock it to a given value.
+// Where x^1 = a*x + b*y + tx, y^1 = c*x + d*y + ty
+typedef struct { float a, b, c, d, tx, ty; } Affine;
+static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
+static Affine rightXf = { 1, 0, 0, 1, 0, 0 };
+
+static float camW = 640.0f, camH = 480.0f;
+static float canvasX0 = 0.0f, canvasX1 = 640.0f;   // Horizontal extension
+static float originX, originY, kx, ky;             // Texture -> display
+static float dispW, dispH;
+static float extPct = 0.0f;     // Extra width
+
+static void applyXf(const Affine *m, float x, float y, float *ox, float *oy)
+{
+    *ox = m->a * x + m->b * y + m->tx;
+    *oy = m->c * x + m->d * y + m->ty;
+}
+
+// Given pixel shift between the cameras at a given distance
+static float parallaxPx(float distMm)
+{
+    float f = (camW * 0.5f) / tanf(hfovDeg * 0.5f * PI_F / 180.0f);   // focal length in pixels
+    return f * baselineMm / distMm;
+}
+
+static void computeRightTransform(const Settings *s)
+{
+    float sc = 1.0f, rot = 0.0f, ty = 0.0f;
+    if (calOk && s->calMode != 0) {
+        float sign = (s->calMode == 2) ? -1.0f : 1.0f;
+        float ratio = camW / (float)cal.imageWidth;        // calibration set at imagewidth
+        if (cal.scale > 0.8f && cal.scale < 1.25f)
+            sc = (sign > 0) ? cal.scale : 1.0f / cal.scale;
+        rot = sign * cal.rotationZ * PI_F / 180.0f;
+        ty = sign * cal.translationY * ratio;
+    }
+    // The horizontal placement instead gets set from the distance.
+    float tx = parallaxPx(DISTS[s->dist].mm) + (float)s->fineX;
+ 
+    float cs = sc * cosf(rot), sn = sc * sinf(rot);
+    float cx = camW * 0.5f, cy = camH * 0.5f;
+    rightXf.a = cs;  rightXf.b = -sn;
+    rightXf.c = sn;  rightXf.d = cs;
+    // rotate/scale about the image centre, then shift
+    rightXf.tx = cx - (cs * cx - sn * cy) + tx;
+    rightXf.ty = cy - (sn * cx + cs * cy) + ty;
+}
+
+
+
+
+
 //You can almost hear our words but you forget
 // Comp layouts
 static void computeLayout(const Settings *s)
 {
     const SizeOpt *z = &SIZES[s->size];
+    camW = z->w;
+    camH = z->h;
+    computeRightTransform(s);
+ 
+    canvasX0 = 0.0f;
+    canvasX1 = camW;
+    if (s->mode == MODE_DUAL) {
+        // Set the Right edge of the right image to minimize gaps
+        float xTop, xBot, yTmp;
+        applyXf(&rightXf, camW, 0.0f, &xTop, &yTmp);
+        applyXf(&rightXf, camW, camH, &xBot, &yTmp);
+        float rightEdge = fminf(xTop, xBot);
+        if (rightEdge > canvasX1) canvasX1 = rightEdge;
+    }
+    float cw = canvasX1 - canvasX0, ch = camH;
+    extPct = (cw - camW) / camW * 100.0f;
+
+    // Allow for displaying in both modes without fuckery
     float px = s->wide ? 2.0f : 1.0f;
     float physW, physH;
-    if (z->w * 240 >= z->h * 400) 
-    { physW = 400.0f; physH = 400.0f * z->h / z->w; }
-    else                          
-    { physH = 240.0f; physW = 240.0f * z->w / z->h; }
+    if (cw * 240.0f >= ch * 400.0f) { physW = 400.0f; physH = 400.0f * ch / cw; }
+    else { physH = 240.0f; physW = 240.0f * cw / ch; }
  
+    ky = physH / ch;
+    kx = ky * px;
     dispW = physW * px;
     dispH = physH;
-    dispX = (400.0f * px - dispW) / 2.0f;
-    dispY = (TOP_H - dispH) / 2.0f;
+    originX = (400.0f * px - dispW) / 2.0f;
+    originY = (TOP_H - dispH) / 2.0f;
 
 }
 
 //This happens more and more now
 // Copy cam frame into texture
-static void uploadFrame(const u16 *cam, const Settings *s)
+static void uploadFrame(const u16 *cam, C3D_Tex *dst)
 {
-    const SizeOpt *z = &SIZES[s->size];
-    GSPGPU_InvalidateDataCache(cam, (u32)z->w * z->h * 2); // Camera DMA 
-
-    for (int y = 0; y < z->h; y++)
-        memcpy(staging + y * TEX_W, cam + y * z->w, z->w *2);
-    GSPGPU_FlushDataCache(staging, TEX_W * z->h * 2);
-
-    texIdx ^= 1; // Texture not in use
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[texIdx].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    int w = (int)camW, h = (int)camH;
+    GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
+ 
+    for (int y = 0; y < h; y++)
+        memcpy(staging + y * TEX_W, cam + y * w, w * 2);
+    GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
+ 
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
 }
 
+static float texV(float py) { return 1.0f - (camH - py) / TEX_H; }
+
+
+
 //You gave us the permission in your regulations
-static void vtx(float x, float y, float u, float v, u32 rgb)
+static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
 {
     C3D_ImmSendAttrib(x, y, 0.5f, 1.0f);
     C3D_ImmSendAttrib(u, v, 0.0f, 0.0f);
-    C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, 1.0f);
-
+    C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, alpha);
 }
+
 
 //We wait in the stains
-static void quad(float x, float y, float w, float h, float u0, float v0, float u1, float v1, u32 rgb)
+// m8 its a fockin rectangle now
+static void quad(float x, float y, float w, float h, u32 rgb)
 {
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, u0, v0, rgb);
-    vtx(x, y + h, u0, v1, rgb);
-    vtx(x + w, y, u1, v0, rgb);
-    vtx(x + w, y + h, u1, v1, rgb);
+    vtx(x, y, 0, 0, rgb, 1.0f);
+    vtx(x, y + h, 0, 0, rgb, 1.0f);
+    vtx(x + w, y, 0, 0, rgb, 1.0f);
+    vtx(x + w, y + h, 0, 0, rgb, 1.0f);
     C3D_ImmDrawEnd();
 }
+
+// Follow you into the dark
+// Follow you into the dark dark dark dark
+
+// Draw a vertial strip of the camera image based on its location
+static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
+{
+    const float pu[4] = { ua, ua, ub, ub };
+    const float pv[4] = { 0.0f, camH, 0.0f, camH };
+    const float pa[4] = { aL, aL, aR, aR };
+ 
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    for (int i = 0; i < 4; i++) {
+        float cx, cy;
+        applyXf(m, pu[i], pv[i], &cx, &cy);
+        float sx = originX + (cx - canvasX0) * kx;
+        float sy = originY + cy * ky;
+        vtx(sx, sy, pu[i] / TEX_W, texV(pv[i]), 0xFFFFFF, pa[i]);
+    }
+    C3D_ImmDrawEnd();
+}
+
 
 static void useTexture(bool textured)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, textured ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0, 0);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    if (textured) {
+        // Color comes from the camera data while alpha from vertex
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    } else {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    }
 }
+
 
 
 //The Word that describes this is redacted
 static void renderFrame(const Settings *s)
 {
-    const SizeOpt *z = &SIZES[s->size];
- 
     //get/clear render targets
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
     C3D_FrameDrawOn(target);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
  
-    // Camera image
-    float u1   = (float)z->w / TEX_W;
-    float vTop = 1.0f - (float)z->h / TEX_H;
-    float vBot = 1.0f;
-    C3D_TexBind(0, &tex[texIdx]);
     useTexture(true);
-    quad(dispX, dispY, dispW, dispH, 0.0f, vTop, u1, vBot, 0xFFFFFF);
  
-    // Camera indicator
+    // Use the left camera as a reference
+    C3D_TexBind(0, &tex[texSet][0]);
+    imageStrip(&IDENTITY, 0.0f, camW, 1.0f, 1.0f);
+ 
+    if (s->mode == MODE_ALIGN) {
+        // Offset R image by 50%, depends on calibration if seems are there or not
+        C3D_TexBind(0, &tex[texSet][1]);
+        imageStrip(&rightXf, 0.0f, camW, 0.5f, 0.5f);
+    }
+    else if (s->mode == MODE_DUAL) {
+        // Here the right image instead extends the left camera's
+        // We find where the edge of the left camera is, and then overlay the corresponding data in the blanks to extend it
+        float seamU = (camW - rightXf.tx - rightXf.b * camH * 0.5f) / rightXf.a;
+        float feather = 24.0f * camW / 640.0f;
+        if (seamU < camW) {
+            if (seamU < 0.0f) seamU = 0.0f;
+            float fadeStart = seamU - feather < 0.0f ? 0.0f : seamU - feather;
+            C3D_TexBind(0, &tex[texSet][1]);
+            if (seamU > fadeStart) imageStrip(&rightXf, fadeStart, seamU, 0.0f, 1.0f);
+            imageStrip(&rightXf, seamU, camW, 1.0f, 1.0f);
+        }
+    }
+ 
     useTexture(false);
+ 
+    // Anything outside our region gets masked
+    float right = originX + dispW;
+    if (originY > 0.0f) {
+        quad(0, 0, screenW, originY, 0x000000);
+        quad(0, originY + dispH, screenW, TOP_H - originY - dispH, 0x000000);
+    }
+    if (originX > 0.0f) quad(0, 0, originX, TOP_H, 0x000000);
+    if (right < screenW) quad(right, 0, screenW - right, TOP_H, 0x000000);
+ 
+    // Set camera indicator when both cameras are set.
     float px = s->wide ? 2.0f : 1.0f;
     for (int k = 0; k < NUM_CAMS; k++) {
-        u32 c = (k == s->cam) ? CAMS[k].color : 0x283228;
-        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, 0, 0, 0, 0, c);
+        bool lit = isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
+        u32 c = lit ? CAMS[k].color : 0x283228;
+        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
     }
 }
- 
+
 
 
 
@@ -350,26 +543,65 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 {
     switch (item) 
     {
+    case M_MODE: snprintf(out, n, "%s", MODE_NAMES[s->mode]); break;
     case M_CAM:  snprintf(out, n, "%s", CAMS[s->cam].name); break;
     case M_SIZE:  snprintf(out, n, "%s", SIZES[s->size].name); break;
     case M_WIDE:  snprintf(out, n, "%s", s->wide ? "800px (wide)" : "400px");
 
-    if (!canWide) snprintf(out, n, "400px (800px does not work on 2DS)"); break;
+    if (!canWide) snprintf(out, n, "400px (800px does not work on 2DS)");
+    break;
 
     case M_AE:  snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
     case M_EXP:  snprintf(out, n, "%+d", s->exposure); break;
     case M_WB:  snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE:  snprintf(out, n, "%s", RATES[s->rate].name); break;
     case M_NOISE:  snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
+    case M_DIST:  snprintf(out, n, "%s", DISTS[s->dist].name); break;
+    case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
+    case M_CAL:   snprintf(out, n, "%s", calOk ? CAL_NAMES[s->calMode] : "No data"); break;
+    case M_SWAP:  snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
+
     }
 }
+
+static void printDualInfo(const Settings *s)
+{
+    printf("\x1b[19;1H Base %.1fmm  FOV %.0f deg  shift %.0fpx   \n",
+           baselineMm, hfovDeg, parallaxPx(DISTS[s->dist].mm) + s->fineX);
+    printf(" Wider than one camera by: %.1f%%       \n", s->mode == MODE_DUAL ? extPct : 0.0f);
+}
+
+// display calibration data
+static void drawCalibration(void)
+{
+    consoleClear();
+    printf("\x1b[1;1H Stereo calibration (raw)\n\n");
+    if (!calOk) { printf(" Not available on this console.\n"); }
+    else {
+        printf(" validRotXY     %u\n",   cal.isValidRotationXY);
+        printf(" scale          %.5f\n", cal.scale);
+        printf(" rotationZ      %.4f\n", cal.rotationZ);
+        printf(" translationX   %.3f\n", cal.translationX);
+        printf(" translationY   %.3f\n", cal.translationY);
+        printf(" rotationX      %.4f\n", cal.rotationX);
+        printf(" rotationY      %.4f\n", cal.rotationY);
+        printf(" angleOfViewR   %.3f\n", cal.angleOfViewRight);
+        printf(" angleOfViewL   %.3f\n", cal.angleOfViewLeft);
+        printf(" distToChart    %.3f\n", cal.distanceToChart);
+        printf(" distCameras    %.3f\n", cal.distanceCameras);
+        printf(" image size     %d x %d\n", cal.imageWidth, cal.imageHeight);
+    }
+    printf("\n SELECT: back to menu\n");
+}
+
+
 
 //It resonates in your house
 // Draw the actual menu
 static void drawMenu(const Settings *s, int sel)
 {
     consoleClear();
-    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33m%s\x1b[0m\n\n", CAMS[s->cam].name);
+    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33m%s\x1b[0m\n\n", MODE_NAMES[s->mode]);
     for (int i = 0; i < M_COUNT; i++) {
         char v[40];
         valueText(s, i, v, sizeof v);
@@ -377,7 +609,9 @@ static void drawMenu(const Settings *s, int sel)
     }
     printf("\n Up/Down: select   Left/Right: change\n");
     printf(" Y: next camera    X: 400/800px\n");
-    printf(" START: quit\n\n");
+    printf(" START: quit       SELECT: cal data\n");
+    printDualInfo(s);
+
 }
 
 //After the song, time for applause
@@ -385,20 +619,34 @@ static void drawMenu(const Settings *s, int sel)
 static bool changeSetting(Settings *s, int item, int dir)
 {
     switch (item) {
-    case M_CAM:   s->cam  = wrap(s->cam + dir, NUM_CAMS);   
+    case M_MODE:  s->mode = wrap(s->mode + dir, NUM_MODES);
+    computeLayout(s);
     return true;
-    case M_SIZE:  s->size = wrap(s->size + dir, NUM_SIZES); 
-    computeLayout(s); 
+    case M_CAM:   s->cam  = wrap(s->cam + dir, NUM_CAMS);
+    s->mode = MODE_SINGLE;   
+    computeLayout(s);
     return true;
-    case M_RATE:  s->rate = wrap(s->rate + dir, NUM_RATES); 
+    case M_SIZE:  s->size = wrap(s->size + dir, NUM_SIZES);
+    computeLayout(s);
+    return true;
+    case M_RATE:  s->rate = wrap(s->rate + dir, NUM_RATES);
     return true;
     case M_WIDE:
         if (!canWide) return false;
         s->wide = !s->wide;
         gfxSetWide(s->wide);
-        createTarget(s->wide);
+        createTarget(s->wide);   // Make sure render targets fit the given mode
         computeLayout(s);
         return false;
+    // Do not restart in dual mode
+    case M_DIST:  s->dist = wrap(s->dist + dir, NUM_DISTS); computeLayout(s); return false;
+    case M_FINEX: s->fineX += dir * 2;
+                  if (s->fineX < -100) s->fineX = -100;
+                  if (s->fineX >  100) s->fineX =  100;
+                  computeLayout(s); return false;
+    case M_CAL:   s->calMode = wrap(s->calMode + dir, 3); computeLayout(s); return false;
+    case M_SWAP:  s->swapLR = !s->swapLR; return false;
+ 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
                   if (s->exposure < -5) s->exposure = -5;
@@ -407,9 +655,10 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_WB:    s->wb = wrap(s->wb + dir, NUM_WBS); break;
     case M_NOISE: s->noise = !s->noise; break;
     }
-    applyImageSettings(s); 
+    applyImageSettings(s);
     return false;
 }
+
 
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
@@ -457,7 +706,10 @@ int main(void)
     cfguExit();
     canWide = (model != CFG_MODEL_2DS);
 
-    Settings s = { .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0, .wide = canWide, .autoExp = true, .noise = true };
+     Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
+                .dist = 2, .fineX = 0, .calMode = 1,
+                .wide = canWide, .autoExp = true, .noise = true, .swapLR = false };
+
     gfxSetWide(s.wide);
     gpuInit(s.wide);
 
@@ -473,15 +725,19 @@ int main(void)
         return 0;
     }
 
-    bufs[0] = linearAlloc(MAX_CAM_W * MAX_CAM_H * 2);
-    bufs[1] = linearAlloc(MAX_CAM_W * MAX_CAM_H * 2);
+    loadCalibration();
+ 
+    for (int p = 0; p < 2; p++)
+        for (int b = 0; b < 2; b++)
+            bufs[p][b] = linearAlloc(MAX_CAM_W * MAX_CAM_H * 2);
     CAMU_GetBufferErrorInterruptEvent(&errEvent[0], PORT_CAM1);
     CAMU_GetBufferErrorInterruptEvent(&errEvent[1], PORT_CAM2);
- 
+
     computeLayout(&s);
     restartStream(&s);
  
     int menuSel = 0;
+    bool showCal = false;
     drawMenu(&s, menuSel);
  
     int frames = 0, timeouts = 0;
@@ -498,26 +754,40 @@ int main(void)
         if (kDown & KEY_START) break;
  
         bool redraw = false, restart = false;
+        if (kDown & KEY_SELECT) { showCal = !showCal; redraw = true; }
+        if (!showCal){
         if (kDown & KEY_DUP)    { menuSel = wrap(menuSel - 1, M_COUNT); redraw = true; }
         if (kDown & KEY_DDOWN)  { menuSel = wrap(menuSel + 1, M_COUNT); redraw = true; }
         if (kDown & KEY_DLEFT)  { restart |= changeSetting(&s, menuSel, -1); redraw = true; }
         if (kDown & KEY_DRIGHT) { restart |= changeSetting(&s, menuSel, +1); redraw = true; }
         if (kDown & KEY_Y)      { restart |= changeSetting(&s, M_CAM, +1);   redraw = true; }
         if (kDown & KEY_X)      { restart |= changeSetting(&s, M_WIDE, +1);  redraw = true; }
+        }
         if (restart) restartStream(&s);
-        if (redraw)  drawMenu(&s, menuSel);
+        if (redraw)  { if (showCal) drawCalibration(); else drawMenu(&s, menuSel); }
 
 
-        // wait for a frame or a buffer error
-        int portIdx = (CAMS[s.cam].port == PORT_CAM1) ? 0 : 1;
-        Handle wait[2] = { errEvent[portIdx], camRecv };
+        // wait for a frame or a buffer error on whichever ports are running
+        Handle wait[4];
+        int kind[4], port[4], n = 0;   // 0 if error, 1 otherwise
+        if (isDual(&s)) {
+            for (int p = 0; p < 2; p++) { wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++; }
+            for (int p = 0; p < 2; p++) { wait[n] = camRecv[p]; kind[n] = 1; port[n] = p; n++; }
+        } else {
+            int p = singlePort(&s);
+            wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++;
+            wait[n] = camRecv[p]; kind[n] = 1; port[n] = p; n++;
+        }
         s32 which = -1;
         u64 w0 = svcGetSystemTick();
-        Result r = svcWaitSynchronizationN(&which, wait, 2, false, 300000000ULL);
-        idleTicks += svcGetSystemTick() - w0; 
+        Result r = svcWaitSynchronizationN(&which, wait, n, false, 300000000ULL);
+        idleTicks += svcGetSystemTick() - w0;
+
+
 
         // timeouts only restart if nothing responds at all
-        if (r != 0) {                      
+        // Reject out of range values
+        if (r != 0 || which < 0 || which >= n) {                      
             if (++timeouts > 3) {          
                 restartStream(&s);
                 timeouts = 0;
@@ -528,22 +798,35 @@ int main(void)
  
         // buffer errors force a restart/recalibration
         if (which == 0) {                
-            svcClearEvent(errEvent[portIdx]);
+            svcClearEvent(errEvent[port[which]]);
             restartStream(&s);
             continue;
         }
    
-        // Frame ready
-        svcCloseHandle(camRecv);
-        camRecv = 0;
-        int ready = camRecvIdx;
-        armReceive(&s, ready ^ 1);
+        // Once a frame gets here, load into another buffer
+        int p = port[which];
+        svcCloseHandle(camRecv[p]);
+        camRecv[p] = 0;
+        readyIdx[p] = camRecvIdx[p];
+        fresh[p] = true;
+        armReceive(&s, p, readyIdx[p] ^ 1);
+ 
+        // Wait for another frame in dual mode
+        if (isDual(&s) ? !(fresh[0] && fresh[1]) : !fresh[p]) continue;
+        fresh[0] = fresh[1] = false;
  
         u64 t0 = svcGetSystemTick();
-        uploadFrame(bufs[ready], &s);
+        texSet ^= 1;   // write whatever texture is not in use
+        if (isDual(&s)) {
+            int l = s.swapLR ? 1 : 0;   // Set which camera is Left
+            uploadFrame(bufs[l][readyIdx[l]],         &tex[texSet][0]);
+            uploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], &tex[texSet][1]);
+        } else {
+            uploadFrame(bufs[p][readyIdx[p]], &tex[texSet][0]);
+        }
  
         u64 f0 = svcGetSystemTick();
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         u64 f1 = svcGetSystemTick();
         renderFrame(&s);
         C3D_FrameEnd(0);
@@ -583,8 +866,9 @@ int main(void)
     svcCloseHandle(errEvent[0]);
     svcCloseHandle(errEvent[1]);
     camExit();
-    linearFree(bufs[0]);
-    linearFree(bufs[1]);
+    for (int p = 0; p < 2; p++)
+        for (int b = 0; b < 2; b++)
+            linearFree(bufs[p][b]);
     gpuExit();
     gfxExit();
     return 0;
