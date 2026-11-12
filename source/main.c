@@ -212,11 +212,24 @@ static void restartStream(const Settings *s)
 
 }
 
+// oi m8
+// this kind of ran like ass on o3ds
+// If an error occurs only buffer on one port instead of reconfiguring everything
+static void recoverPort(const Settings *s, int p)
+{
+    if (camRecv[p]) { svcCloseHandle(camRecv[p]); camRecv[p] = 0; }
+    fresh[p] = false;
+    CAMU_ClearBuffer(portMask(p));
+    CAMU_StartCapture(portMask(p));
+    armReceive(s, p, readyIdx[p] ^ 1); // dont overwrite currently drawn frame
+}
+
 // Calibration data, any bullshit can be adjusted manually
 static CAMU_StereoCameraCalibrationData cal;
 static bool calOk = false;
 static float baselineMm = 35.0f; // Base distance between outer cameras
-static float hfovDeg = 60.0f; // Horizontal FOV
+static float aovDeg = 65.0f; // Diagonal FOV
+static float calFocalPx = 0.0f; // Focal length in pixels 
 
 static void loadCalibration(void)
 {
@@ -224,7 +237,9 @@ static void loadCalibration(void)
     calOk = R_SUCCEEDED(CAMU_GetStereoCameraCalibrationData(&cal)) && cal.imageWidth > 0;
     if (!calOk) return;
     if (cal.distanceCameras > 20.0f && cal.distanceCameras < 60.0f) baselineMm = cal.distanceCameras;
-    if (cal.angleOfViewLeft > 30.0f && cal.angleOfViewLeft < 90.0f) hfovDeg = cal.angleOfViewLeft;
+    if (cal.angleOfViewLeft > 30.0f && cal.angleOfViewLeft < 90.0f) aovDeg = cal.angleOfViewLeft;
+    // Calculate focal lenghts
+    if (cal.distanceToChart > 50.0f && fabsf(cal.translationX) > 1.0f) calFocalPx = fabsf(cal.translationX) * cal.distanceToChart / baselineMm;
 }
 
 // Wait fuck we have a GPU. fahhhhh
@@ -330,12 +345,22 @@ static void applyXf(const Affine *m, float x, float y, float *ox, float *oy)
     *oy = m->c * x + m->d * y + m->ty;
 }
 
+// Focal length in pixels at the current resolution
+static float focalPx(void)
+{
+    if (calOk && calFocalPx > 0.0f)
+        return calFocalPx * camW / (float)cal.imageWidth;
+    // Fallback to measureing against diagonal image.
+    float diag = sqrtf(camW * camW + camH * camH);
+    return (diag * 0.5f) / tanf(aovDeg * 0.5f * PI_F / 180.0f);
+}
+
 // Given pixel shift between the cameras at a given distance
 static float parallaxPx(float distMm)
 {
-    float f = (camW * 0.5f) / tanf(hfovDeg * 0.5f * PI_F / 180.0f);   // focal length in pixels
-    return f * baselineMm / distMm;
+    return focalPx() * baselineMm / distMm;
 }
+
 
 static void computeRightTransform(const Settings *s)
 {
@@ -403,16 +428,25 @@ static void computeLayout(const Settings *s)
 
 //This happens more and more now
 // Copy cam frame into texture
+#define GPU_RESTRIDE 1
 static void uploadFrame(const u16 *cam, C3D_Tex *dst)
 {
     int w = (int)camW, h = (int)camH;
-    GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
- 
-    for (int y = 0; y < h; y++)
-        memcpy(staging + y * TEX_W, cam + y * w, w * 2);
-    GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
- 
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    #if GPU_RESTRIDE
+        // copy textures with the GPU instead of having the CPU poorly pretend it can
+        u32 rowUnits = (u32)(w * 2) / 16;
+        u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
+        C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
+    #else
+        GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
+
+        for (int y = 0; y < h; y++)
+            memcpy(staging + y * TEX_W, cam + y * w, w * 2);
+        GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
+    #endif
+
+        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+
 }
 
 static float texV(float py) { return 1.0f - (camH - py) / TEX_H; }
@@ -544,11 +578,11 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     switch (item) 
     {
     case M_MODE: snprintf(out, n, "%s", MODE_NAMES[s->mode]); break;
-    case M_CAM:  snprintf(out, n, "%s", CAMS[s->cam].name); break;
+    case M_CAM:  snprintf(out, n, "%s", isDual(s) ? "Outer 1 + 2" : CAMS[s->cam].name); break;
     case M_SIZE:  snprintf(out, n, "%s", SIZES[s->size].name); break;
     case M_WIDE:  snprintf(out, n, "%s", s->wide ? "800px (wide)" : "400px");
 
-    if (!canWide) snprintf(out, n, "400px (800px does not work on 2DS)");
+    if (!canWide) snprintf(out, n, "400px (Unavaliable on 2DS)");
     break;
 
     case M_AE:  snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
@@ -566,8 +600,8 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 
 static void printDualInfo(const Settings *s)
 {
-    printf("\x1b[19;1H Base %.1fmm  FOV %.0f deg  shift %.0fpx   \n",
-           baselineMm, hfovDeg, parallaxPx(DISTS[s->dist].mm) + s->fineX);
+    printf("\x1b[19;1H Base %.1fmm  f %.0fpx  shift %.0fpx   \n",
+           baselineMm, focalPx(), parallaxPx(DISTS[s->dist].mm) + s->fineX);
     printf(" Wider than one camera by: %.1f%%       \n", s->mode == MODE_DUAL ? extPct : 0.0f);
 }
 
@@ -708,7 +742,7 @@ int main(void)
 
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
-                .wide = canWide, .autoExp = true, .noise = true, .swapLR = false };
+                .wide = canWide, .autoExp = true, .noise = true, .swapLR = true };
 
     gfxSetWide(s.wide);
     gpuInit(s.wide);
@@ -797,9 +831,10 @@ int main(void)
         timeouts = 0;
  
         // buffer errors force a restart/recalibration
-        if (which == 0) {                
+        if (kind[which] == 0) {                
             svcClearEvent(errEvent[port[which]]);
-            restartStream(&s);
+            recoverPort(&s, port[which]);
+
             continue;
         }
    
