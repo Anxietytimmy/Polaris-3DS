@@ -11,10 +11,19 @@
 #include <malloc.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <strings.h>
 #include "vshader_shbin.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_THREAD_LOCALS
+#include "stb_image.h"
+
 
 // Cam maxes out at 640x480.
 //Fair warning
@@ -123,15 +132,17 @@ typedef struct {
     int  exposure; 
     int  dist, fineX, calMode;
     bool wide, autoExp, noise, swapLR, png;
+    bool shutter, alignOnShot;
 } Settings;
 
 //THrough a mirror, inverted is made right
 // Menu items
-enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_COUNT };
+enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_COUNT };
 static const char *MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
-    "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format"
+    "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
+    "Shutter Sound", "Align on shot"
 };
 
 
@@ -909,7 +920,7 @@ static void startPhoto(const Settings *s, const u16 *left, const u16 *right)
     nextPhotoNum = findFreeNumber(nextPhotoNum);
     job.num = nextPhotoNum++;
 
-    CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
+    if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
     photoState = 1;
 
     // Runs on Core2 on N3DS in theory, on O3DS I'll probably move parts of the camera to Core1
@@ -935,6 +946,166 @@ static void printPhotoStatus(void)
     else if (st == 3) snprintf(msg, sizeof msg, " Photo: save failed");
     printf("\x1b[29;1H%-39s", msg);
 }
+
+// Gallery
+// Good fuck I really should make this seperate files
+#define MAX_PHOTOS 1000
+
+static char **galFiles = NULL;   
+static int galCount = 0, galIdx = 0;
+static int vImgW = 0, vImgH = 0; 
+static int galOrigW = 0, galOrigH = 0, galShrink = 1;
+static long galBytes = 0;
+static char galErr[40] = "";
+
+// Get filename
+static bool isImageName(const char *n)
+{
+    const char *dot = strrchr(n, '.');
+    return dot && (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".png"));
+}
+
+
+static int cmpName(const void *a, const void *b)
+{
+    return strcmp(*(char * const *)a, *(char * const *)b);
+}
+
+// Free slots
+static void galleryFree(void)
+{
+    for (int i = 0; i < galCount; i++) free(galFiles[i]);
+    free(galFiles);
+    galFiles = NULL;
+    galCount = 0;
+}
+
+// Look at what is actually in gallery
+static void galleryScan(void)
+{
+    galleryFree();
+    DIR *d = opendir(PHOTO_DIR);
+    if (!d) return;
+    galFiles = malloc(MAX_PHOTOS * sizeof(char *));
+    struct dirent *e;
+    while (galFiles && galCount < MAX_PHOTOS && (e = readdir(d)) != NULL)
+        if (isImageName(e->d_name)) galFiles[galCount++] = strdup(e->d_name);
+    closedir(d);
+    if (galCount > 1) qsort(galFiles, galCount, sizeof(char *), cmpName);
+}
+
+// Converts picture data to textures
+static void uploadPicture(const u8 *rgb, int w, int h)
+{
+    int f = 1;
+    while ((w / f) > TEX_W || (h / f) > TEX_H) f++;
+    int ow = w / f, oh = h / f;
+
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            u32 r = 0, g = 0, b = 0;
+            for (int j = 0; j < f; j++) {
+                const u8 *src = rgb + ((size_t)(y * f + j) * w + x * f) * 3;
+                for (int i = 0; i < f; i++) { r += src[0]; g += src[1]; b += src[2]; src += 3; }
+            }
+            u32 n = (u32)(f * f);
+            r /= n; g /= n; b /= n;
+            staging[y * TEX_W + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    vImgW = ow; 
+    vImgH = oh; 
+    galShrink = f;
+}
+
+static void drawGalleryInfo(void)
+{
+    consoleClear();
+    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33mGallery\x1b[0m\n\n");
+    if (galCount == 0) {
+        printf(" No photos in %s yet.\n", PHOTO_DIR);
+    } else {
+        printf(" Photo %d / %d\n", galIdx + 1, galCount);
+        printf(" %.38s\n\n", galFiles[galIdx]);
+        if (galErr[0]) {
+            printf(" \x1b[31m%s\x1b[0m\n", galErr);
+        } else {
+            printf(" %d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
+            if (galShrink > 1) printf(" (shown at 1/%d size)\n", galShrink);
+        }
+    }
+    printf("\x1b[24;1H D-Pad L/R or L/R: browse\n");
+    printf(" X: 400/800px\n");
+    printf(" B: back to camera   START: quit\n");
+}
+
+static void galleryLoad(int idx)
+{
+    galErr[0] = '\0';
+    vImgW = vImgH = 0;
+    if (galCount == 0) return;
+    char path[96];
+    snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
+
+    struct stat st;
+    galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
+
+    printf("\x1b[8;1H Loading...                    ");
+    int w, h, comp;
+    u8 *rgb = stbi_load(path, &w, &h, &comp, 3);   
+    if (!rgb) {
+        snprintf(galErr, sizeof galErr, "Can't open: %.26s", stbi_failure_reason());
+        return;
+    }
+    galOrigW = w; galOrigH = h;
+    uploadPicture(rgb, w, h);
+    stbi_image_free(rgb);
+}
+
+// Draw image to be viewed
+static void drawGallery(const Settings *s)
+{
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(target);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+    if (vImgW <= 0 || vImgH <= 0) return;
+
+    float px = s->wide ? 2.0f : 1.0f;
+    float physW, physH;
+    if (vImgW * 240 >= vImgH * 400) { physW = 400.0f; physH = 400.0f * vImgH / vImgW; }
+    else  { physH = 240.0f; physW = 240.0f * vImgW / vImgH; }
+    float w = physW * px, h = physH;
+    float x = (400.0f * px - w) / 2.0f, y = (TOP_H - h) / 2.0f;
+    float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
+
+    useTexture(true);
+    C3D_TexBind(0, &tex[0][0]);
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
+    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+
+static void enterGallery(void)
+{
+    // Wait in case a picture is still being saved as we are entering.
+    waitPhotoThread();   
+    cancelReceive();
+    CAMU_StopCapture(PORT_BOTH);
+    CAMU_Activate(SELECT_NONE);
+    galleryScan();
+    galIdx = galCount > 0 ? galCount - 1 : 0;
+    drawGalleryInfo();
+    galleryLoad(galIdx);
+    drawGalleryInfo();
+}
+
+
+
 
 
 //Repeat the word
@@ -962,16 +1133,19 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_CAL:   snprintf(out, n, "%s", calOk ? CAL_NAMES[s->calMode] : "No data"); break;
     case M_SWAP:  snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
     case M_FMT:   snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
-
+    case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
+    case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
 
     }
 }
 
 static void printDualInfo(const Settings *s)
 {
-    printf("\x1b[20;1H Base %.1fmm  f %.0fpx  shift %.0fpx   \n", baselineMm, focalPx(), currentShift(s));
-    printf(" Wider than one camera by: %.1f%%       \n", s->mode == MODE_DUAL ? extPct : 0.0f);
-    printf("%-40s", alignMsg); // Last auto align result
+   char line[48];
+    snprintf(line, sizeof line, " Base %.0fmm f %.0fpx shift %.0fpx +%.1f%%", baselineMm, focalPx(), currentShift(s), s->mode == MODE_DUAL ? extPct : 0.0f);
+    printf("\x1b[21;1H%-39s", line);
+    printf("\x1b[22;1H%-39s", alignMsg);
+
 }
 
 // display calibration data
@@ -1010,8 +1184,8 @@ static void drawMenu(const Settings *s, int sel)
         valueText(s, i, v, sizeof v);
         printf("%s %-14s %s\x1b[0m\n", i == sel ? "\x1b[36m>" : " ", MENU_LABELS[i], v);
     }
-    printf("\n D-Pad: menu  Y: camera  X: 400/800px\n");
-    printf(" A:align L/R:photo SEL:cal START:quit\n");
+    printf(" D-Pad: menu  Y: camera  X: 400/800px\n");
+    printf(" A:align L/R:photo B:gallery SEL:cal ST:quit\n");
     printDualInfo(s);
     photoShown = -1; 
 
@@ -1053,8 +1227,9 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_CAL:   s->calMode = wrap(s->calMode + dir, 3); computeLayout(s); return false;
     case M_SWAP:  s->swapLR = !s->swapLR; return false;
     case M_FMT:   s->png = !s->png; return false;
+    case M_SHUTTER:   s->shutter = !s->shutter; return false;
+    case M_SHOTALIGN: s->alignOnShot = !s->alignOnShot; return false;
 
- 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
                   if (s->exposure < -5) s->exposure = -5;
@@ -1116,7 +1291,8 @@ int main(void)
 
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
-                .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false };
+                .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
+                .shutter = false, .alignOnShot = true };
 
     gfxSetWide(s.wide);
     gpuInit(s.wide);
@@ -1148,6 +1324,7 @@ int main(void)
     bool showCal = false;
     bool alignPending = false;
     bool photoPending = false;
+    bool gallery = false;
     drawMenu(&s, menuSel);
  
     int frames = 0, timeouts = 0;
@@ -1162,6 +1339,35 @@ int main(void)
         hidScanInput();
         u32 kDown = hidKeysDown();
         if (kDown & KEY_START) break;
+
+        if (kDown & KEY_B) {
+            gallery = !gallery;
+            if (gallery) {
+                showCal = false; alignPending = false; photoPending = false;
+                enterGallery();
+            } else {
+                // Restart cameras
+                restartStream(&s);   
+                drawMenu(&s, menuSel);
+            }
+        }
+        if (gallery) {
+            int step = 0;
+            if (kDown & (KEY_DRIGHT | KEY_R)) step = +1;
+            if (kDown & (KEY_DLEFT  | KEY_L)) step = -1;
+            if (step && galCount > 0) {
+                galIdx = wrap(galIdx + step, galCount);
+                drawGalleryInfo();
+                galleryLoad(galIdx);
+                drawGalleryInfo();
+            }
+            if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
+            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            drawGallery(&s);
+            C3D_FrameEnd(0);
+            continue;
+        }
+
  
         bool redraw = false, restart = false;
         if (kDown & KEY_SELECT) { showCal = !showCal; redraw = true; }
@@ -1245,12 +1451,18 @@ int main(void)
             photoPending = false;
             if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
+                    if (s.mode == MODE_DUAL && s.alignOnShot && photoState != 1) {
+                        runAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+                        computeLayout(&s);
+                    if (!showCal) drawMenu(&s, menuSel);
+                }
                 startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             } else {
                 startPhoto(&s, bufs[p][readyIdx[p]], NULL);
             }
         }
         printPhotoStatus();
+
 
 
  
@@ -1300,6 +1512,7 @@ int main(void)
     }
 
     waitPhotoThread();
+    galleryFree();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);
