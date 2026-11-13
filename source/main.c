@@ -5,6 +5,8 @@
 
 #include <3ds.h>
 #include <citro3d.h>
+#include "settings.h"
+#include "photo.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,18 +27,9 @@
 #include "stb_image.h"
 
 
-// Cam maxes out at 640x480.
 //Fair warning
 //This ones going to be weirder than usual
 //Can't be helped
-#define MAX_CAM_W 640
-#define MAX_CAM_H 480
-#define TOP_H 240
-// We're dumping camera data to a texture now
-#define TEX_W 1024
-#define TEX_H 512
-
-#define PI_F 3.14159265f
 
 //You called me, so here I am
 // Render targets, RGBA8 to RGB8 for top display
@@ -53,102 +46,18 @@
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
 
-// Option tables
-
-// What camera is active. Either Outer L/R or innter cam
-typedef struct{ const char *name; u32 select; u32 port; u32 color; } CamOpt;
-static const CamOpt CAMS[] = 
-{
-    { "Outer 1", SELECT_OUT1, PORT_CAM1, 0xFF5050 }, //Red Badge
-    { "Outer 2", SELECT_OUT2, PORT_CAM2, 0xFFA000 }, //Amber Badge
-    { "Inner", SELECT_IN1, PORT_CAM1, 0x00A0FF }, //Blue
-};
-#define NUM_CAMS (int)(sizeof(CAMS) / sizeof(CAMS[0]))
-
 //You are a worm through time
-// Resolutions
-typedef struct { const char *name; CAMU_Size size; u16 w, h; } SizeOpt;
-static const SizeOpt SIZES[] = 
-{
-    { "VGA   640x480", SIZE_VGA, 640, 480 },
-    { "4xDS  512x384", SIZE_DS_LCDx4, 512, 384 },
-    { "3DS   400x240", SIZE_CTR_TOP_LCD, 400, 240 },
-    { "CIF   352x288", SIZE_CIF, 352,288 },
-    { "QVGA  320x240", SIZE_QVGA, 320, 240 },
-    { "NDS   256x192", SIZE_DS_LCD, 256, 192 },
-    { "QCIF  176x144", SIZE_QCIF, 176, 144 },
-    { "QQVGA 160x120", SIZE_QQVGA, 160, 120 },
-};
-#define NUM_SIZES (int)(sizeof(SIZES) / sizeof(SIZES[0]))
+
 
 //The thunder song distorts you
-// Framerates
-typedef struct { const char *name; CAMU_FrameRate fr; } RateOpt;
-static const RateOpt RATES[] = 
-{
-    { "30FPS", FRAME_RATE_30 },
-    { "30-10FPS", FRAME_RATE_30_TO_10 },
-    { "30-5FPS", FRAME_RATE_30_TO_5 },
-    { "20FPS", FRAME_RATE_20 },
-    { "15FPS", FRAME_RATE_15 },
-    { "10FPS", FRAME_RATE_10 },
-    { "5FPS", FRAME_RATE_5 },
-};
-#define NUM_RATES (int)(sizeof(RATES) / sizeof(RATES[0]))
 
 //Happiness comes
-// WB values
-typedef struct { const char *name; CAMU_WhiteBalance wb; } WbOpt;
-static const WbOpt WBS[] = {
-    { "Auto",  WHITE_BALANCE_AUTO },
-    { "3200K", WHITE_BALANCE_3200K },
-    { "4150K", WHITE_BALANCE_4150K },
-    { "5200K", WHITE_BALANCE_5200K },
-    { "6000K", WHITE_BALANCE_6000K },
-    { "7000K", WHITE_BALANCE_7000K },
-};
-#define NUM_WBS (int)(sizeof(WBS) / sizeof(WBS[0]))
-
-// View modes, for extended vs single camera
-enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, NUM_MODES };
-static const char *MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
-
-// Distance from subject
-typedef struct { const char *name; float mm; } DistOpt;
-static const DistOpt DISTS[] = {
-    { "0.3 m", 300.0f }, { "0.5 m", 500.0f }, { "1 m", 1000.0f },
-    { "2 m", 2000.0f },  { "5 m", 5000.0f },  { "10 m", 10000.0f },
-};
-
-#define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
-
-static const char *CAL_NAMES[3] = { "Off", "On", "Inverted" };
-
 
 //White pears but yellow and red in the eye
-// Settings
-typedef struct {
-    int  mode, cam, size, rate, wb;
-    int  exposure; 
-    int  dist, fineX, calMode;
-    bool wide, autoExp, noise, swapLR, png;
-    bool shutter, alignOnShot;
-} Settings;
 
 //THrough a mirror, inverted is made right
-// Menu items
-enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_COUNT };
-static const char *MENU_LABELS[M_COUNT] = {
-    "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
-    "Exposure", "White balance", "Frame rate", "Noise filter",
-    "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
-    "Shutter Sound", "Align on shot"
-};
-
 
 static bool canWide = true;
-static int wrap(int v, int n) { return ((v % n) + n) % n; }
-static bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 
 
 //Leave your insides by the door
@@ -344,8 +253,6 @@ static void gpuExit(void)
 // The canvas contains the left camera data while the right gets transformed onto it.
 // The distance is configurable for now although I might just lock it to a given value.
 // Where x^1 = a*x + b*y + tx, y^1 = c*x + d*y + ty
-typedef struct { float a, b, c, d, tx, ty; } Affine;
-static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
 static Affine rightXf = { 1, 0, 0, 1, 0, 0 };
 
 static float camW = 640.0f, camH = 480.0f;
@@ -725,227 +632,7 @@ static void renderFrame(const Settings *s)
     }
 }
 
-// Photo
-// Wait fuck what do you mean the photo app should be a photo app what the fuck?
-// Supports all our modes, single is the usual
-// Dual stitches the camera frames together, and align saves the two seperately
-#define PHOTO_DIR "sdmc:/Polaris"
 
-typedef struct {
-    int mode, w, h, num;
-    bool png;
-    u16 *left, *right; // Stores camera frames
-    Affine xf; // right image to full frame transform
-    int outW; // width
-    float feather;
-} PhotoJob;
-
-static PhotoJob job;
-static Thread photoThread = NULL;
-static volatile int photoState = 0; // Where 0 is idle, 1 is saving, 2 saved and 3 failed
-static int photoShown = -1; // Printed on bottom screen
-static int nextPhotoNum = 1;
-
-// Check if files exist instead of blindly overwriting them
-static bool fileExists(const char *path)
-{
-    struct stat st;
-    return stat(path, &st) == 0;
-}
-
-// Find a free number for naming
-static int findFreeNumber(int start)
-{
-    static const char *suffix[] = { ".jpg", ".png", "_L.jpg", "_L.png" };
-    char path[64];
-    for (int n = start; n < 10000; n++) {
-        bool used = false;
-        for (int i = 0; i < 4 && !used; i++) {
-            snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d%s", n, suffix[i]);
-            used = fileExists(path);
-        }
-        if (!used) return n;
-    }
-    return 9999;
-}
-
-static inline void unpack565(u16 p, float *r, float *g, float *b)
-{
-    *r = (float)(((p >> 11) & 31) * 255 / 31);
-    *g = (float)(((p >> 5) & 63) * 255 / 63);
-    *b = (float)((p & 31) * 255 / 31);
-}
-
-// Samples of camera frame data
-static bool sample565(const u16 *img, int w, int h, float u, float v, float out[3])
-{
-    if (u < 0.0f || v < 0.0f || u > (float)(w - 1) || v > (float)(h - 1)) return false;
-    int x0 = (int)u, y0 = (int)v;
-    int x1 = x0 + 1 < w ? x0 + 1 : x0;
-    int y1 = y0 + 1 < h ? y0 + 1 : y0;
-    float fx = u - x0, fy = v - y0;
-    float wt[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };
-    u16 px[4] = { img[y0 * w + x0], img[y0 * w + x1], img[y1 * w + x0], img[y1 * w + x1] };
-    out[0] = out[1] = out[2] = 0.0f;
-    for (int i = 0; i < 4; i++) {
-        float r, g, b;
-        unpack565(px[i], &r, &g, &b);
-        out[0] += r * wt[i]; out[1] += g * wt[i]; out[2] += b * wt[i];
-    }
-    return true;
-}
-
-// Convert RGB565 -> RGB8
-static u8 *to888(const u16 *src, int w, int h)
-{
-    u8 *rgb = malloc((size_t)w * h * 3);
-    if (!rgb) return NULL;
-    for (int i = 0; i < w * h; i++) {
-        u16 p = src[i];
-        u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-        rgb[i * 3 + 0] = (r << 3) | (r >> 2);
-        rgb[i * 3 + 1] = (g << 2) | (g >> 4);
-        rgb[i * 3 + 2] = (b << 3) | (b >> 2);
-    }
-    return rgb;
-}
-
-// When using dual mode, stitch the camera frames to form a complete image
-static u8 *stitch(const PhotoJob *j)
-{
-    int w = j->w, h = j->h, ow = j->outW;
-    u8 *rgb = malloc((size_t)ow * h * 3);
-    if (!rgb) return NULL;
-    const Affine *m = &j->xf;
-    float det = m->a * m->d - m->b * m->c;
-    float ia = m->d / det, ib = -m->b / det, ic = -m->c / det, id = m->a / det;
-    float fadeStart = (float)w - j->feather;
-
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < ow; x++) {
-            u8 *o = rgb + ((size_t)y * ow + x) * 3;
-            float L[3] = { 0, 0, 0 }, R[3];
-            if (x < w) unpack565(j->left[y * w + x], &L[0], &L[1], &L[2]);
-            if (x < fadeStart) { o[0] = (u8)L[0]; o[1] = (u8)L[1]; o[2] = (u8)L[2]; continue; }
-
-            float dx = x - m->tx, dy = y - m->ty;
-            bool has = sample565(j->right, w, h, ia * dx + ib * dy, ic * dx + id * dy, R);
-            float a = (x >= w) ? 1.0f : (x - fadeStart) / j->feather;
-            if (!has) { R[0] = R[1] = R[2] = 0.0f; if (x < w) a = 0.0f; }
-            for (int c = 0; c < 3; c++) {
-                float v = L[c] * (1.0f - a) + R[c] * a + 0.5f;
-                o[c] = (u8)(v > 255.0f ? 255.0f : v);
-            }
-        }
-    return rgb;
-}
-
-// Gee I sure wonder
-static bool writeImage(const char *path, int w, int h, const u8 *rgb, bool png)
-{
-    if (!rgb) return false;
-    return png ? stbi_write_png(path, w, h, 3, rgb, w * 3) != 0
-               : stbi_write_jpg(path, w, h, 3, rgb, 92) != 0;   // quality 92
-}
-
-// Photo thread
-static void photoWorker(void *arg)
-{
-    (void)arg;
-    PhotoJob *j = &job;
-    const char *ext = j->png ? "png" : "jpg";
-    char path[64];
-    bool ok;
-    u8 *rgb;
-
-    if (j->mode == MODE_DUAL) {
-        rgb = stitch(j);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
-        ok = writeImage(path, j->outW, j->h, rgb, j->png);
-        free(rgb);
-    } else if (j->mode == MODE_ALIGN) {
-        rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_L.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png);
-        free(rgb);
-        rgb = to888(j->right, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_R.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png) && ok;
-        free(rgb);
-    } else {
-        rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png);
-        free(rgb);
-    }
-    free(j->left);
-    free(j->right);
-    j->left = j->right = NULL;
-    photoState = ok ? 2 : 3;
-}
-
-static void waitPhotoThread(void)
-{
-    if (photoThread) {
-        threadJoin(photoThread, U64_MAX);
-        threadFree(photoThread);
-        photoThread = NULL;
-    }
-}
-
-// Give frames to worker 
-static void startPhoto(const Settings *s, const u16 *left, const u16 *right)
-{
-    if (photoState == 1) return;   // still saving the previous photo
-    waitPhotoThread();
-
-    int w = (int)camW, h = (int)camH;
-    size_t bytes = (size_t)w * h * 2;
-    job.mode = s->mode; job.w = w; job.h = h; job.png = s->png;
-    job.xf = rightXf; job.outW = (int)canvasX1; job.feather = 24.0f * camW / 640.0f;
-    job.left  = malloc(bytes);
-    job.right = right ? malloc(bytes) : NULL;
-    if (!job.left || (right && !job.right)) {
-        free(job.left); free(job.right);
-        job.left = job.right = NULL;
-        photoState = 3;
-        return;
-    }
-    // Camera already wrote a previous frame so invalidate
-    GSPGPU_InvalidateDataCache(left, bytes);
-    memcpy(job.left, left, bytes);
-    if (right) { GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
-
-    mkdir(PHOTO_DIR, 0777);   // If the directory exists, it doesn't matter
-    nextPhotoNum = findFreeNumber(nextPhotoNum);
-    job.num = nextPhotoNum++;
-
-    if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
-    photoState = 1;
-
-    // Runs on Core2 on N3DS in theory, on O3DS I'll probably move parts of the camera to Core1
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (prio < 0x3F) prio++;
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    if (n3ds) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, 2, false);
-    if (!photoThread) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
-    if (!photoThread) photoWorker(NULL);   // last resort: save right here
-}
-
-// indicators if saving actually worked.
-static void printPhotoStatus(void)
-{
-    int st = photoState;
-    if (st == photoShown) return;
-    photoShown = st;
-    char msg[48] = "";
-    if (st == 1)      snprintf(msg, sizeof msg, " Photo: saving...");
-    else if (st == 2) snprintf(msg, sizeof msg, " Photo: saved POL_%04d", job.num);
-    else if (st == 3) snprintf(msg, sizeof msg, " Photo: save failed");
-    printf("\x1b[29;1H%-39s", msg);
-}
 
 // Gallery
 // Good fuck I really should make this seperate files
@@ -1187,7 +874,7 @@ static void drawMenu(const Settings *s, int sel)
     printf(" D-Pad: menu  Y: camera  X: 400/800px\n");
     printf(" A:align L/R:photo B:gallery SEL:cal ST:quit\n");
     printDualInfo(s);
-    photoShown = -1; 
+    photoRedrawStatus(); 
 
 }
 
@@ -1451,14 +1138,14 @@ int main(void)
             photoPending = false;
             if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
-                    if (s.mode == MODE_DUAL && s.alignOnShot && photoState != 1) {
+                    if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy) {
                         runAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
                     if (!showCal) drawMenu(&s, menuSel);
                 }
-                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)camW, (int)camH, &rightXf, (int)canvasX1);
             } else {
-                startPhoto(&s, bufs[p][readyIdx[p]], NULL);
+                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)camW, (int)camH, &rightXf, (int)canvasX1);
             }
         }
         printPhotoStatus();

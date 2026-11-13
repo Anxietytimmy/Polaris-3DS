@@ -1,0 +1,112 @@
+// What do you mean I can clean up code what the FUCK
+// Anyways, this holds various size definitions and tables that make main a tad more readable.
+#ifndef POLARIS_SETTINGS_H
+#define POLARIS_SETTINGS_H
+
+#include <3ds.h>
+
+// Camera configs
+#define MAX_CAM_W 640
+#define MAX_CAM_H 480
+#define TOP_H 240
+
+// Camera texture resolution
+#define TEX_W 1024
+#define TEX_H 512
+
+#define PI_F 3.14159265f
+
+// Options
+// What camera is active. Either Outer L/R or innter cam
+typedef struct{ const char *name; u32 select; u32 port; u32 color; } CamOpt;
+static const CamOpt CAMS[] = 
+{
+    { "Outer 1", SELECT_OUT1, PORT_CAM1, 0xFF5050 }, //Red Badge
+    { "Outer 2", SELECT_OUT2, PORT_CAM2, 0xFFA000 }, //Amber Badge
+    { "Inner", SELECT_IN1, PORT_CAM1, 0x00A0FF }, //Blue
+};
+
+#define NUM_CAMS (int)(sizeof(CAMS) / sizeof(CAMS[0]))
+
+// Resolutions
+typedef struct { const char *name; CAMU_Size size; u16 w, h; } SizeOpt;
+static const SizeOpt SIZES[] = 
+{
+    { "VGA   640x480", SIZE_VGA, 640, 480 },
+    { "4xDS  512x384", SIZE_DS_LCDx4, 512, 384 },
+    { "3DS   400x240", SIZE_CTR_TOP_LCD, 400, 240 },
+    { "CIF   352x288", SIZE_CIF, 352,288 },
+    { "QVGA  320x240", SIZE_QVGA, 320, 240 },
+    { "NDS   256x192", SIZE_DS_LCD, 256, 192 },
+    { "QCIF  176x144", SIZE_QCIF, 176, 144 },
+    { "QQVGA 160x120", SIZE_QQVGA, 160, 120 },
+};
+#define NUM_SIZES (int)(sizeof(SIZES) / sizeof(SIZES[0]))
+
+// Framerates
+typedef struct { const char *name; CAMU_FrameRate fr; } RateOpt;
+static const RateOpt RATES[] = 
+{
+    { "30FPS", FRAME_RATE_30 },
+    { "30-10FPS", FRAME_RATE_30_TO_10 },
+    { "30-5FPS", FRAME_RATE_30_TO_5 },
+    { "20FPS", FRAME_RATE_20 },
+    { "15FPS", FRAME_RATE_15 },
+    { "10FPS", FRAME_RATE_10 },
+    { "5FPS", FRAME_RATE_5 },
+};
+#define NUM_RATES (int)(sizeof(RATES) / sizeof(RATES[0]))
+
+// WB values
+typedef struct { const char *name; CAMU_WhiteBalance wb; } WbOpt;
+static const WbOpt WBS[] = {
+    { "Auto",  WHITE_BALANCE_AUTO },
+    { "3200K", WHITE_BALANCE_3200K },
+    { "4150K", WHITE_BALANCE_4150K },
+    { "5200K", WHITE_BALANCE_5200K },
+    { "6000K", WHITE_BALANCE_6000K },
+    { "7000K", WHITE_BALANCE_7000K },
+};
+#define NUM_WBS (int)(sizeof(WBS) / sizeof(WBS[0]))
+
+// View modes, for extended vs single camera
+enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, NUM_MODES };
+static const char *MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
+
+// Distance from subject
+typedef struct { const char *name; float mm; } DistOpt;
+static const DistOpt DISTS[] = {
+    { "0.3 m", 300.0f }, { "0.5 m", 500.0f }, { "1 m", 1000.0f },
+    { "2 m", 2000.0f },  { "5 m", 5000.0f },  { "10 m", 10000.0f },
+};
+
+#define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
+
+static const char *CAL_NAMES[3] = { "Off", "On", "Inverted" };
+
+// Settings
+typedef struct {
+    int  mode, cam, size, rate, wb;
+    int  exposure; 
+    int  dist, fineX, calMode;
+    bool wide, autoExp, noise, swapLR, png;
+    bool shutter, alignOnShot;
+} Settings;
+
+// Menu items
+enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_COUNT };
+static const char *MENU_LABELS[M_COUNT] = {
+    "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
+    "Exposure", "White balance", "Frame rate", "Noise filter",
+    "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
+    "Shutter Sound", "Align on shot"
+};
+
+// Small helper functions
+static int wrap(int v, int n) { return ((v % n) + n) % n; }
+static bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
+
+typedef struct { float a, b, c, d, tx, ty; } Affine;
+static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
+
+#endif

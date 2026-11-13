@@ -1,0 +1,19 @@
+#ifndef POLARIS_PHOTO_H
+#define POLARIS_PHOTO_H
+
+#include <3ds.h>
+#include "settings.h"
+
+// Photo save location
+#define PHOTO_DIR "sdmc:/Polaris"
+
+// Copies camera data and saves
+// Takes given camera, resolution, transform and width for dual mode
+void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outW);
+
+bool photoBusy(void);           // true if a photo is being written
+void waitPhotoThread(void);     // Blocks if a save is occuring
+void printPhotoStatus(void);    // Gee I sure wonder
+void photoRedrawStatus(void);   // Call after clearing the screen from a transition
+
+#endif
