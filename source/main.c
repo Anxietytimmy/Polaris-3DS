@@ -17,9 +17,6 @@
 #include <strings.h>
 #include "vshader_shbin.h"
 
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
-
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
@@ -872,7 +869,7 @@ static void drawMenu(const Settings *s, int sel)
         printf("%s %-14s %s\x1b[0m\n", i == sel ? "\x1b[36m>" : " ", MENU_LABELS[i], v);
     }
     printf(" D-Pad: menu  Y: camera  X: 400/800px\n");
-    printf(" A:align L/R:photo B:gallery SEL:cal ST:quit\n");
+    printf(" A:align L/R:photo B:gallery SEL:cal\n");
     printDualInfo(s);
     photoRedrawStatus(); 
 
@@ -1138,7 +1135,7 @@ int main(void)
             photoPending = false;
             if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
-                    if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy) {
+                    if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy()) {
                         runAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
                     if (!showCal) drawMenu(&s, menuSel);

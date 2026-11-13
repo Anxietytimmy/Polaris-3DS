@@ -25,7 +25,7 @@ typedef struct {
     Affine xf;
     int outW;
     float feather;
-} Photojob;
+} PhotoJob;
 
 static PhotoJob job;
 static Thread photoThread = NULL;
@@ -46,7 +46,7 @@ static int findFreeNumber (int start)
 {
     static const char *suffix[] = { ".jpg", ".png", "_L.jpg", "_L.png" };
     char path[64];
-    for (int n = start; n < 1000; n++) 
+    for (int n = start; n < 10000; n++) 
     {
         bool used = false;
         for (int i = 0; i < 4 && !used; i++)
@@ -108,7 +108,7 @@ static u8 *to888(const u16 *src, int w, int h)
 
 // If dual mode is active, stretch the camera frame
 // How can I be sure im here
-static u8 *stitch(const Photojob *j)
+static u8 *stitch(const PhotoJob *j)
 {
     int w = j->w, h = j->h, ow = j->outW;
     u8 *rgb = malloc((size_t)ow * h * 3);

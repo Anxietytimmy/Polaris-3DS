@@ -71,7 +71,7 @@ static const WbOpt WBS[] = {
 
 // View modes, for extended vs single camera
 enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, NUM_MODES };
-static const char *MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
+static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
 
 // Distance from subject
 typedef struct { const char *name; float mm; } DistOpt;
@@ -82,7 +82,7 @@ static const DistOpt DISTS[] = {
 
 #define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
 
-static const char *CAL_NAMES[3] = { "Off", "On", "Inverted" };
+static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
 // Settings
 typedef struct {
@@ -95,7 +95,7 @@ typedef struct {
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_COUNT };
-static const char *MENU_LABELS[M_COUNT] = {
+static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
@@ -103,8 +103,8 @@ static const char *MENU_LABELS[M_COUNT] = {
 };
 
 // Small helper functions
-static int wrap(int v, int n) { return ((v % n) + n) % n; }
-static bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
+static inline int wrap(int v, int n) { return ((v % n) + n) % n; }
+static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 
 typedef struct { float a, b, c, d, tx, ty; } Affine;
 static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
