@@ -137,6 +137,8 @@ static u8 *stitch(const PhotoJob *j)
     return rgb;
 }
 
+// I mean I have no idea what this does but if I squint I think it says save image?
+// oh mah gaw
 static bool writeImage(const char *path, int w, int h, const u8 *rgb, bool png)
 {
     if (!rgb) return false;

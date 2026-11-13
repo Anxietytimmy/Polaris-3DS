@@ -7,6 +7,7 @@
 #include <citro3d.h>
 #include "settings.h"
 #include "photo.h"
+#include "autoalign.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,138 +281,13 @@ static float parallaxPx(float distMm)
     return focalPx() * baselineMm / distMm;
 }
 
-// Holy shiet we can calibrate into the future.
-// The idea is to automatically calibrate the offsets of the camera to "extend" the fov. 
-// Because the 3DS has dementia, its faster to downsample and grayscale frames to get it right.
-// Also this is a button press because doing it per frame is absolutely demented on O3DS
-// Configs
-#define AA_MAX_W 256
-#define AA_MAX_H 192
-static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
+// Values come from autoalign file
 static bool autoOn = false;
 // Shift/offset at 640x480
 static float autoDx640 = 0.0f;
 static float autoDy640 = 0.0f;
 static char alignMsg[48] = "";
 
-// (r*2 + g + b in 565 -> 156)
-static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
-{
-    for (int y = 0; y < sh; y++)
-        for (int x = 0; x < sw; x++) {
-            u32 sum = 0;
-            for (int j = 0; j < ds; j++) {
-                const u16 *row = src + (y * ds + j) * w + x * ds;
-                for (int i = 0; i < ds; i++) {
-                    u16 p = row[i];
-                    sum += ((p >> 11) & 31) * 2 + ((p >> 5) & 63) + (p & 31);
-                }
-            }
-            dst[y * sw + x] = (u8)(sum / (u32)(ds * ds));
-        }
-}
-
-// fit 4 sub pixels into one
-static float subPixel(u32 cm, u32 c0, u32 cp)
-{
-    float denom = (float)cm - 2.0f * (float)c0 + (float)cp;
-    return denom > 0.0f ? 0.5f * ((float)cm - (float)cp) / denom : 0.0f;
-}
-
-// m8 this is pure dementia
-static void runAutoAlign(Settings *s, const u16 *left, const u16 *right)
-{
-    u64 t0 = svcGetSystemTick();
-    int w = (int)camW, h = (int)camH;
-    int ds = w / 160; if (ds < 1) ds = 1;
-    while (w / ds > AA_MAX_W || h / ds > AA_MAX_H) ds++;
-    int sw = w / ds, sh = h / ds;
-
-    // Invalidate GPU caches as the CPU cares about them now
-    GSPGPU_InvalidateDataCache(left,  (u32)w * h * 2);
-    GSPGPU_InvalidateDataCache(right, (u32)w * h * 2);
-    downsampleLuma(left,  w, ds, sw, sh, aaL);
-    downsampleLuma(right, w, ds, sw, sh, aaR);
-
-    // Search in a 130 pixel range.
-    enum { MAX_NDX = 64, MAX_NDY = 17 };
-    int minDx = -4;
-    int maxDx = (130 * w / 640) / ds + 2;
-    if (maxDx - minDx + 1 > MAX_NDX) maxDx = minDx + MAX_NDX - 1;
-    int dyR = 8 / ds; if (dyR < 2) dyR = 2;
-    if (2 * dyR + 1 > MAX_NDY) dyR = (MAX_NDY - 1) / 2;
-
-    // Boundaries at right half of left image
-    int x0 = sw / 2;  if (x0 < maxDx) x0 = maxDx;
-    int x1 = sw + minDx;
-    int y0 = dyR, y1 = sh - dyR;
-    int npix = (x1 - x0) * (y1 - y0);
-    if (npix <= 0) { snprintf(alignMsg, sizeof alignMsg, " Auto align: image too small"); return; }
-
-    // If there isn't enough detail, fockin say so
-    u32 sum = 0; u64 sum2 = 0;
-    for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) { u32 v = aaL[y * sw + x]; sum += v; sum2 += v * v; }
-    float mean = (float)sum / npix;
-    float var  = (float)sum2 / npix - mean * mean;
-    if (var < 16.0f) { snprintf(alignMsg, sizeof alignMsg, " Auto align: not enough detail"); return; }
-
-    // Sum of differences for given values
-    static u32 cost[MAX_NDY][MAX_NDX];
-    u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
-    u64 total = 0; int count = 0;
-    for (int dy = -dyR; dy <= dyR; dy++)
-        for (int dx = minDx; dx <= maxDx; dx++) {
-            u32 c = 0;
-            for (int y = y0; y < y1; y++) {
-                const u8 *lr = aaL + y * sw;
-                const u8 *rr = aaR + (y - dy) * sw - dx;   // right pixel that lands on (x, y)
-                for (int x = x0; x < x1; x++) {
-                    int d = (int)lr[x] - (int)rr[x];
-                    c += (u32)(d < 0 ? -d : d);
-                }
-            }
-            cost[dy + dyR][dx - minDx] = c;
-            total += c; count++;
-            if (c < best) { best = c; bdx = dx; bdy = dy; }
-        }
-
-    u32 ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
-
-    // Given the average shift, find the best match
-    if ((float)best > 0.85f * (float)total / count) {
-        snprintf(alignMsg, sizeof alignMsg, " Auto align: no clear match");
-        return;
-    }
-    if (bdx == minDx) {
-        snprintf(alignMsg, sizeof alignMsg, " Auto: no match (swap Left camera?)");
-        return;
-    }
-    if (bdx == maxDx) {
-        snprintf(alignMsg, sizeof alignMsg, " Auto align: subject too close");
-        return;
-    }
-
-    float fx = (float)bdx, fy = (float)bdy;
-    u32 *row = cost[bdy + dyR];
-    fx += subPixel(row[bdx - minDx - 1], row[bdx - minDx], row[bdx - minDx + 1]);
-    if (bdy > -dyR && bdy < dyR)
-        fy += subPixel(cost[bdy + dyR - 1][bdx - minDx], row[bdx - minDx], cost[bdy + dyR + 1][bdx - minDx]);
-
-    float dxFull = fx * ds, dyFull = fy * ds;
-    autoDx640 = dxFull * 640.0f / camW;
-    autoDy640 = dyFull * 640.0f / camW;
-    autoOn = true;
-    s->fineX = 0;  
-
-    
-    if (dxFull > 0.5f)
-        snprintf(alignMsg, sizeof alignMsg, " Auto: %.1fpx dy%+.1f ~%.2fm (%lums)",
-                 dxFull, dyFull, focalPx() * baselineMm / dxFull / 1000.0f, (unsigned long)ms);
-    else
-        snprintf(alignMsg, sizeof alignMsg, " Auto: %.1fpx dy%+.1f far (%lums)",
-                 dxFull, dyFull, (unsigned long)ms);
-}
 
 // Horizontal shift
 static float currentShift(const Settings *s)
@@ -420,7 +296,16 @@ static float currentShift(const Settings *s)
     return base + (float)s->fineX;
 }
 
-
+static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
+{
+    AlignResult r = runAutoAlign(left, right, (int)camW, (int)camH, focalPx(), baselineMm);
+    snprintf(alignMsg, sizeof alignMsg, "%s", r.msg);
+    if (!r.ok) return;
+    autoDx640 = r.dx * 640.0f / camW;
+    autoDy640 = r.dy * 640.0f / camW;
+    autoOn = true;
+    s->fineX = 0;
+}
 
 static void computeRightTransform(const Settings *s)
 {
@@ -447,10 +332,6 @@ static void computeRightTransform(const Settings *s)
     rightXf.tx = cx - (cs * cx - sn * cy) + tx;
     rightXf.ty = cy - (sn * cx + cs * cy) + ty;
 }
-
-
-
-
 
 //You can almost hear our words but you forget
 // Comp layouts
@@ -1124,7 +1005,7 @@ int main(void)
         // auto align on new frames
         if (alignPending && isDual(&s)) {
             int l = s.swapLR ? 1 : 0;
-            runAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+            doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             alignPending = false;
             computeLayout(&s);
             if (!showCal) drawMenu(&s, menuSel);
@@ -1136,7 +1017,7 @@ int main(void)
             if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
                     if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy()) {
-                        runAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+                        doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
                     if (!showCal) drawMenu(&s, menuSel);
                 }
