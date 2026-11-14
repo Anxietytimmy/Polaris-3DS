@@ -10,6 +10,7 @@
 #include "autoalign.h"
 #include "gallery.h"
 #include "render.h"
+#include "stack.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -583,16 +584,17 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_FMT:   snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
     case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
+    case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, (s->stack && s->mode != MODE_SINGLE) ? " (Single)" : ""); break;
 
     }
 }
 
 static void printDualInfo(const Settings *s)
 {
-   char line[48];
+    char line[48];
     snprintf(line, sizeof line, " Base %.0fmm f %.0fpx shift %.0fpx +%.1f%%", baselineMm, focalPx(), currentShift(s), s->mode == MODE_DUAL ? extPct : 0.0f);
-    printf("\x1b[21;1H%-39s", line);
-    printf("\x1b[22;1H%-39s", alignMsg);
+    printf("\x1b[22;1H%-39s", line);
+    printf("\x1b[23;1H%-39s", alignMsg);
 
 }
 
@@ -677,6 +679,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_FMT:   s->png = !s->png; return false;
     case M_SHUTTER:   s->shutter = !s->shutter; return false;
     case M_SHOTALIGN: s->alignOnShot = !s->alignOnShot; return false;
+    case M_STACK: s->stack = wrap(s->stack + dir, NUM_STACKS); return false;
 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
@@ -705,7 +708,7 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
     unsigned long vramFree = (unsigned long)vramSpaceFree(); 
     struct mallinfo mi = mallinfo();
  
-    printf("\x1b[23;1H Display: %2d fps  CPU/frame: %5.2f ms \n", fps, cpuMs);
+    printf("\x1b[24;1H Display: %2d fps  CPU/frame: %5.2f ms \n", fps, cpuMs);
     printf(" CPU (app core): %5.1f%%               \n", cpuBusy < 0 ? 0 : cpuBusy);
     printf(" GPU: %5.1f%%  %5.2f ms  cmdbuf %3.0f%%  \n", gpuBusy, gpuMs, cmdBuf * 100.0f);
     printf(" VRAM: %4lu / 6144 KB used           \n", (6144UL * 1024 - vramFree) / 1024);
@@ -740,7 +743,7 @@ int main(void)
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
-                .shutter = false, .alignOnShot = true };
+                .shutter = false, .alignOnShot = true, .stack = 0 };
 
     gfxSetWide(s.wide);
     gpuInit(s.wide);
@@ -773,6 +776,7 @@ int main(void)
     bool alignPending = false;
     bool photoPending = false;
     bool gallery = false;
+    bool stacking = false;
     drawMenu(&s, menuSel);
  
     int frames = 0, timeouts = 0;
@@ -789,6 +793,11 @@ int main(void)
         if (kDown & KEY_START) break;
 
         if (kDown & KEY_B) {
+            if (stacking) {
+                stackAbort();
+                stacking = false;
+                applyImageSettings(&s);
+            }
             gallery = !gallery;
             if (gallery) {
                 showCal = false; alignPending = false; photoPending = false;
@@ -814,7 +823,7 @@ int main(void)
  
         bool redraw = false, restart = false;
         if (kDown & KEY_SELECT) { showCal = !showCal; redraw = true; }
-        if (!showCal){
+        if (!showCal && !stacking){
         if (kDown & KEY_DUP)    { menuSel = wrap(menuSel - 1, M_COUNT); redraw = true; }
         if (kDown & KEY_DDOWN)  { menuSel = wrap(menuSel + 1, M_COUNT); redraw = true; }
         if (kDown & KEY_DLEFT)  { restart |= changeSetting(&s, menuSel, -1); redraw = true; }
@@ -852,7 +861,8 @@ int main(void)
         // timeouts only restart if nothing responds at all
         // Reject out of range values
         if (r != 0 || which < 0 || which >= n) {                      
-            if (++timeouts > 3) {          
+            if (++timeouts > 3) {    
+                if (stacking) { stackAbort(); stacking = false; applyImageSettings(&s); }      
                 restartStream(&s);
                 timeouts = 0;
             }
@@ -892,7 +902,21 @@ int main(void)
         // Pending photos to save
         if (photoPending) {
             photoPending = false;
-            if (isDual(&s)) {
+            if (STACKS[s.stack].frames > 0 && s.mode == MODE_SINGLE) {
+                // low light
+                if (!stacking && !photoBusy()) {
+                    if (stackBegin((int)camW, (int)camH, STACKS[s.stack].frames)) {
+                        stacking = true;
+                        // lock exposure and WB 
+                        CAMU_SetAutoExposure(CAMS[s.cam].select, false);
+                        CAMU_SetAutoWhiteBalance(CAMS[s.cam].select, false);
+                        if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
+                    } else {
+                        snprintf(alignMsg, sizeof alignMsg, " Low light: out of memory");
+                        printf("\x1b[23;1H%-39s", alignMsg);
+                    }
+                }
+            } else if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
                     if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy()) {
                         doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
@@ -904,6 +928,24 @@ int main(void)
                 startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)camW, (int)camH, &rightXf, (int)canvasX1);
             }
         }
+
+        if (stacking) {
+            bool done = stackAdd(bufs[p][readyIdx[p]]);
+            if (done) {
+                int added = stackCount(), skippedN = stackSkipped();
+                int w, h;
+                u8 *rgb = stackFinish(&w, &h);
+                stacking = false;
+                applyImageSettings(&s);   
+                if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+                if (rgb) startPhotoRGB(&s, rgb, w, h);
+                snprintf(alignMsg, sizeof alignMsg, " Low light: %d stacked, %d skipped", added, skippedN);
+            } else {
+                snprintf(alignMsg, sizeof alignMsg, " Stacking %d/%d (skipped %d)...", stackCount(), STACKS[s.stack].frames, stackSkipped());
+            }
+            printf("\x1b[23;1H%-39s", alignMsg);
+        }
+
         printPhotoStatus();
 
 
@@ -954,6 +996,7 @@ int main(void)
         }
     }
 
+    stackAbort();
     waitPhotoThread();
     galleryFree();
     cancelReceive();

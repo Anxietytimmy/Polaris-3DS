@@ -25,6 +25,7 @@ typedef struct {
     Affine xf;
     int outW;
     float feather;
+    u8 *rgb;
 } PhotoJob;
 
 static PhotoJob job;
@@ -156,7 +157,13 @@ static void photoWorker(void *arg)
     bool ok;
     u8 *rgb;
 
-    if (j->mode == MODE_DUAL) {
+    if (j->rgb) {
+        // On low light stacks, save directly since most of our work is done already.
+        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
+        ok = writeImage(path, j->w, j->h, j->rgb, j->png);
+        free(j->rgb);
+        j->rgb = NULL;
+    } else if (j->mode == MODE_DUAL) {
         rgb = stitch(j);
         snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
         ok = writeImage(path, j->outW, j->h, rgb, j->png);
@@ -180,6 +187,7 @@ static void photoWorker(void *arg)
     free(j->right);
     j->left = j->right = NULL;
     photoState = ok ? 2 : 3;
+
 }
 
 void waitPhotoThread(void)
@@ -189,6 +197,20 @@ void waitPhotoThread(void)
         threadFree(photoThread);
         photoThread = NULL;
     }
+}
+
+static void launchWorker(void)
+{
+    // Runs on Core2 on N3DS in theory, on O3DS I'll probably move parts of the camera to Core1
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (prio < 0x3F) prio++;
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    if (n3ds) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, 2, false);
+    if (!photoThread) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
+    if (!photoThread) photoWorker(NULL);  
+
 }
 
 // Give frames to worker 
@@ -221,15 +243,7 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right,
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
     photoState = 1;
 
-    // Runs on Core2 on N3DS in theory, on O3DS I'll probably move parts of the camera to Core1
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (prio < 0x3F) prio++;
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    if (n3ds) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, 2, false);
-    if (!photoThread) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
-    if (!photoThread) photoWorker(NULL);   // last resort: save right here
+    launchWorker();
 }
 
 // indicate if saving actually worked
@@ -253,4 +267,19 @@ bool photoBusy(void)
 void photoRedrawStatus(void)
 {
     photoShown = -1;   // printPhotoStatus() will print it again
+}
+
+// Save already finished image
+void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
+{
+    if (photoState == 1) { free(rgb); return; }   
+    waitPhotoThread();
+    job.mode = MODE_SINGLE; job.w = w; job.h = h; job.png = s->png;
+    job.left = job.right = NULL;
+    job.rgb = rgb;
+    mkdir(PHOTO_DIR, 0777);
+    nextPhotoNum = findFreeNumber(nextPhotoNum);
+    job.num = nextPhotoNum++;
+    photoState = 1;
+    launchWorker();
 }

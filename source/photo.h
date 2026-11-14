@@ -11,6 +11,8 @@
 // Takes given camera, resolution, transform and width for dual mode
 void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outW);
 
+void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h);
+
 bool photoBusy(void);           // true if a photo is being written
 void waitPhotoThread(void);     // Blocks if a save is occuring
 void printPhotoStatus(void);    // Gee I sure wonder

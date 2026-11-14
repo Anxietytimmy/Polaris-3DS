@@ -82,6 +82,12 @@ static const DistOpt DISTS[] = {
 
 #define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
 
+typedef struct { const char *name; int frames; } StackOpt;
+static const StackOpt STACKS[] = {
+    { "Off", 0 }, { "4 frames", 4 }, { "8 frames", 8 }, { "16 frames", 16 },
+};
+#define NUM_STACKS (int)(sizeof(STACKS) / sizeof(STACKS[0]))
+
 static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
 // Settings
@@ -90,16 +96,17 @@ typedef struct {
     int  exposure; 
     int  dist, fineX, calMode;
     bool wide, autoExp, noise, swapLR, png;
+    int  stack;
     bool shutter, alignOnShot;
 } Settings;
 
 // Menu items
-enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_COUNT };
+enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
-    "Shutter Sound", "Align on shot"
+    "Shutter Sound", "Align on shot", "Low Light"
 };
 
 // Small helper functions

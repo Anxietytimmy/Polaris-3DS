@@ -128,3 +128,60 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
                  dxFull, dyFull, (unsigned long)ms);
     return res;
 }
+
+// Align frame to frame for stacking in low light
+static int refW, refH, refDs, refSw, refSh;
+
+void alignSetReference(const u16 *ref, int w, int h)
+{
+    int ds = w / 160; if (ds < 1) ds = 1;
+    while (w / ds > AA_MAX_W || h / ds > AA_MAX_H) ds++;
+    refW = w; refH = h; refDs = ds;
+    refSw = w / ds; refSh = h / ds;
+    GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   
+    downsampleLuma(ref, w, ds, refSw, refSh, aaL);
+}
+
+bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
+{
+    enum { MAX_R = 12 };   
+    int ds = refDs, sw = refSw, sh = refSh;
+    GSPGPU_InvalidateDataCache(img, (u32)refW * refH * 2);
+    downsampleLuma(img, refW, ds, sw, sh, aaR);
+
+    int r = maxShiftPx / ds;
+    if (r < 2) r = 2;
+    if (r > MAX_R) r = MAX_R;
+
+    int x0 = r, x1 = sw - r, y0 = r, y1 = sh - r;
+    if (x1 <= x0 || y1 <= y0) return false;
+
+    static u32 cost[2 * MAX_R + 1][2 * MAX_R + 1];
+    u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
+    u64 total = 0; int count = 0;
+    for (int sy = -r; sy <= r; sy++)
+        for (int sx = -r; sx <= r; sx++) {
+            u32 c = 0;
+            for (int y = y0; y < y1; y += 2) {
+                const u8 *lr = aaL + y * sw;
+                const u8 *ir = aaR + (y - sy) * sw - sx;   
+                for (int x = x0; x < x1; x++) {
+                    int d = (int)lr[x] - (int)ir[x];
+                    c += (u32)(d < 0 ? -d : d);
+                }
+            }
+            cost[sy + r][sx + r] = c;
+            total += c; count++;
+            if (c < best) { best = c; bdx = sx; bdy = sy; }
+        }
+
+    if (bdx == -r || bdx == r || bdy == -r || bdy == r) return false;
+    if ((float)best > 0.92f * (float)total / count) { *dx = 0.0f; *dy = 0.0f; return true; }
+
+    float fx = (float)bdx, fy = (float)bdy;
+    fx += subPixel(cost[bdy + r][bdx + r - 1], cost[bdy + r][bdx + r], cost[bdy + r][bdx + r + 1]);
+    fy += subPixel(cost[bdy + r - 1][bdx + r], cost[bdy + r][bdx + r], cost[bdy + r + 1][bdx + r]);
+    *dx = fx * ds;
+    *dy = fy * ds;
+    return true;
+}
