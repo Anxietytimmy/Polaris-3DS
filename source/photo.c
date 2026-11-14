@@ -256,7 +256,7 @@ void printPhotoStatus(void)
     if (st == 1) snprintf(msg, sizeof msg, " Photo: saving...");
     else if (st == 2) snprintf(msg, sizeof msg, " Photo: saved POL_%04d", job.num);
     else if (st == 3) snprintf(msg, sizeof msg, " Photo: save failed");
-    printf("\x1b[29;1H%-39s", msg);
+    printf("\x1b[30;1H%-39s", msg);
 }
 
 bool photoBusy(void)

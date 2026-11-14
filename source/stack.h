@@ -7,7 +7,7 @@ bool stackBegin(int w, int h, int frames);
 bool stackAdd(const u16 *frame);
 int stackCount(void);
 int stackSkipped(void);
-u8 *stackFinish(int *w, int *h);
+u8 *stackFinish(int *w, int *h, bool boost, float *gainOut);
 void stackAbort(void);
 
 #endif

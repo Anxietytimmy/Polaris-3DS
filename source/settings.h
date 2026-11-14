@@ -82,10 +82,13 @@ static const DistOpt DISTS[] = {
 
 #define NUM_DISTS (int)(sizeof(DISTS) / sizeof(DISTS[0]))
 
-typedef struct { const char *name; int frames; } StackOpt;
+typedef struct { const char *name; int frames; bool boost; } StackOpt;
 static const StackOpt STACKS[] = {
-    { "Off", 0 }, { "4 frames", 4 }, { "8 frames", 8 }, { "16 frames", 16 },
+    { "Off", 0, false },
+    { "4 frames", 4, true }, { "8 frames", 8, true }, { "16 frames", 16, true },
+    { "16 (denoise only)", 16, false },
 };
+
 #define NUM_STACKS (int)(sizeof(STACKS) / sizeof(STACKS[0]))
 
 static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };

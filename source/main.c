@@ -934,12 +934,13 @@ int main(void)
             if (done) {
                 int added = stackCount(), skippedN = stackSkipped();
                 int w, h;
-                u8 *rgb = stackFinish(&w, &h);
+                float gain = 1.0f;
+                u8 *rgb = stackFinish(&w, &h, STACKS[s.stack].boost, &gain);
                 stacking = false;
                 applyImageSettings(&s);   
                 if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
                 if (rgb) startPhotoRGB(&s, rgb, w, h);
-                snprintf(alignMsg, sizeof alignMsg, " Low light: %d stacked, %d skipped", added, skippedN);
+                snprintf(alignMsg, sizeof alignMsg, " Low light: %d stacked %d skip x%.1f", added, skippedN, gain);
             } else {
                 snprintf(alignMsg, sizeof alignMsg, " Stacking %d/%d (skipped %d)...", stackCount(), STACKS[s.stack].frames, stackSkipped());
             }
