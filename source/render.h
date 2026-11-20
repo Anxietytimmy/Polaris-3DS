@@ -3,7 +3,7 @@
 
 #include <3ds.h>
 
-
-void renderUploadPicture(const u16 *pic, int w, int h);
+// Upload images plus a 3D component if needed
+void renderUploadPicture(const u16 *pic, int w, int h, int eye);
 
 #endif 

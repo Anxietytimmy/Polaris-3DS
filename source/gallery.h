@@ -7,6 +7,7 @@ void galleryOpen(void);
 void galleryStep(int dir);
 void galleryRedrawInfo(void);
 bool galleryPictureSize(int *w, int *h);
+bool galleryIsStereo(void);
 void galleryFree(void);
 
 #endif

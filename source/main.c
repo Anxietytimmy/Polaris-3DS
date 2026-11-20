@@ -50,6 +50,7 @@
 //THrough a mirror, inverted is made right
 
 static bool canWide = true;
+static bool can3D = true;
 
 
 //Leave your insides by the door
@@ -164,6 +165,9 @@ static shaderProgram_s program;
 static int uLocProjection;
 static C3D_Mtx projection;
 static C3D_RenderTarget *target = NULL;
+// Stereo 3D
+static C3D_RenderTarget *targetR = NULL; 
+static bool stereoOn = false;
 static C3D_Tex tex[2][2]; //2x buffer [set][eye]
 static int texSet = 0; // Set in use by frame
 static u16 *staging; //camera frame
@@ -179,6 +183,40 @@ static void createTarget(bool wide)
     C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
     // Flip 90 degrees because 3ds screens are weird
     Mtx_OrthoTilt(&projection, 0.0f, screenW, (float)TOP_H, 0.0f, 0.0f, 1.0f, true);
+}
+
+// Hey man can we just set a flag or smth
+// yeah here
+// deth
+static bool isWideNow(void)
+{
+    return screenW > 400.0f;
+}
+
+// switch the display into 3D <--> 800px
+static void setStereo(bool on, bool wide)
+{
+    if (on && !can3D) on = false;
+    if (on) 
+    {
+        if (stereoOn) return;
+        gfxSetWide(false);
+        createTarget(false);
+        gfxSet3D(true);
+        targetR = C3D_RenderTargetCreate(TOP_H, 400, GPU_RB_RGBA8, -1);
+        C3D_RenderTargetSetOutput(targetR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+        stereoOn = true;
+    }   else {
+        if (!stereoOn && isWideNow() == (wide && canWide)) return ;
+            if (stereoOn) {
+                C3D_RenderTargetDelete(targetR);
+                targetR = NULL;
+                gfxSet3D(false);
+                stereoOn = false;
+            }
+            gfxSetWide(wide && canWide);
+            createTarget(wide && canWide);
+    }
 }
 
 static void gpuInit(bool wide)
@@ -230,6 +268,7 @@ static void gpuExit(void)
     for (int i = 0; i < 2; i++)
         for(int e = 0; e < 2; e++)
             C3D_TexDelete(&tex[i][e]);
+    if (targetR) C3D_RenderTargetDelete(targetR);
     C3D_RenderTargetDelete(target);
     shaderProgramFree(&program);
     DVLB_Free(vshDvlb);
@@ -345,12 +384,23 @@ static void computeLayout(const Settings *s)
         applyXf(&rightXf, camW, camH, &xBot, &yTmp);
         float rightEdge = fminf(xTop, xBot);
         if (rightEdge > canvasX1) canvasX1 = rightEdge;
+    } else if (s->mode == MODE_3D) {
+        // Properly shift and display image
+        float xTL, xBL, xTR, xBR, yTmp;
+        applyXf(&rightXf, 0.0f, 0.0f, &xTL, &yTmp);
+        applyXf(&rightXf, 0.0f, camH, &xBL, &yTmp);
+        applyXf(&rightXf, camW, 0.0f, &xTR, &yTmp);
+        applyXf(&rightXf, camW, camH, &xBR, &yTmp);
+        float l = fmaxf(xTL, xBL), r = fminf(xTR, xBR);
+        if (l > 0.0f) canvasX0 = ceilf(l);
+        if (r < camW) canvasX1 = floorf(r);
+        if (canvasX1 - canvasX0 < 16.0f) { canvasX0 = 0.0f; canvasX1 = camW;}
     }
     float cw = canvasX1 - canvasX0, ch = camH;
     extPct = (cw - camW) / camW * 100.0f;
 
     // Allow for displaying in both modes without fuckery
-    float px = s->wide ? 2.0f : 1.0f;
+    float px = isWideNow() ? 2.0f : 1.0f;
     float physW, physH;
     if (cw * 240.0f >= ch * 400.0f) { physW = 400.0f; physH = 400.0f * ch / cw; }
     else { physH = 240.0f; physW = 240.0f * cw / ch; }
@@ -452,20 +502,31 @@ static void useTexture(bool textured)
 
 
 //The Word that describes this is redacted
-static void renderFrame(const Settings *s)
+static void renderView(const Settings *s, C3D_RenderTarget * t, int eye)
 {
     //get/clear render targets
-    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
-    C3D_FrameDrawOn(target);
+    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
  
     useTexture(true);
- 
-    // Use the left camera as a reference
-    C3D_TexBind(0, &tex[texSet][0]);
-    imageStrip(&IDENTITY, 0.0f, camW, 1.0f, 1.0f);
- 
-    if (s->mode == MODE_ALIGN) {
+    
+    // if 3D is enabled then use both cameras to align.
+    if (eye == 1) 
+    {
+        C3D_TexBind(0, &tex[texSet][1]);
+        imageStrip(&rightXf, 0.0f, camW, 1.0f, 1.0f);
+    } else {
+        // Use the left camera as a reference
+        C3D_TexBind(0, &tex[texSet][0]);
+        imageStrip(&IDENTITY, 0.0f, camW, 1.0f, 1.0f);
+    }
+
+    if (eye >= 0)
+    {
+        // las voces
+        // It gets better
+    } else if  (s->mode == MODE_ALIGN) {
         // Offset R image by 50%, depends on calibration if seems are there or not
         C3D_TexBind(0, &tex[texSet][1]);
         imageStrip(&rightXf, 0.0f, camW, 0.5f, 0.5f);
@@ -496,7 +557,7 @@ static void renderFrame(const Settings *s)
     if (right < screenW) quad(right, 0, screenW - right, TOP_H, 0x000000);
  
     // Set camera indicator when both cameras are set.
-    float px = s->wide ? 2.0f : 1.0f;
+    float px = isWideNow() ? 2.0f : 1.0f;
     for (int k = 0; k < NUM_CAMS; k++) {
         bool lit = isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
         u32 c = lit ? CAMS[k].color : 0x283228;
@@ -504,27 +565,40 @@ static void renderFrame(const Settings *s)
     }
 }
 
+static void renderFrame(const Settings *s)
+{
+    // get 3D slider states
+    if (s->mode == MODE_3D && stereoOn)
+    {
+        bool depth = osGet3DSliderState() > 0.0f;
+        renderView(s, target, 0);
+        renderView(s, targetR, depth ? 1 : 0);
+    } else {
+        renderView(s, target, -1);
+    }
+}
+
 // upload gallery data
-void renderUploadPicture(const u16 *pic, int w, int h)
+void renderUploadPicture(const u16 *pic, int w, int h, int eye)
 {
     for (int y = 0; y < h; y++)
         memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
     GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][eye ? 1 : 0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
 }
 
 
 
 // Draw image to be viewed
-static void drawGallery(const Settings *s)
+static void drawGallery(C3D_RenderTarget *t, int eye)
 {
-    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
-    C3D_FrameDrawOn(target);
+    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
     int vImgW, vImgH;
     if (!galleryPictureSize(&vImgW, &vImgH)) return;
 
-    float px = s->wide ? 2.0f : 1.0f;
+    float px = isWideNow() ? 2.0f : 1.0f;
     float physW, physH;
     if (vImgW * 240 >= vImgH * 400) { physW = 400.0f; physH = 400.0f * vImgH / vImgW; }
     else  { physH = 240.0f; physW = 240.0f * vImgW / vImgH; }
@@ -533,7 +607,7 @@ static void drawGallery(const Settings *s)
     float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
 
     useTexture(true);
-    C3D_TexBind(0, &tex[0][0]);
+    C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
     vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
     vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
@@ -564,10 +638,10 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 {
     switch (item) 
     {
-    case M_MODE: snprintf(out, n, "%s", MODE_NAMES[s->mode]); break;
+    case M_MODE: snprintf(out, n, "%s%s", MODE_NAMES[s->mode], s->mode == MODE_3D && !can3D ? " (2DS)" : ""); break;
     case M_CAM:  snprintf(out, n, "%s", isDual(s) ? "Outer 1 + 2" : CAMS[s->cam].name); break;
     case M_SIZE:  snprintf(out, n, "%s", SIZES[s->size].name); break;
-    case M_WIDE:  snprintf(out, n, "%s", s->wide ? "800px (wide)" : "400px");
+    case M_WIDE:  snprintf(out, n, "%s", s->mode == MODE_3D ? "400px (3D)" : s->wide ? "800px (wide)" : "400px");
 
     if (!canWide) snprintf(out, n, "400px (Unavailable on 2DS)");
     break;
@@ -584,7 +658,8 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_FMT:   snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
     case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
-    case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, (s->stack && s->mode != MODE_SINGLE) ? " (Single)" : ""); break;
+    case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
+
 
     }
 }
@@ -647,10 +722,13 @@ static bool changeSetting(Settings *s, int item, int dir)
 {
     switch (item) {
     case M_MODE:  s->mode = wrap(s->mode + dir, NUM_MODES);
+    if (s->mode == MODE_3D && !can3D) s->mode = wrap(s->mode + dir, NUM_MODES);
+    setStereo(s->mode == MODE_3D, s->wide);
     computeLayout(s);
     return true;
     case M_CAM:   s->cam  = wrap(s->cam + dir, NUM_CAMS);
     s->mode = MODE_SINGLE;   
+    setStereo(false, s->wide);
     computeLayout(s);
     return true;
     case M_SIZE:  s->size = wrap(s->size + dir, NUM_SIZES);
@@ -659,7 +737,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_RATE:  s->rate = wrap(s->rate + dir, NUM_RATES);
     return true;
     case M_WIDE:
-        if (!canWide) return false;
+        if (!canWide || stereoOn) return false;
         s->wide = !s->wide;
         gfxSetWide(s->wide);
         createTarget(s->wide);   // Make sure render targets fit the given mode
@@ -739,6 +817,7 @@ int main(void)
     CFGU_GetSystemModel(&model);
     cfguExit();
     canWide = (model != CFG_MODEL_2DS);
+    can3D = (model != CFG_MODEL_2DS && model != CFG_MODEL_N2DSXL);
 
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
@@ -804,6 +883,8 @@ int main(void)
                 enterGallery();
             } else {
                 // Restart cameras
+                setStereo(s.mode == MODE_3D, s.wide);
+                computeLayout(&s);
                 restartStream(&s);   
                 drawMenu(&s, menuSel);
             }
@@ -814,8 +895,10 @@ int main(void)
             if (kDown & (KEY_DLEFT  | KEY_L)) step = -1;
             if (step) galleryStep(step);
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
+            setStereo(galleryIsStereo(), s.wide);
             C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-            drawGallery(&s);
+            drawGallery(target, 0);
+            if (stereoOn) drawGallery(targetR, osGet3DSliderState() > 0.0f ? 1 : 0);
             C3D_FrameEnd(0);
             continue;
         }
@@ -831,7 +914,7 @@ int main(void)
         if (kDown & KEY_Y)      { restart |= changeSetting(&s, M_CAM, +1);   redraw = true; }
         if (kDown & KEY_X)      { restart |= changeSetting(&s, M_WIDE, +1);  redraw = true; }
         if (kDown & KEY_A)  {if (isDual(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
-            else snprintf(alignMsg, sizeof alignMsg, " Auto align needs a Dual mode");
+            else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             redraw = true;
         }
         if (kDown & (KEY_L | KEY_R)) photoPending = true;
@@ -902,14 +985,14 @@ int main(void)
         // Pending photos to save
         if (photoPending) {
             photoPending = false;
-            if (STACKS[s.stack].frames > 0 && s.mode == MODE_SINGLE) {
+            if (STACKS[s.stack].frames > 0 && (s.mode == MODE_SINGLE || s.mode == MODE_DUAL)) {
                 // low light
                 if (!stacking && !photoBusy()) {
                     if (stackBegin((int)camW, (int)camH, STACKS[s.stack].frames)) {
                         stacking = true;
                         // lock exposure and WB 
-                        CAMU_SetAutoExposure(CAMS[s.cam].select, false);
-                        CAMU_SetAutoWhiteBalance(CAMS[s.cam].select, false);
+                        CAMU_SetAutoExposure(activeSelect(&s), false);
+                        CAMU_SetAutoWhiteBalance(activeSelect(&s), false);
                         if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
                     } else {
                         snprintf(alignMsg, sizeof alignMsg, " Low light: out of memory");
@@ -918,19 +1001,26 @@ int main(void)
                 }
             } else if (isDual(&s)) {
                 int l = s.swapLR ? 1 : 0;
-                    if (s.mode == MODE_DUAL && s.alignOnShot && !photoBusy()) {
+                    if ((s.mode == MODE_DUAL || s.mode == MODE_3D) && s.alignOnShot && !photoBusy()) {
                         doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
                     if (!showCal) drawMenu(&s, menuSel);
                 }
-                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)camW, (int)camH, &rightXf, (int)canvasX1);
+                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)camW, (int)camH, &rightXf,(int)canvasX0, (int)canvasX1);
             } else {
-                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)camW, (int)camH, &rightXf, (int)canvasX1);
+                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)camW, (int)camH, &rightXf, (int)canvasX0, (int)canvasX1);
             }
         }
 
         if (stacking) {
-            bool done = stackAdd(bufs[p][readyIdx[p]]);
+            bool done;
+            if (isDual(&s)) {
+                int l = s.swapLR ? 1 : 0;
+                done = stackAdd(bufs[l][readyIdx[l]]);
+                if (!done) done = stackAdd(bufs[l ^ 1][readyIdx[l ^ 1]]);
+            } else {
+                done = stackAdd(bufs[p][readyIdx[p]]);
+            }
             if (done) {
                 int added = stackCount(), skippedN = stackSkipped();
                 int w, h;
@@ -948,6 +1038,7 @@ int main(void)
         }
 
         printPhotoStatus();
+
 
 
 

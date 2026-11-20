@@ -26,6 +26,7 @@ static int vImgW = 0, vImgH = 0;
 static int galOrigW = 0, galOrigH = 0, galShrink = 1;
 static long galBytes = 0;
 static char galErr[40] = "";
+static bool galStereo = false;
 
 // Get filename
 static bool isImageName(const char *n)
@@ -63,7 +64,8 @@ static void galleryScan(void)
 }
 
 // Converts picture data to textures
-static void uploadPicture(const u8 *rgb, int w, int h)
+// rgb = scrW width, uploads W x H region at column X0
+static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye)
 {
     int f = 1;
     while ((w / f) > TEX_W || (h / f) > TEX_H) f++;
@@ -75,14 +77,14 @@ static void uploadPicture(const u8 *rgb, int w, int h)
         for (int x = 0; x < ow; x++) {
             u32 r = 0, g = 0, b = 0;
             for (int j = 0; j < f; j++) {
-                const u8 *src = rgb + ((size_t)(y * f + j) * w + x * f) * 3;
+                const u8 *src = rgb + ((size_t)(y * f + j) * scrW + x0 + x * f) * 3;
                 for (int i = 0; i < f; i++) { r += src[0]; g += src[1]; b += src[2]; src += 3; }
             }
             u32 n = (u32)(f * f);
             r /= n; g /= n; b /= n;
             pic[y * ow + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         }
-    renderUploadPicture(pic, ow, oh);   // main.c does the GPU part
+    renderUploadPicture(pic, ow, oh, eye);   // main.c does the GPU part
     free(pic);
     vImgW = ow; 
     vImgH = oh; 
@@ -101,8 +103,9 @@ void galleryRedrawInfo(void)
         if (galErr[0]) {
             printf(" \x1b[31m%s\x1b[0m\n", galErr);
         } else {
-            printf(" %d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
-            if (galShrink > 1) printf(" (shown at 1/%d size)\n", galShrink);
+            if (galStereo) printf(" %d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
+            else           printf(" %d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
+             if (galShrink > 1) printf(" (shown at 1/%d size)\n", galShrink);
         }
     }
     printf("\x1b[24;1H D-Pad L/R or L/R: browse\n");
@@ -114,6 +117,7 @@ static void galleryLoad(int idx)
 {
     galErr[0] = '\0';
     vImgW = vImgH = 0;
+    galStereo = false;
     if (galCount == 0) return;
     char path[96];
     snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
@@ -129,7 +133,15 @@ static void galleryLoad(int idx)
         return;
     }
     galOrigW = w; galOrigH = h;
-    uploadPicture(rgb, w, h);
+
+    // Upload 3D data if the image is actually 3D, insane concept I know
+    galStereo = (strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d")) && w >= 2;
+    if (galStereo) {
+        uploadPicture(rgb, w, w / 2, w / 2, h, 1);
+        uploadPicture(rgb, w, 0, w / 2, h, 0);
+    }   else {
+        uploadPicture(rgb, w, 0, w, h, 0);
+    }
     stbi_image_free(rgb);
 }
 
@@ -159,4 +171,10 @@ bool galleryPictureSize(int *w, int *h)
 {
     *w = vImgW; *h = vImgH;
     return vImgW > 0 && vImgH > 0;
+}
+
+// 3D if true
+bool galleryIsStereo(void)
+{
+    return galStereo && vImgW > 0;
 }

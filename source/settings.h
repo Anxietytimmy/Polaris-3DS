@@ -70,8 +70,8 @@ static const WbOpt WBS[] = {
 #define NUM_WBS (int)(sizeof(WBS) / sizeof(WBS[0]))
 
 // View modes, for extended vs single camera
-enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, NUM_MODES };
-static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test" };
+enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, MODE_3D, NUM_MODES };
+static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test", "3D" };
 
 // Distance from subject
 typedef struct { const char *name; float mm; } DistOpt;
@@ -86,7 +86,8 @@ typedef struct { const char *name; int frames; bool boost; } StackOpt;
 static const StackOpt STACKS[] = {
     { "Off", 0, false },
     { "4 frames", 4, true }, { "8 frames", 8, true }, { "16 frames", 16, true },
-    { "16 (denoise only)", 16, false },
+    { "16 denoise", 16, false }, { "32 frames", 32, true}, { "32 denoise", 32, false},
+    { "64 denoise", 64, false }, {"64 frames", 64, true}
 };
 
 #define NUM_STACKS (int)(sizeof(STACKS) / sizeof(STACKS[0]))

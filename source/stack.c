@@ -10,7 +10,7 @@
 #include "autoalign.h"
 
 // How much a frame can shift from the previous one visually and still count towards the final result
-#define STACK_MAX_SHIFT 40
+#define STACK_MAX_SHIFT 48
 
 static u16 *accR = NULL, *accG = NULL, *accB = NULL;
 static u8 *accN = NULL;
@@ -126,6 +126,7 @@ static inline int avg12(u32 sum, int c)
 }
 
 // Build black levels and gain
+// What do you mean a night mode should in fact, boost brightness
 static float buildBoostLut(u8 *lut, size_t n, int frames)
 {
     // Histogram of the brightest channel of each pixel

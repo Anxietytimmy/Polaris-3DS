@@ -24,6 +24,7 @@ typedef struct {
     u16 *left, *right;
     Affine xf;
     int outW;
+    int outX0;
     float feather;
     u8 *rgb;
 } PhotoJob;
@@ -45,12 +46,12 @@ static bool fileExists(const char *path)
 // Find a sutable name
 static int findFreeNumber (int start)
 {
-    static const char *suffix[] = { ".jpg", ".png", "_L.jpg", "_L.png" };
+    static const char *suffix[] = { ".jpg", ".png", "_L.jpg", "_L.png", "_3D.jpg", "_3D.png" };
     char path[64];
     for (int n = start; n < 10000; n++) 
     {
         bool used = false;
-        for (int i = 0; i < 4 && !used; i++)
+        for (int i = 0; i < 6 && !used; i++)
         {
             snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d%s", n, suffix[i]);
             used = fileExists(path);
@@ -138,6 +139,42 @@ static u8 *stitch(const PhotoJob *j)
     return rgb;
 }
 
+// Between anyone who reads this dumpster fire and me for a sec
+// Theres plenty of times where I wanted to give up, and I don't mean just now.
+// Plenty of things have happened to make me want to give up 
+// I have had feelings of suicide down to not many things keeping me going 
+// except one thing, getting better
+// don't give up. You're going through hell, why stop in it? - Adam
+
+// Use calibration data to properly display a 3D image
+static u8 *sideBySide(const PhotoJob *j)
+{
+    int w = j->w, h = j->h, x0 = j->outX0, ew = j->outW - j->outX0;
+    if (ew <= 0) return NULL;
+    u8 *rgb = malloc((size_t)ew * 2 * h * 3);
+    if (!rgb) return NULL;
+    const Affine *m = &j->xf;
+    float det = m->a * m->d - m->b * m->c;
+    float ia = m->d / det, ib = -m->b / det, ic = -m->c / det, id = m->a / det;
+
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < ew; x++) {
+            u8 *oL = rgb + ((size_t)y * ew * 2 + x) * 3;
+            u8 *oR = oL + (size_t)ew * 3;
+            float L[3], R[3];
+            unpack565(j->left[y * w + x0 + x], &L[0], &L[1], &L[2]);
+            float dx = (x0 + x) - m->tx, dy = y - m->ty;
+            if (!sample565(j->right, w, h, ia * dx + ib * dy, ic * dx + id * dy, R)) R[0] = R[1] = R[2] = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                oL[c] = (u8)(L[c] + 0.5f);
+                float v = R[c] + 0.5f;
+                oR[c] = (u8)(v > 255.0f ? 255.0f : v);
+            }
+        }
+    return rgb;
+
+}
+
 // I mean I have no idea what this does but if I squint I think it says save image?
 // oh mah gaw
 static bool writeImage(const char *path, int w, int h, const u8 *rgb, bool png)
@@ -157,12 +194,18 @@ static void photoWorker(void *arg)
     bool ok;
     u8 *rgb;
 
+    // I came out of a bender holy FUCK AM I FUCKIN JOHN ELSE IF 
     if (j->rgb) {
         // On low light stacks, save directly since most of our work is done already.
         snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
         ok = writeImage(path, j->w, j->h, j->rgb, j->png);
         free(j->rgb);
         j->rgb = NULL;
+    } else if (j->mode == MODE_3D) {
+        rgb = sideBySide(j);
+        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_3D.%s", j->num, ext);
+        ok = writeImage(path, 2 * (j->outW - j->outX0), j->h, rgb, j->png);
+        free(rgb);
     } else if (j->mode == MODE_DUAL) {
         rgb = stitch(j);
         snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
@@ -214,15 +257,14 @@ static void launchWorker(void)
 }
 
 // Give frames to worker 
-void startPhoto(const Settings *s, const u16 *left, const u16 *right,
-                int w, int h, const Affine *xf, int outW)
+void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW)
 {
     if (photoState == 1) return;   // still saving the previous photo
     waitPhotoThread();
 
     size_t bytes = (size_t)w * h * 2;
     job.mode = s->mode; job.w = w; job.h = h; job.png = s->png;
-    job.xf = *xf; job.outW = outW; job.feather = 24.0f * w / 640.0f;
+    job.xf = *xf; job.outW = outW; job.outX0 = outX0; job.feather = 24.0f * w / 640.0f;
     job.left  = malloc(bytes);
     job.right = right ? malloc(bytes) : NULL;
     if (!job.left || (right && !job.right)) {
