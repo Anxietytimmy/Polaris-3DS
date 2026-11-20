@@ -2,8 +2,22 @@
 #define POLARIS_RENDER_H
 
 #include <3ds.h>
+#include "settings.h"
+
+void renderInit(bool wide, bool allowWide, bool allow3D);
+void renderExit(void);
+
+bool renderIsWide(void);
+bool renderStereoOn(void);
+void renderSetStereo(bool on, bool wide);
+
+void renderNextTextureSet(void);
+void renderUploadFrame(const u16 *cam, int eye);
+void renderFrame(const Settings *s);
+
 
 // Upload images plus a 3D component if needed
 void renderUploadPicture(const u16 *pic, int w, int h, int eye);
+void renderGallery(int w, int h);
 
 #endif 

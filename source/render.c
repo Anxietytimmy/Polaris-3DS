@@ -1,0 +1,350 @@
+// What the fuck is a mesh shader I just got home
+// anyways, this handles rendering, shocker I know
+
+#include <3ds.h>
+#include <citro3d.h>
+#include <string.h>
+#include "settings.h"
+#include "layout.h"
+#include "render.h"
+#include "vshader_shbin.h"
+
+static bool canWide = true;
+static bool can3D = true;
+
+// Render targets, RGBA8 to RGB8 for top display
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+// Transfer RGB565 camera data to a texture
+#define TEXTURE_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+// Rendering parameters   
+static DVLB_s *vshDvlb;
+static shaderProgram_s program;
+static int uLocProjection;
+static C3D_Mtx projection;
+static C3D_RenderTarget *target = NULL;
+// Stereo 3D
+static C3D_RenderTarget *targetR = NULL; 
+static bool stereoOn = false;
+static C3D_Tex tex[2][2]; //2x buffer [set][eye]
+static int texSet = 0; // Set in use by frame
+static u16 *staging; //camera frame
+static float screenW = 400.0f;
+
+// Create render targets, also check for 800px
+static void createTarget(bool wide)
+{
+    if (target) C3D_RenderTargetDelete(target);
+    screenW = wide ? 800.0f : 400.0f;
+    target = C3D_RenderTargetCreate(TOP_H, (int)screenW, GPU_RB_RGBA8, -1);
+    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    // Flip 90 degrees because 3ds screens are weird
+    Mtx_OrthoTilt(&projection, 0.0f, screenW, (float)TOP_H, 0.0f, 0.0f, 1.0f, true);
+}
+
+// Hey man can we just set a flag or smth
+// yeah here
+// deth
+bool renderIsWide(void)
+{
+    return screenW > 400.0f;
+}
+
+// switch the display into 3D <--> 800px
+void renderSetStereo(bool on, bool wide)
+{
+    if (on && !can3D) on = false;
+    if (on) 
+    {
+        if (stereoOn) return;
+        gfxSetWide(false);
+        createTarget(false);
+        gfxSet3D(true);
+        targetR = C3D_RenderTargetCreate(TOP_H, 400, GPU_RB_RGBA8, -1);
+        C3D_RenderTargetSetOutput(targetR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+        stereoOn = true;
+    }   else {
+        if (!stereoOn && renderIsWide() == (wide && canWide)) return ;
+            if (stereoOn) {
+                C3D_RenderTargetDelete(targetR);
+                targetR = NULL;
+                gfxSet3D(false);
+                stereoOn = false;
+            }
+            gfxSetWide(wide && canWide);
+            createTarget(wide && canWide);
+    }
+}
+
+
+void renderInit(bool wide, bool allowWide, bool allow3D)
+{
+    canWide = allowWide;
+    can3D = allow3D;
+    gfxSetWide(wide && canWide);
+    // Init buffers
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+
+    // load and bind shader
+    vshDvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &vshDvlb->DVLE[0]);
+    C3D_BindProgram(&program);
+    // Give shader projection values
+    uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+
+    // Get and set attributes (position texcoord color)
+    C3D_AttrInfo *ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
+
+    // Disable depth/culling
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    // Alpha blend dual mode textures
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+
+
+    // Create and configure textures
+    for (int i = 0; i < 2; i++)
+        for(int e = 0; e < 2; e++)
+        {
+            C3D_TexInit(&tex[i][e], TEX_W, TEX_H, GPU_RGB565);
+            C3D_TexSetFilter(&tex[i][e], GPU_LINEAR, GPU_LINEAR);  
+            C3D_TexSetWrap(&tex[i][e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        }
+
+    staging = linearAlloc(TEX_W * TEX_H * 2);
+    memset(staging, 0, TEX_W * TEX_H * 2);
+    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
+ 
+    createTarget(wide && canWide);
+}
+
+
+void renderExit(void)
+{
+    linearFree(staging);
+    for (int i = 0; i < 2; i++)
+        for(int e = 0; e < 2; e++)
+            C3D_TexDelete(&tex[i][e]);
+    if (targetR) C3D_RenderTargetDelete(targetR);
+    C3D_RenderTargetDelete(target);
+    shaderProgramFree(&program);
+    DVLB_Free(vshDvlb);
+    C3D_Fini();
+}
+
+// Copy cam frame into texture
+// eye: 0 = left / single camera, 1 = right camera. Goes into the current texture set.
+void renderUploadFrame(const u16 *cam, int eye)
+{
+    C3D_Tex *dst = &tex[texSet][eye ? 1 : 0];
+    #define GPU_RESTRIDE 1
+    int w = (int)view.camW, h = (int)view.camH;
+    #if GPU_RESTRIDE
+        // copy textures with the GPU instead of having the CPU poorly pretend it can
+        u32 rowUnits = (u32)(w * 2) / 16;
+        u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
+        C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
+    #else
+        GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
+
+        for (int y = 0; y < h; y++)
+            memcpy(staging + y * TEX_W, cam + y * w, w * 2);
+        GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
+    #endif
+
+        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+
+}
+
+static float texV(float py) { return py / TEX_H; }
+
+static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
+{
+    C3D_ImmSendAttrib(x, y, 0.5f, 1.0f);
+    C3D_ImmSendAttrib(u, v, 0.0f, 0.0f);
+    C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, alpha);
+}
+
+
+// m8 its a fockin rectangle now
+static void quad(float x, float y, float w, float h, u32 rgb)
+{
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, 0, 0, rgb, 1.0f);
+    vtx(x, y + h, 0, 0, rgb, 1.0f);
+    vtx(x + w, y, 0, 0, rgb, 1.0f);
+    vtx(x + w, y + h, 0, 0, rgb, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+// I'm loosing my fucking mind good god
+// Draw a vertial strip of the camera image based on its location
+static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
+{
+    const float pu[4] = { ua, ua, ub, ub };
+    const float pv[4] = { 0.0f, view.camH, 0.0f, view.camH };
+    const float pa[4] = { aL, aL, aR, aR };
+ 
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    for (int i = 0; i < 4; i++) {
+        float cx, cy;
+        applyXf(m, pu[i], pv[i], &cx, &cy);
+        float sx = view.originX + (cx - view.canvasX0) * view.kx;
+        float sy = view.originY + cy * view.ky;
+        vtx(sx, sy, pu[i] / TEX_W, texV(pv[i]), 0xFFFFFF, pa[i]);
+    }
+    C3D_ImmDrawEnd();
+}
+
+static void useTexture(bool textured)
+{
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    if (textured) {
+        // Color comes from the camera data while alpha from vertex
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    } else {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    }
+}
+
+
+//The Word that describes this is redacted
+static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
+{
+    //get/clear render targets
+    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(t);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+ 
+    useTexture(true);
+    
+    // if 3D is enabled then use both cameras to align.
+    if (eye == 1) 
+    {
+        C3D_TexBind(0, &tex[texSet][1]);
+        imageStrip(&view.rightXf, 0.0f, view.camW, 1.0f, 1.0f);
+    } else {
+        // Use the left camera as a reference
+        C3D_TexBind(0, &tex[texSet][0]);
+        imageStrip(&IDENTITY, 0.0f, view.camW, 1.0f, 1.0f);
+    }
+
+    if (eye >= 0)
+    {
+        // las voces
+        // It gets better
+    } else if  (s->mode == MODE_ALIGN) {
+        // Offset R image by 50%, depends on calibration if seems are there or not
+        C3D_TexBind(0, &tex[texSet][1]);
+        imageStrip(&view.rightXf, 0.0f, view.camW, 0.5f, 0.5f);
+    }
+    else if (s->mode == MODE_DUAL) {
+        // Here the right image instead extends the left camera's
+        // We find where the edge of the left camera is, and then overlay the corresponding data in the blanks to extend it
+        float seamU = (view.camW - view.rightXf.tx - view.rightXf.b * view.camH * 0.5f) / view.rightXf.a;
+        float feather = 24.0f * view.camW / 640.0f;
+        if (seamU < view.camW) {
+            if (seamU < 0.0f) seamU = 0.0f;
+            float fadeStart = seamU - feather < 0.0f ? 0.0f : seamU - feather;
+            C3D_TexBind(0, &tex[texSet][1]);
+            if (seamU > fadeStart) imageStrip(&view.rightXf, fadeStart, seamU, 0.0f, 1.0f);
+            imageStrip(&view.rightXf, seamU, view.camW, 1.0f, 1.0f);
+        }
+    }
+ 
+    useTexture(false);
+ 
+    // Anything outside our region gets masked
+    float right = view.originX + view.dispW;
+    if (view.originY > 0.0f) {
+        quad(0, 0, screenW, view.originY, 0x000000);
+        quad(0, view.originY + view.dispH, screenW, TOP_H - view.originY - view.dispH, 0x000000);
+    }
+    if (view.originX > 0.0f) quad(0, 0, view.originX, TOP_H, 0x000000);
+    if (right < screenW) quad(right, 0, screenW - right, TOP_H, 0x000000);
+ 
+    // Set camera indicator when both cameras are set.
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    for (int k = 0; k < NUM_CAMS; k++) {
+        bool lit = isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
+        u32 c = lit ? CAMS[k].color : 0x283228;
+        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
+    }
+}
+
+void renderFrame(const Settings *s)
+{
+    // get 3D slider states
+    if (s->mode == MODE_3D && stereoOn)
+    {
+        bool depth = osGet3DSliderState() > 0.0f;
+        renderView(s, target, 0);
+        renderView(s, targetR, depth ? 1 : 0);
+    } else {
+        renderView(s, target, -1);
+    }
+}
+
+// upload gallery data
+void renderUploadPicture(const u16 *pic, int w, int h, int eye)
+{
+    for (int y = 0; y < h; y++)
+        memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
+    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][eye ? 1 : 0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+}
+
+// Draw image to be viewed
+static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
+{
+    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(t);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+    if (vImgW <= 0 || vImgH <= 0) return;
+
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    float physW, physH;
+    if (vImgW * 240 >= vImgH * 400) { physW = 400.0f; physH = 400.0f * vImgH / vImgW; }
+    else  { physH = 240.0f; physW = 240.0f * vImgW / vImgH; }
+    float w = physW * px, h = physH;
+    float x = (400.0f * px - w) / 2.0f, y = (TOP_H - h) / 2.0f;
+    float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
+
+    useTexture(true);
+    C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
+    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+// Next frame writes the texture set the GPU isn't drawing from
+void renderNextTextureSet(void) { texSet ^= 1; }
+
+bool renderStereoOn(void) { return stereoOn; }
+
+// Gallery picture
+void renderGallery(int w, int h)
+{
+    drawGallery(target, 0, w, h);
+    if (stereoOn) drawGallery(targetR, osGet3DSliderState() > 0.0f ? 1 : 0, w, h);
+}

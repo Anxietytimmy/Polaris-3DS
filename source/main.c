@@ -11,6 +11,7 @@
 #include "gallery.h"
 #include "render.h"
 #include "stack.h"
+#include "layout.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,18 +25,6 @@
 //Can't be helped
 
 //You called me, so here I am
-// Render targets, RGBA8 to RGB8 for top display
-#define DISPLAY_TRANSFER_FLAGS \
-    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
-     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
-     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
-
-
-// Transfer RGB565 camera data to a texture
-#define TEXTURE_TRANSFER_FLAGS \
-    (GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
-     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
-     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
 
 //You are a worm through time
@@ -141,481 +130,40 @@ static void recoverPort(const Settings *s, int p)
     armReceive(s, p, readyIdx[p] ^ 1); // dont overwrite currently drawn frame
 }
 
-// Calibration data, any bullshit can be adjusted manually
-static CAMU_StereoCameraCalibrationData cal;
-static bool calOk = false;
-static float baselineMm = 35.0f; // Base distance between outer cameras
-static float aovDeg = 65.0f; // Diagonal FOV
-static float calFocalPx = 0.0f; // Focal length in pixels 
-
-static void loadCalibration(void)
-{
-    memset(&cal, 0, sizeof cal);
-    calOk = R_SUCCEEDED(CAMU_GetStereoCameraCalibrationData(&cal)) && cal.imageWidth > 0;
-    if (!calOk) return;
-    if (cal.distanceCameras > 20.0f && cal.distanceCameras < 60.0f) baselineMm = cal.distanceCameras;
-    if (cal.angleOfViewLeft > 30.0f && cal.angleOfViewLeft < 90.0f) aovDeg = cal.angleOfViewLeft;
-    // Calculate focal lenghts
-    if (cal.distanceToChart > 50.0f && fabsf(cal.translationX) > 1.0f) calFocalPx = fabsf(cal.translationX) * cal.distanceToChart / baselineMm;
-}
-
-// Wait fuck we have a GPU. fahhhhh
-static DVLB_s *vshDvlb;
-static shaderProgram_s program;
-static int uLocProjection;
-static C3D_Mtx projection;
-static C3D_RenderTarget *target = NULL;
-// Stereo 3D
-static C3D_RenderTarget *targetR = NULL; 
-static bool stereoOn = false;
-static C3D_Tex tex[2][2]; //2x buffer [set][eye]
-static int texSet = 0; // Set in use by frame
-static u16 *staging; //camera frame
-static float screenW = 400.0f;
-
-
-// Create render targets, also check for 800px
-static void createTarget(bool wide)
-{
-    if (target) C3D_RenderTargetDelete(target);
-    screenW = wide ? 800.0f : 400.0f;
-    target = C3D_RenderTargetCreate(TOP_H, (int)screenW, GPU_RB_RGBA8, -1);
-    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
-    // Flip 90 degrees because 3ds screens are weird
-    Mtx_OrthoTilt(&projection, 0.0f, screenW, (float)TOP_H, 0.0f, 0.0f, 1.0f, true);
-}
-
-// Hey man can we just set a flag or smth
-// yeah here
-// deth
-static bool isWideNow(void)
-{
-    return screenW > 400.0f;
-}
-
-// switch the display into 3D <--> 800px
-static void setStereo(bool on, bool wide)
-{
-    if (on && !can3D) on = false;
-    if (on) 
-    {
-        if (stereoOn) return;
-        gfxSetWide(false);
-        createTarget(false);
-        gfxSet3D(true);
-        targetR = C3D_RenderTargetCreate(TOP_H, 400, GPU_RB_RGBA8, -1);
-        C3D_RenderTargetSetOutput(targetR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
-        stereoOn = true;
-    }   else {
-        if (!stereoOn && isWideNow() == (wide && canWide)) return ;
-            if (stereoOn) {
-                C3D_RenderTargetDelete(targetR);
-                targetR = NULL;
-                gfxSet3D(false);
-                stereoOn = false;
-            }
-            gfxSetWide(wide && canWide);
-            createTarget(wide && canWide);
-    }
-}
-
-static void gpuInit(bool wide)
-{
-    // Init buffers
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-
-    // load and bind shader
-    vshDvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
-    shaderProgramInit(&program);
-    shaderProgramSetVsh(&program, &vshDvlb->DVLE[0]);
-    C3D_BindProgram(&program);
-    // Give shader projection values
-    uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
-
-    // Get and set attributes (position texcoord color)
-    C3D_AttrInfo *ai = C3D_GetAttrInfo();
-    AttrInfo_Init(ai);
-    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
-    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
-    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
-
-    // Disable depth/culling
-    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-    C3D_CullFace(GPU_CULL_NONE);
-    // Alpha blend dual mode textures
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-
-
-    // Create and configure textures
-    for (int i = 0; i < 2; i++)
-        for(int e = 0; e < 2; e++)
-        {
-            C3D_TexInit(&tex[i][e], TEX_W, TEX_H, GPU_RGB565);
-            C3D_TexSetFilter(&tex[i][e], GPU_LINEAR, GPU_LINEAR);  
-            C3D_TexSetWrap(&tex[i][e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-        }
-
-    staging = linearAlloc(TEX_W * TEX_H * 2);
-    memset(staging, 0, TEX_W * TEX_H * 2);
-    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
- 
-    createTarget(wide);
-}
-
-static void gpuExit(void)
-{
-    linearFree(staging);
-    for (int i = 0; i < 2; i++)
-        for(int e = 0; e < 2; e++)
-            C3D_TexDelete(&tex[i][e]);
-    if (targetR) C3D_RenderTargetDelete(targetR);
-    C3D_RenderTargetDelete(target);
-    shaderProgramFree(&program);
-    DVLB_Free(vshDvlb);
-    C3D_Fini();
-}
 
 
 
 //We stand around you while you dream
 
-// Geomentry
-// To blend both of the images together.
-// The canvas contains the left camera data while the right gets transformed onto it.
-// The distance is configurable for now although I might just lock it to a given value.
-// Where x^1 = a*x + b*y + tx, y^1 = c*x + d*y + ty
-static Affine rightXf = { 1, 0, 0, 1, 0, 0 };
 
-static float camW = 640.0f, camH = 480.0f;
-static float canvasX0 = 0.0f, canvasX1 = 640.0f;   // Horizontal extension
-static float originX, originY, kx, ky;             // Texture -> display
-static float dispW, dispH;
-static float extPct = 0.0f;     // Extra width
-
-static void applyXf(const Affine *m, float x, float y, float *ox, float *oy)
-{
-    *ox = m->a * x + m->b * y + m->tx;
-    *oy = m->c * x + m->d * y + m->ty;
-}
-
-// Focal length in pixels at the current resolution
-static float focalPx(void)
-{
-    if (calOk && calFocalPx > 0.0f)
-        return calFocalPx * camW / (float)cal.imageWidth;
-    // Fallback to measureing against diagonal image.
-    float diag = sqrtf(camW * camW + camH * camH);
-    return (diag * 0.5f) / tanf(aovDeg * 0.5f * PI_F / 180.0f);
-}
-
-// Given pixel shift between the cameras at a given distance
-static float parallaxPx(float distMm)
-{
-    return focalPx() * baselineMm / distMm;
-}
-
-// Values come from autoalign file
-static bool autoOn = false;
-// Shift/offset at 640x480
-static float autoDx640 = 0.0f;
-static float autoDy640 = 0.0f;
-static char alignMsg[48] = "";
-
-
-// Horizontal shift
-static float currentShift(const Settings *s)
-{
-    float base = autoOn ? autoDx640 * camW / 640.0f : parallaxPx(DISTS[s->dist].mm);
-    return base + (float)s->fineX;
-}
-
-static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
-{
-    AlignResult r = runAutoAlign(left, right, (int)camW, (int)camH, focalPx(), baselineMm);
-    snprintf(alignMsg, sizeof alignMsg, "%s", r.msg);
-    if (!r.ok) return;
-    autoDx640 = r.dx * 640.0f / camW;
-    autoDy640 = r.dy * 640.0f / camW;
-    autoOn = true;
-    s->fineX = 0;
-}
-
-static void computeRightTransform(const Settings *s)
-{
-    float sc = 1.0f, rot = 0.0f, ty = 0.0f;
-    if (calOk && s->calMode != 0) {
-        float sign = (s->calMode == 2) ? -1.0f : 1.0f;
-        float ratio = camW / (float)cal.imageWidth;        // calibration set at imagewidth
-        if (cal.scale > 0.8f && cal.scale < 1.25f)
-            sc = (sign > 0) ? cal.scale : 1.0f / cal.scale;
-        rot = sign * cal.rotationZ * PI_F / 180.0f;
-        ty = sign * cal.translationY * ratio;
-    }
-    // The horizontal placement instead gets set from the distance.
-    // Auto alignment replaces calibration when used.
-    if (autoOn) ty = autoDy640 * camW / 640.0f;
-    float tx = currentShift(s);
-
- 
-    float cs = sc * cosf(rot), sn = sc * sinf(rot);
-    float cx = camW * 0.5f, cy = camH * 0.5f;
-    rightXf.a = cs;  rightXf.b = -sn;
-    rightXf.c = sn;  rightXf.d = cs;
-    // rotate/scale about the image centre, then shift
-    rightXf.tx = cx - (cs * cx - sn * cy) + tx;
-    rightXf.ty = cy - (sn * cx + cs * cy) + ty;
-}
 
 //You can almost hear our words but you forget
-// Comp layouts
-static void computeLayout(const Settings *s)
-{
-    const SizeOpt *z = &SIZES[s->size];
-    camW = z->w;
-    camH = z->h;
-    computeRightTransform(s);
- 
-    canvasX0 = 0.0f;
-    canvasX1 = camW;
-    if (s->mode == MODE_DUAL) {
-        // Set the Right edge of the right image to minimize gaps
-        float xTop, xBot, yTmp;
-        applyXf(&rightXf, camW, 0.0f, &xTop, &yTmp);
-        applyXf(&rightXf, camW, camH, &xBot, &yTmp);
-        float rightEdge = fminf(xTop, xBot);
-        if (rightEdge > canvasX1) canvasX1 = rightEdge;
-    } else if (s->mode == MODE_3D) {
-        // Properly shift and display image
-        float xTL, xBL, xTR, xBR, yTmp;
-        applyXf(&rightXf, 0.0f, 0.0f, &xTL, &yTmp);
-        applyXf(&rightXf, 0.0f, camH, &xBL, &yTmp);
-        applyXf(&rightXf, camW, 0.0f, &xTR, &yTmp);
-        applyXf(&rightXf, camW, camH, &xBR, &yTmp);
-        float l = fmaxf(xTL, xBL), r = fminf(xTR, xBR);
-        if (l > 0.0f) canvasX0 = ceilf(l);
-        if (r < camW) canvasX1 = floorf(r);
-        if (canvasX1 - canvasX0 < 16.0f) { canvasX0 = 0.0f; canvasX1 = camW;}
-    }
-    float cw = canvasX1 - canvasX0, ch = camH;
-    extPct = (cw - camW) / camW * 100.0f;
 
-    // Allow for displaying in both modes without fuckery
-    float px = isWideNow() ? 2.0f : 1.0f;
-    float physW, physH;
-    if (cw * 240.0f >= ch * 400.0f) { physW = 400.0f; physH = 400.0f * ch / cw; }
-    else { physH = 240.0f; physW = 240.0f * cw / ch; }
- 
-    ky = physH / ch;
-    kx = ky * px;
-    dispW = physW * px;
-    dispH = physH;
-    originX = (400.0f * px - dispW) / 2.0f;
-    originY = (TOP_H - dispH) / 2.0f;
-
-}
 
 //This happens more and more now
-// Copy cam frame into texture
-static void uploadFrame(const u16 *cam, C3D_Tex *dst)
-{
-    #define GPU_RESTRIDE 1
-    int w = (int)camW, h = (int)camH;
-    #if GPU_RESTRIDE
-        // copy textures with the GPU instead of having the CPU poorly pretend it can
-        u32 rowUnits = (u32)(w * 2) / 16;
-        u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
-        C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
-    #else
-        GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
-
-        for (int y = 0; y < h; y++)
-            memcpy(staging + y * TEX_W, cam + y * w, w * 2);
-        GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
-    #endif
-
-        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
-
-}
-
-static float texV(float py) { return py / TEX_H; }
-
 
 //You gave us the permission in your regulations
-static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
-{
-    C3D_ImmSendAttrib(x, y, 0.5f, 1.0f);
-    C3D_ImmSendAttrib(u, v, 0.0f, 0.0f);
-    C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, alpha);
-}
 
 
 //We wait in the stains
-// m8 its a fockin rectangle now
-static void quad(float x, float y, float w, float h, u32 rgb)
-{
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, 0, 0, rgb, 1.0f);
-    vtx(x, y + h, 0, 0, rgb, 1.0f);
-    vtx(x + w, y, 0, 0, rgb, 1.0f);
-    vtx(x + w, y + h, 0, 0, rgb, 1.0f);
-    C3D_ImmDrawEnd();
-}
 
 // Follow you into the dark
 // Follow you into the dark dark dark dark
 
-// Draw a vertial strip of the camera image based on its location
-static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
-{
-    const float pu[4] = { ua, ua, ub, ub };
-    const float pv[4] = { 0.0f, camH, 0.0f, camH };
-    const float pa[4] = { aL, aL, aR, aR };
- 
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    for (int i = 0; i < 4; i++) {
-        float cx, cy;
-        applyXf(m, pu[i], pv[i], &cx, &cy);
-        float sx = originX + (cx - canvasX0) * kx;
-        float sy = originY + cy * ky;
-        vtx(sx, sy, pu[i] / TEX_W, texV(pv[i]), 0xFFFFFF, pa[i]);
-    }
-    C3D_ImmDrawEnd();
-}
-
-
-static void useTexture(bool textured)
-{
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
-    if (textured) {
-        // Color comes from the camera data while alpha from vertex
-        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, 0, 0);
-        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
-        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
-        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
-    } else {
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
-        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-    }
-}
-
-
 
 //The Word that describes this is redacted
-static void renderView(const Settings *s, C3D_RenderTarget * t, int eye)
-{
-    //get/clear render targets
-    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
-    C3D_FrameDrawOn(t);
-    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
- 
-    useTexture(true);
-    
-    // if 3D is enabled then use both cameras to align.
-    if (eye == 1) 
-    {
-        C3D_TexBind(0, &tex[texSet][1]);
-        imageStrip(&rightXf, 0.0f, camW, 1.0f, 1.0f);
-    } else {
-        // Use the left camera as a reference
-        C3D_TexBind(0, &tex[texSet][0]);
-        imageStrip(&IDENTITY, 0.0f, camW, 1.0f, 1.0f);
-    }
 
-    if (eye >= 0)
-    {
-        // las voces
-        // It gets better
-    } else if  (s->mode == MODE_ALIGN) {
-        // Offset R image by 50%, depends on calibration if seems are there or not
-        C3D_TexBind(0, &tex[texSet][1]);
-        imageStrip(&rightXf, 0.0f, camW, 0.5f, 0.5f);
-    }
-    else if (s->mode == MODE_DUAL) {
-        // Here the right image instead extends the left camera's
-        // We find where the edge of the left camera is, and then overlay the corresponding data in the blanks to extend it
-        float seamU = (camW - rightXf.tx - rightXf.b * camH * 0.5f) / rightXf.a;
-        float feather = 24.0f * camW / 640.0f;
-        if (seamU < camW) {
-            if (seamU < 0.0f) seamU = 0.0f;
-            float fadeStart = seamU - feather < 0.0f ? 0.0f : seamU - feather;
-            C3D_TexBind(0, &tex[texSet][1]);
-            if (seamU > fadeStart) imageStrip(&rightXf, fadeStart, seamU, 0.0f, 1.0f);
-            imageStrip(&rightXf, seamU, camW, 1.0f, 1.0f);
-        }
-    }
- 
-    useTexture(false);
- 
-    // Anything outside our region gets masked
-    float right = originX + dispW;
-    if (originY > 0.0f) {
-        quad(0, 0, screenW, originY, 0x000000);
-        quad(0, originY + dispH, screenW, TOP_H - originY - dispH, 0x000000);
-    }
-    if (originX > 0.0f) quad(0, 0, originX, TOP_H, 0x000000);
-    if (right < screenW) quad(right, 0, screenW - right, TOP_H, 0x000000);
- 
-    // Set camera indicator when both cameras are set.
-    float px = isWideNow() ? 2.0f : 1.0f;
-    for (int k = 0; k < NUM_CAMS; k++) {
-        bool lit = isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
-        u32 c = lit ? CAMS[k].color : 0x283228;
-        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
-    }
+static char alignMsg[48] = "";
+
+static void computeLayout(const Settings *s)
+{
+    layoutCompute(s, renderIsWide());
 }
 
-static void renderFrame(const Settings *s)
+static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
 {
-    // get 3D slider states
-    if (s->mode == MODE_3D && stereoOn)
-    {
-        bool depth = osGet3DSliderState() > 0.0f;
-        renderView(s, target, 0);
-        renderView(s, targetR, depth ? 1 : 0);
-    } else {
-        renderView(s, target, -1);
-    }
+    layoutAutoAlign(s, left, right, alignMsg, sizeof alignMsg);
 }
-
-// upload gallery data
-void renderUploadPicture(const u16 *pic, int w, int h, int eye)
-{
-    for (int y = 0; y < h; y++)
-        memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
-    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][eye ? 1 : 0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
-}
-
-
-
-// Draw image to be viewed
-static void drawGallery(C3D_RenderTarget *t, int eye)
-{
-    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
-    C3D_FrameDrawOn(t);
-    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
-    int vImgW, vImgH;
-    if (!galleryPictureSize(&vImgW, &vImgH)) return;
-
-    float px = isWideNow() ? 2.0f : 1.0f;
-    float physW, physH;
-    if (vImgW * 240 >= vImgH * 400) { physW = 400.0f; physH = 400.0f * vImgH / vImgW; }
-    else  { physH = 240.0f; physW = 240.0f * vImgW / vImgH; }
-    float w = physW * px, h = physH;
-    float x = (400.0f * px - w) / 2.0f, y = (TOP_H - h) / 2.0f;
-    float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
-
-    useTexture(true);
-    C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
-    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
-    C3D_ImmDrawEnd();
-}
-
 
 static void enterGallery(void)
 {
@@ -651,9 +199,9 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_WB:  snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE:  snprintf(out, n, "%s", RATES[s->rate].name); break;
     case M_NOISE:  snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
-    case M_DIST:  snprintf(out, n, "%s", autoOn ? "Auto (A)" : DISTS[s->dist].name); break;
+    case M_DIST:  snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
-    case M_CAL:   snprintf(out, n, "%s", calOk ? CAL_NAMES[s->calMode] : "No data"); break;
+    case M_CAL:   snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
     case M_SWAP:  snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
     case M_FMT:   snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
     case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
@@ -667,7 +215,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 static void printDualInfo(const Settings *s)
 {
     char line[48];
-    snprintf(line, sizeof line, " Base %.0fmm f %.0fpx shift %.0fpx +%.1f%%", baselineMm, focalPx(), currentShift(s), s->mode == MODE_DUAL ? extPct : 0.0f);
+    snprintf(line, sizeof line, " Base %.0fmm f %.0fpx shift %.0fpx +%.1f%%", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
     printf("\x1b[22;1H%-39s", line);
     printf("\x1b[23;1H%-39s", alignMsg);
 
@@ -678,20 +226,21 @@ static void drawCalibration(void)
 {
     consoleClear();
     printf("\x1b[1;1H Stereo calibration (raw)\n\n");
-    if (!calOk) { printf(" Not available on this console.\n"); }
+    const CAMU_StereoCameraCalibrationData *c = layoutCalibration();
+    if (!c) { printf(" Not available on this console.\n"); }
     else {
-        printf(" validRotXY     %u\n",   cal.isValidRotationXY);
-        printf(" scale          %.5f\n", cal.scale);
-        printf(" rotationZ      %.4f\n", cal.rotationZ);
-        printf(" translationX   %.3f\n", cal.translationX);
-        printf(" translationY   %.3f\n", cal.translationY);
-        printf(" rotationX      %.4f\n", cal.rotationX);
-        printf(" rotationY      %.4f\n", cal.rotationY);
-        printf(" angleOfViewR   %.3f\n", cal.angleOfViewRight);
-        printf(" angleOfViewL   %.3f\n", cal.angleOfViewLeft);
-        printf(" distToChart    %.3f\n", cal.distanceToChart);
-        printf(" distCameras    %.3f\n", cal.distanceCameras);
-        printf(" image size     %d x %d\n", cal.imageWidth, cal.imageHeight);
+        printf(" validRotXY     %u\n",   c->isValidRotationXY);
+        printf(" scale          %.5f\n", c->scale);
+        printf(" rotationZ      %.4f\n", c->rotationZ);
+        printf(" translationX   %.3f\n", c->translationX);
+        printf(" translationY   %.3f\n", c->translationY);
+        printf(" rotationX      %.4f\n", c->rotationX);
+        printf(" rotationY      %.4f\n", c->rotationY);
+        printf(" angleOfViewR   %.3f\n", c->angleOfViewRight);
+        printf(" angleOfViewL   %.3f\n", c->angleOfViewLeft);
+        printf(" distToChart    %.3f\n", c->distanceToChart);
+        printf(" distCameras    %.3f\n", c->distanceCameras);
+        printf(" image size     %d x %d\n", c->imageWidth, c->imageHeight);
     }
     printf("\n SELECT: back to menu\n");
 }
@@ -723,12 +272,12 @@ static bool changeSetting(Settings *s, int item, int dir)
     switch (item) {
     case M_MODE:  s->mode = wrap(s->mode + dir, NUM_MODES);
     if (s->mode == MODE_3D && !can3D) s->mode = wrap(s->mode + dir, NUM_MODES);
-    setStereo(s->mode == MODE_3D, s->wide);
+    renderSetStereo(s->mode == MODE_3D, s->wide);
     computeLayout(s);
     return true;
     case M_CAM:   s->cam  = wrap(s->cam + dir, NUM_CAMS);
     s->mode = MODE_SINGLE;   
-    setStereo(false, s->wide);
+    renderSetStereo(false, s->wide);
     computeLayout(s);
     return true;
     case M_SIZE:  s->size = wrap(s->size + dir, NUM_SIZES);
@@ -737,15 +286,14 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_RATE:  s->rate = wrap(s->rate + dir, NUM_RATES);
     return true;
     case M_WIDE:
-        if (!canWide || stereoOn) return false;
+        if (!canWide || renderStereoOn()) return false;
         s->wide = !s->wide;
-        gfxSetWide(s->wide);
-        createTarget(s->wide);   // Make sure render targets fit the given mode
+        renderSetStereo(false, s->wide);  // Make sure render targets fit the given mode
         computeLayout(s);
         return false;
     // Do not restart in dual mode
 
-    case M_DIST:  if (autoOn) autoOn = false;   // Settings a distance disables auto
+    case M_DIST:  if (layoutAutoOn()) layoutAutoOff();   // Settings a distance disables auto
                   else s->dist = wrap(s->dist + dir, NUM_DISTS);
                   computeLayout(s); return false;
     case M_FINEX: s->fineX += dir * 2;
@@ -824,8 +372,7 @@ int main(void)
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
                 .shutter = false, .alignOnShot = true, .stack = 0 };
 
-    gfxSetWide(s.wide);
-    gpuInit(s.wide);
+    renderInit(s.wide, canWide, can3D);
 
     if (R_FAILED(camInit())) {
         printf("camInit failed. Press START.\n");
@@ -834,12 +381,12 @@ int main(void)
             if (hidKeysDown() & KEY_START) break;
             gspWaitForVBlank();
         }
-        gpuExit();
+        renderExit();
         gfxExit();
         return 0;
     }
 
-    loadCalibration();
+    layoutLoadCalibration();
  
     for (int p = 0; p < 2; p++)
         for (int b = 0; b < 2; b++)
@@ -883,7 +430,7 @@ int main(void)
                 enterGallery();
             } else {
                 // Restart cameras
-                setStereo(s.mode == MODE_3D, s.wide);
+                renderSetStereo(s.mode == MODE_3D, s.wide);
                 computeLayout(&s);
                 restartStream(&s);   
                 drawMenu(&s, menuSel);
@@ -895,10 +442,11 @@ int main(void)
             if (kDown & (KEY_DLEFT  | KEY_L)) step = -1;
             if (step) galleryStep(step);
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
-            setStereo(galleryIsStereo(), s.wide);
+            renderSetStereo(galleryIsStereo(), s.wide);
             C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-            drawGallery(target, 0);
-            if (stereoOn) drawGallery(targetR, osGet3DSliderState() > 0.0f ? 1 : 0);
+            int gw = 0, gh = 0;
+            galleryPictureSize(&gw, &gh);
+            renderGallery(gw, gh);
             C3D_FrameEnd(0);
             continue;
         }
@@ -988,7 +536,7 @@ int main(void)
             if (STACKS[s.stack].frames > 0 && (s.mode == MODE_SINGLE || s.mode == MODE_DUAL)) {
                 // low light
                 if (!stacking && !photoBusy()) {
-                    if (stackBegin((int)camW, (int)camH, STACKS[s.stack].frames)) {
+                    if (stackBegin((int)view.camW, (int)view.camH, STACKS[s.stack].frames)) {
                         stacking = true;
                         // lock exposure and WB 
                         CAMU_SetAutoExposure(activeSelect(&s), false);
@@ -1006,9 +554,9 @@ int main(void)
                         computeLayout(&s);
                     if (!showCal) drawMenu(&s, menuSel);
                 }
-                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)camW, (int)camH, &rightXf,(int)canvasX0, (int)canvasX1);
+                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)view.camW, (int)view.camH, &view.rightXf,(int)view.canvasX0, (int)view.canvasX1);
             } else {
-                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)camW, (int)camH, &rightXf, (int)canvasX0, (int)canvasX1);
+                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
             }
         }
 
@@ -1044,14 +592,15 @@ int main(void)
 
  
         u64 t0 = svcGetSystemTick();
-        texSet ^= 1;   // write whatever texture is not in use
+        renderNextTextureSet();   // write whatever texture is not in use
         if (isDual(&s)) {
             int l = s.swapLR ? 1 : 0;   // Set which camera is Left
-            uploadFrame(bufs[l][readyIdx[l]],         &tex[texSet][0]);
-            uploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], &tex[texSet][1]);
+            renderUploadFrame(bufs[l][readyIdx[l]], 0);
+            renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
         } else {
-            uploadFrame(bufs[p][readyIdx[p]], &tex[texSet][0]);
+            renderUploadFrame(bufs[p][readyIdx[p]], 0);
         }
+
  
         u64 f0 = svcGetSystemTick();
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -1100,7 +649,7 @@ int main(void)
     for (int p = 0; p < 2; p++)
         for (int b = 0; b < 2; b++)
             linearFree(bufs[p][b]);
-    gpuExit();
+    renderExit();
     gfxExit();
     return 0;
 }
