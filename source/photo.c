@@ -119,6 +119,7 @@ static u8 *stitch(const PhotoJob *j)
     float det = m->a * m->d - m->b * m->c;
     float ia = m->d / det, ib = -m->b / det, ic = -m->c / det, id = m->a / det;
     float fadeStart = (float)w - j->feather;
+    float invFeather = 1.0f / j->feather;
 
     for (int y = 0; y < h; y++)
         for (int x = 0; x < ow; x++) {
@@ -129,7 +130,7 @@ static u8 *stitch(const PhotoJob *j)
 
             float dx = x - m->tx, dy = y - m->ty;
             bool has = sample565(j->right, w, h, ia * dx + ib * dy, ic * dx + id * dy, R);
-            float a = (x >= w) ? 1.0f : (x - fadeStart) / j->feather;
+            float a = (x >= w) ? 1.0f : (x - fadeStart) * invFeather;
             if (!has) { R[0] = R[1] = R[2] = 0.0f; if (x < w) a = 0.0f; }
             for (int c = 0; c < 3; c++) {
                 float v = L[c] * (1.0f - a) + R[c] * a + 0.5f;

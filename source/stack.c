@@ -177,11 +177,11 @@ static float shoulder(float x)
 }
 
 // recip31 of frame counts to remove devision from averages
-static u32 reipN[256];
+static u32 recipN[256];
 
 static inline int avg12(u32 sum, int c) 
 {
-    int v = (int)mulDiv(sum * 16u + ((u32)c >> 1), recipN(c));
+    int v = (int)mulDiv(sum * 16u + ((u32)c >> 1), recipN[c]);
     return v < LUT_N ? v : LUT_N - 1; 
 }
 

@@ -73,7 +73,7 @@ static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye
     u16 *pic = malloc((size_t)ow * oh * 2);
     if (!pic) { snprintf(galErr, sizeof galErr, "Out of memory"); return; }
 
-    u32 m = recip31(u32)(f * f);
+    u32 m = recip31((u32)(f * f));
     for (int y = 0; y < oh; y++)
         for (int x = 0; x < ow; x++) {
             u32 r = 0, g = 0, b = 0;

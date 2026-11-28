@@ -37,7 +37,7 @@ static inline u32 sadRow(const u8 *a, const u8 *b, int n)
 static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
 {
     if ((ds & 1) == 0 && (w & 1) == 0 && ((uintptr_t)src & 3) == 0) {
-        u32 m = recip32((u32)(ds * ds));
+        u32 m = recip31((u32)(ds * ds));
         for (int y = 0; y < sh; y++)
             for (int x = 0; x < sw; x++) {
                 u32 acc = 0;
