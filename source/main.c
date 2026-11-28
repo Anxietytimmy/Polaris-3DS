@@ -443,11 +443,11 @@ int main(void)
             if (step) galleryStep(step);
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
             renderSetStereo(galleryIsStereo(), s.wide);
-            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            renderBeginFrame();
             int gw = 0, gh = 0;
             galleryPictureSize(&gw, &gh);
             renderGallery(gw, gh);
-            C3D_FrameEnd(0);
+            renderEndFrame();
             continue;
         }
 
@@ -587,30 +587,24 @@ int main(void)
 
         printPhotoStatus();
 
-
-
-
- 
-        u64 t0 = svcGetSystemTick();
-        renderNextTextureSet();   // write whatever texture is not in use
-        if (isDual(&s)) {
-            int l = s.swapLR ? 1 : 0;   // Set which camera is Left
-            renderUploadFrame(bufs[l][readyIdx[l]], 0);
-            renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
-        } else {
-            renderUploadFrame(bufs[p][readyIdx[p]], 0);
-        }
-
  
         u64 f0 = svcGetSystemTick();
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        renderBeginFrame();
         u64 f1 = svcGetSystemTick();
+        renderNextTextureSet();
+        if (isDual(&s)) {
+            int l = s.swapLR ? 1 : 0;
+            renderUploadFrame(bufs[l][readyIdx[l]], 0);
+            renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
+        }   else {
+            renderUploadFrame(bufs[p][readyIdx[p]], 0);
+        }
         renderFrame(&s);
-        C3D_FrameEnd(0);
+        renderEndFrame();
         u64 t1 = svcGetSystemTick();
  
         idleTicks += f1 - f0;
-        workTicks += (t1 - t0) - (f1 - f0);
+        workTicks += t1 - f1;
         gpuMsTotal += C3D_GetDrawingTime();
 
 
@@ -653,3 +647,6 @@ int main(void)
     gfxExit();
     return 0;
 }
+
+// Special thanks to Ray.
+// For always beliving in me.

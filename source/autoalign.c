@@ -3,16 +3,55 @@
 
 #include <3ds.h>
 #include <stdio.h>
+#include <string.h>
 #include "autoalign.h"
 
 #define AA_MAX_W 256
 #define AA_MAX_H 192
 static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
+static u8 aaL2[(AA_MAX_W / 2) * (AA_MAX_H / 2)], aaR2[(AA_MAX_W / 2) * (AA_MAX_H / 2)];
+
+// Wouldn't be me without some A11 bullshit
+static inline u32 sadRow(const u8 *a, const u8 *b, int n)
+{
+    u32 c = 0;
+    int x = 0;
+#if defined(__arm__) && !defined(__thumb__)
+    for (; x + 4 <= n; x += 4) {
+        u32 va, vb;
+        memcpy(&va, a + x, 4);
+        memcpy(&vb, b + x, 4);
+        __asm__("usada8 %0, %1, %2, %0" : "+r"(c) : "r"(va), "r"(vb));
+    }
+#endif
+    for (; x < n; x++) {
+        int d = (int)a[x] - (int)b[x];
+        c += (u32)(d < 0 ? -d : d);
+    }
+    return c;
+}
 
 
 // (r*2 + g + b in 565 -> 156)
 static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
 {
+    if ((ds & 1) == 0 && (w & 1) == 0 && ((uintptr_t)src & 3) == 0) {
+        u32 div = (u32)(ds * ds);
+        for (int y = 0; y < sh; y++)
+            for (int x = 0; x < sw; x++) {
+                u32 acc = 0;
+                for (int j = 0; j < ds; j++) {
+                    const u16 *row = src + (y * ds + j) * w + x * ds;
+                    for (int i = 0; i < ds; i += 2) {
+                        u32 q;
+                        memcpy(&q, row + i, 4);
+                        acc += ((q >> 11) & 0x001F001Fu) * 2 + ((q >> 5) & 0x003F003Fu) + (q & 0x001F001Fu);
+                    }
+                }
+                dst[y * sw + x] = (u8)(((acc & 0xFFFFu) + (acc >> 16)) / div);
+            }
+        return;
+    }
     for (int y = 0; y < sh; y++)
         for (int x = 0; x < sw; x++) {
             u32 sum = 0;
@@ -26,6 +65,7 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
             dst[y * sw + x] = (u8)(sum / (u32)(ds * ds));
         }
 }
+
 
 // fit 4 sub pixels into one
 static float subPixel(u32 cm, u32 c0, u32 cp)
@@ -82,10 +122,7 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
             for (int y = y0; y < y1; y++) {
                 const u8 *lr = aaL + y * sw;
                 const u8 *rr = aaR + (y - dy) * sw - dx;   // right pixel that lands on (x, y)
-                for (int x = x0; x < x1; x++) {
-                    int d = (int)lr[x] - (int)rr[x];
-                    c += (u32)(d < 0 ? -d : d);
-                }
+                c += sadRow(lr + x0, rr + x0, x1 - x0);
             }
             cost[dy + dyR][dx - minDx] = c;
             total += c; count++;
@@ -132,6 +169,27 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
 // Align frame to frame for stacking in low light
 static int refW, refH, refDs, refSw, refSh;
 
+// halve for coarse searching
+static void halve(const u8 *src, int sw, int sh, u8 *dst)
+{
+    int hw = sw / 2, hh = sh / 2;
+    for (int y = 0; y < hh; y++) {
+        const u8 *r0 = src + 2 * y * sw, *r1 = r0 + sw;
+        for (int x = 0; x < hw; x++)
+            dst[y * hw + x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
+    }
+}
+
+static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y0, int y1, int sx, int sy)
+{
+    u32 c = 0;
+    for (int y = y0; y < y1; y += 2)
+        c += sadRow(ref + y * sw + x0, img + (y - sy) * sw - sx + x0, x1 - x0);
+    return c;
+}
+
+
+
 void alignSetReference(const u16 *ref, int w, int h)
 {
     int ds = w / 160; if (ds < 1) ds = 1;
@@ -140,6 +198,7 @@ void alignSetReference(const u16 *ref, int w, int h)
     refSw = w / ds; refSh = h / ds;
     GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   
     downsampleLuma(ref, w, ds, refSw, refSh, aaL);
+    halve(aaL, refSw, refSh, aaL2);
 }
 
 bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
@@ -156,31 +215,48 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     int x0 = r, x1 = sw - r, y0 = r, y1 = sh - r;
     if (x1 <= x0 || y1 <= y0) return false;
 
-    static u32 cost[2 * MAX_R + 1][2 * MAX_R + 1];
-    u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
+    // Coarse: search the whole range on the half size image, every row
+    int hw = sw / 2, hh = sh / 2, hr = (r + 1) / 2;
+    halve(aaR, sw, sh, aaR2);
+    int hx0 = hr, hx1 = hw - hr, hy0 = hr, hy1 = hh - hr;
+    if (hx1 <= hx0 || hy1 <= hy0) return false;
+    u32 best = 0xFFFFFFFFu; int cbx = 0, cby = 0;
     u64 total = 0; int count = 0;
-    for (int sy = -r; sy <= r; sy++)
-        for (int sx = -r; sx <= r; sx++) {
+    for (int sy = -hr; sy <= hr; sy++)
+        for (int sx = -hr; sx <= hr; sx++) {
             u32 c = 0;
-            for (int y = y0; y < y1; y += 2) {
-                const u8 *lr = aaL + y * sw;
-                const u8 *ir = aaR + (y - sy) * sw - sx;   
-                for (int x = x0; x < x1; x++) {
-                    int d = (int)lr[x] - (int)ir[x];
-                    c += (u32)(d < 0 ? -d : d);
-                }
-            }
-            cost[sy + r][sx + r] = c;
+            for (int y = hy0; y < hy1; y++)
+                c += sadRow(aaL2 + y * hw + hx0, aaR2 + (y - sy) * hw - sx + hx0, hx1 - hx0);
             total += c; count++;
+            if (c < best) { best = c; cbx = sx; cby = sy; }
+        }
+    // No clear best shift (flat or dark scene): keep it unshifted, like before
+    if ((float)best > 0.92f * (float)total / count) { *dx = 0.0f; *dy = 0.0f; return true; }
+
+    // Fine: +-2 px around the coarse result at full size
+    static u32 cost[2 * MAX_R + 1][2 * MAX_R + 1];
+    best = 0xFFFFFFFFu;
+    int bdx = 0, bdy = 0;
+    for (int sy = 2 * cby - 2; sy <= 2 * cby + 2; sy++)
+        for (int sx = 2 * cbx - 2; sx <= 2 * cbx + 2; sx++) {
+            if (sx < -r || sx > r || sy < -r || sy > r) continue;
+            u32 c = shiftCost(aaL, aaR, sw, x0, x1, y0, y1, sx, sy);
+            cost[sy + r][sx + r] = c;
             if (c < best) { best = c; bdx = sx; bdy = sy; }
         }
 
     if (bdx == -r || bdx == r || bdy == -r || bdy == r) return false;
-    if ((float)best > 0.92f * (float)total / count) { *dx = 0.0f; *dy = 0.0f; return true; }
+
+    // Neighbours for the sub pixel fit (one of them may be outside the +-2 window)
+    #define COST_AT(X, Y) (((X) < 2 * cbx - 2 || (X) > 2 * cbx + 2 || (Y) < 2 * cby - 2 || (Y) > 2 * cby + 2) \
+        ? shiftCost(aaL, aaR, sw, x0, x1, y0, y1, (X), (Y)) : cost[(Y) + r][(X) + r])
+    u32 cL = COST_AT(bdx - 1, bdy), cR = COST_AT(bdx + 1, bdy);
+    u32 cU = COST_AT(bdx, bdy - 1), cD = COST_AT(bdx, bdy + 1);
+    #undef COST_AT
 
     float fx = (float)bdx, fy = (float)bdy;
-    fx += subPixel(cost[bdy + r][bdx + r - 1], cost[bdy + r][bdx + r], cost[bdy + r][bdx + r + 1]);
-    fy += subPixel(cost[bdy + r - 1][bdx + r], cost[bdy + r][bdx + r], cost[bdy + r + 1][bdx + r]);
+    fx += subPixel(cL, best, cR);
+    fy += subPixel(cU, best, cD);
     *dx = fx * ds;
     *dy = fy * ds;
     return true;

@@ -37,6 +37,7 @@ static C3D_Tex tex[2][2]; //2x buffer [set][eye]
 static int texSet = 0; // Set in use by frame
 static u16 *staging; //camera frame
 static float screenW = 400.0f;
+static u32 *cmdStart = NULL;
 
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
@@ -335,6 +336,25 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
     vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
     C3D_ImmDrawEnd();
+}
+
+void renderBeginFrame(void)
+{
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    cmdStart = gpuCmdBuf;
+}
+
+void renderEndFrame(void)
+{
+    if (cmdStart) {
+        u32 words = (u32)(gpuCmdBuf - cmdStart) + gpuCmdBufOffset;
+        GSPGPU_FlushDataCache(cmdStart, words * 4);
+    }
+    u16 fbW = 0, fbH = 0;
+    u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fbW, &fbH);
+    if (fb) GSPGPU_FlushDataCache(fb, (u32)fbW * fbH * 2);
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    cmdStart = NULL;
 }
 
 // Next frame writes the texture set the GPU isn't drawing from

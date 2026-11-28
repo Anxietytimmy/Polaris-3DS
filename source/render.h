@@ -11,6 +11,9 @@ bool renderIsWide(void);
 bool renderStereoOn(void);
 void renderSetStereo(bool on, bool wide);
 
+void renderBeginFrame(void);
+void renderEndFrame(void);
+
 void renderNextTextureSet(void);
 void renderUploadFrame(const u16 *cam, int eye);
 void renderFrame(const Settings *s);
