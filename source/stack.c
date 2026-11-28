@@ -173,12 +173,15 @@ static float fromLinear(float v)
 static float shoulder(float x)
 {
     if (x <= 0.8f) return x;
-    return 0.8f + 0.2f * (1.0f - expf(-(x - 0.8f) / 0.2f));
+    return 0.8f + 0.2f * (1.0f - expf(-(x - 0.8f) * 5.0f));
 }
+
+// recip31 of frame counts to remove devision from averages
+static u32 reipN[256];
 
 static inline int avg12(u32 sum, int c) 
 {
-    int v = (int)((sum * 16u + (u32)c / 2) / (u32)c); 
+    int v = (int)mulDiv(sum * 16u + ((u32)c >> 1), recipN(c));
     return v < LUT_N ? v : LUT_N - 1; 
 }
 
@@ -203,14 +206,15 @@ static float buildBoostLut(u8 *lut, size_t n, int frames)
     size_t lo = counted / 200, acc = 0;
     int black = 0;
     for (int v = 0; v < LUT_N; v++) { acc += hist[v]; if (acc > lo) { black = v; break; } }
-    float blackLin = toLinear(black / (float)(LUT_N - 1));
+    const float toUnit = 1.0f / (float)(LUT_N -1);
+    float blackLin = toLinear(black * toUnit);
     if (blackLin > 0.02f) blackLin = 0.02f;         
 
     // Average brightness
     double sumLin = 0.0;
     for (int v = 0; v < LUT_N; v++) {
         if (!hist[v]) continue;
-        float x = toLinear(v / (float)(LUT_N - 1)) - blackLin;
+        float x = toLinear(v * toUnit) - blackLin;
         if (x > 0.0f) sumLin += (double)x * hist[v];
     }
     float meanLin = (float)(sumLin / counted);
@@ -222,7 +226,7 @@ static float buildBoostLut(u8 *lut, size_t n, int frames)
     if (gain < 1.0f) gain = 1.0f;
 
     for (int v = 0; v < LUT_N; v++) {
-        float x = toLinear(v / (float)(LUT_N - 1)) - blackLin;
+        float x = toLinear(v * toUnit) - blackLin;
         if (x < 0.0f) x = 0.0f;
         float y = fromLinear(shoulder(x * gain));
         lut[v] = (u8)(y * 255.0f + 0.5f);
@@ -237,6 +241,8 @@ u8 *stackFinish(int *w, int *h, bool boost, float *gainOut)
     size_t n = (size_t)sW * sH;
     u8 *rgb = malloc(n * 3);
     float gain = 1.0f;
+    for (int c = 1; c < 256; c++) 
+    recipN[c] = recip31((u32)c);
     if (rgb) {
         static u8 lut[LUT_N];
         if (boost) gain = buildBoostLut(lut, n, added);

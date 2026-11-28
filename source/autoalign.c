@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "autoalign.h"
+#include "settings.h"
 
 #define AA_MAX_W 256
 #define AA_MAX_H 192
@@ -36,7 +37,7 @@ static inline u32 sadRow(const u8 *a, const u8 *b, int n)
 static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
 {
     if ((ds & 1) == 0 && (w & 1) == 0 && ((uintptr_t)src & 3) == 0) {
-        u32 div = (u32)(ds * ds);
+        u32 m = recip32((u32)(ds * ds));
         for (int y = 0; y < sh; y++)
             for (int x = 0; x < sw; x++) {
                 u32 acc = 0;
@@ -48,10 +49,11 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
                         acc += ((q >> 11) & 0x001F001Fu) * 2 + ((q >> 5) & 0x003F003Fu) + (q & 0x001F001Fu);
                     }
                 }
-                dst[y * sw + x] = (u8)(((acc & 0xFFFFu) + (acc >> 16)) / div);
+                dst[y * sw + x] = (u8)mulDiv((acc & 0xFFFFu) + (acc >> 16), m);
             }
         return;
     }
+    u32 m = recip31((u32)(ds * ds));
     for (int y = 0; y < sh; y++)
         for (int x = 0; x < sw; x++) {
             u32 sum = 0;
@@ -62,7 +64,7 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
                     sum += ((p >> 11) & 31) * 2 + ((p >> 5) & 63) + (p & 31);
                 }
             }
-            dst[y * sw + x] = (u8)(sum / (u32)(ds * ds));
+            dst[y * sw + x] = (u8)mulDiv(sum, m);
         }
 }
 

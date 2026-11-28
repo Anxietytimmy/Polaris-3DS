@@ -117,6 +117,14 @@ static const char  *const MENU_LABELS[M_COUNT] = {
 static inline int wrap(int v, int n) { return ((v % n) + n) % n; }
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 
+// A11 fuckery, as it turns out, A11 doesn't have a divide instruction
+// I thought I was tripping but no, A11 on 3DS is ArmV6 and a HW divide wasn't introduced until ArmV7
+// So instead, we have these lil guys
+// recip31(d) divides, d is then taken by mulDiv(x, m) giving x / d.
+// Technically this breaks above 58x58 pixels but we only ever do 5x5 so its fine
+static inline u32 recip31(u32 d) { return 0x7FFFFFFFu / d + 1u;}
+static inline u32 mulDiv(u32 x, u32 m) { return (u32)(((u64)x * m) >> 31); }
+
 typedef struct { float a, b, c, d, tx, ty; } Affine;
 static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
 

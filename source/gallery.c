@@ -73,6 +73,7 @@ static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye
     u16 *pic = malloc((size_t)ow * oh * 2);
     if (!pic) { snprintf(galErr, sizeof galErr, "Out of memory"); return; }
 
+    u32 m = recip31(u32)(f * f);
     for (int y = 0; y < oh; y++)
         for (int x = 0; x < ow; x++) {
             u32 r = 0, g = 0, b = 0;
@@ -80,8 +81,9 @@ static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye
                 const u8 *src = rgb + ((size_t)(y * f + j) * scrW + x0 + x * f) * 3;
                 for (int i = 0; i < f; i++) { r += src[0]; g += src[1]; b += src[2]; src += 3; }
             }
-            u32 n = (u32)(f * f);
-            r /= n; g /= n; b /= n;
+            r = mulDiv(r, m);
+            g = mulDiv(g, m);
+            b = mulDiv(b, m);
             pic[y * ow + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         }
     renderUploadPicture(pic, ow, oh, eye);   // main.c does the GPU part
