@@ -476,8 +476,8 @@ int main(void)
         }
         if (gallery) {
             int step = 0;
-            if ((kDown & (KEY_DRIGHT | KEY_R)) || ua.kind == UI_GAL_NEXT) step = +1;
-            if ((kDown & (KEY_DLEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
+            if ((kDown & (KEY_RIGHT | KEY_R)) || ua.kind == UI_GAL_NEXT) step = +1;
+            if ((kDown & (KEY_LEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
             if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
             renderSetStereo(galleryIsStereo(), s.wide);

@@ -224,9 +224,9 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
         return a;
     }
 
-    if (kDown & KEY_DUP)   { if (focus > -1) focus--; dirty = true; }
-    if (kDown & KEY_DDOWN) { if (focus < rows - 1) focus++; dirty = true; }
-    int dir = (kDown & KEY_DRIGHT) ? +1 : (kDown & KEY_DLEFT) ? -1 : 0;
+    if (kDown & KEY_UP)   { if (focus > -1) focus--; dirty = true; }
+    if (kDown & KEY_DOWN) { if (focus < rows - 1) focus++; dirty = true; }
+    int dir = (kDown & KEY_RIGHT) ? +1 : (kDown & KEY_LEFT) ? -1 : 0;
     if (dir) {
         dirty = true;
         if (focus < 0) {   
