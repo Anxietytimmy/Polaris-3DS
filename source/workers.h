@@ -1,12 +1,10 @@
 // Wouldn't be my insanity if it wasn't multithreaded
-// So, on O3DS we by default have a single core to ourselves, however we can use the 2nd one
-// In practice the max is about 80% before the OS refuses, however on O3DS its take what we can get
-// N3DS has 4 cores, but theres a catch.
-// By default we get 2, however one is reserved for QTM
-// The issue is GPU is dependent on QTM and when using 3D it would slow us down
-// QTM is face tracking basically, it might be somewhat feasible on N2DSXL though
-// The same 80% steal is on N3DS though, so we basically get 2 cores for free and a 3rd conditional one
-// Hell I don't think you can even allocate 4 cores unless you're using a specific luma fork, which honestly isnt worth it for a camera app
+// Because Nintendo is simultainously competent and insane, the 3DS has 3 different CPUs
+// An ARN 7 at 33MHz, useless for us since its not even on in 3DS mode and is only active in GBA/NDS
+// An ARM 9 at 134MHz, active in 3DS mode but only runs Kernel9 and we can't spawn threads on it
+// And the main Arm 11 that Apps run on
+// O3DS has 2 cores, N3DS has 4
+// On O3DS we get Core0 to ourselves, while the OS gets Core1
 
 // Either way, for laughs we still try Core3 access.
 #ifndef POLARIS_WORKERS_H
