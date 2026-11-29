@@ -76,6 +76,43 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
         }
 }
 
+// out[k] += SAD(a, b - k) for k = 0..3
+static inline void sadRow4(const u8 *a, const u8 *b, int n, u32 *out)
+{
+    u32 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int x = 0;
+#if defined(__arm__) && !defined(__thumb__)
+    // 5 loads, then 4 usada8
+    const u8 *pa = a, *pb = b, *end = a + (n & ~3);
+    while (pa != end) {
+        u32 va, v0, v1, v2, v3;
+        __asm__("ldr    %[va], [%[pa]], #4\n\t"
+                "ldr    %[v0], [%[pb]]\n\t"
+                "ldr    %[v1], [%[pb], #-1]\n\t"
+                "ldr    %[v2], [%[pb], #-2]\n\t"
+                "ldr    %[v3], [%[pb], #-3]\n\t"
+                "add    %[pb], %[pb], #4\n\t"
+                "usada8 %[c0], %[va], %[v0], %[c0]\n\t"
+                "usada8 %[c1], %[va], %[v1], %[c1]\n\t"
+                "usada8 %[c2], %[va], %[v2], %[c2]\n\t"
+                "usada8 %[c3], %[va], %[v3], %[c3]"
+                : [c0] "+r"(c0), [c1] "+r"(c1), [c2] "+r"(c2), [c3] "+r"(c3),
+                  [pa] "+r"(pa), [pb] "+r"(pb),
+                  [va] "=&r"(va), [v0] "=&r"(v0), [v1] "=&r"(v1), [v2] "=&r"(v2), [v3] "=&r"(v3)
+                : : "memory");
+    }
+    x = n & ~3;
+#endif
+    for (; x < n; x++) {
+        int v = a[x], d;
+        d = v - b[x];     c0 += (u32)(d < 0 ? -d : d);
+        d = v - b[x - 1]; c1 += (u32)(d < 0 ? -d : d);
+        d = v - b[x - 2]; c2 += (u32)(d < 0 ? -d : d);
+        d = v - b[x - 3]; c3 += (u32)(d < 0 ? -d : d);
+    }
+    out[0] += c0; out[1] += c1; out[2] += c2; out[3] += c3;
+}
+
 
 // fit 4 sub pixels into one
 static float subPixel(u32 cm, u32 c0, u32 cp)
@@ -152,8 +189,12 @@ AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, i
         for (int dy = -dyR; dy <= dyR; dy++) {
             const u8 *rr = R + (y - dy) * sw + x0;    // right pixel that lands on (x, y) is rr[-dx]
             u32 *c = cost[dy + dyR] - minDx;
-            for (int dx = minDx; dx <= maxDx; dx++)
+            int dx = minDx;
+            for (; dx + 3 <= maxDx; dx += 4)
+                sadRow4(lr, rr - dx, nx, &c[dx]);
+            for (; dx <= maxDx; dx++)
                 c[dx] += sadRow(lr, rr - dx, nx);
+
         }
     }
     u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;

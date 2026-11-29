@@ -205,7 +205,17 @@ void renderUploadFrame(const u16 *cam, int eye)
         GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
     #endif
 
+    #define UPLOAD_ROWS_ONLY 1
+    #if UPLOAD_ROWS_ONLY
+        // Only convert rows which are in use by the camera
+        int rows = (h + 7) & ~7;
+        if (rows > TEX_H) rows = TEX_H;
+        u16 *out = (u16 *)dst->data + (size_t)(TEX_H - rows) * TEX_W;
+        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+    #else
         C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    #endif
+
 
 }
 

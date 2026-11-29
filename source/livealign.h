@@ -5,7 +5,7 @@
 #include "settings.h"
 
 // Realign at this value in ms
-#define LIVE_ALIGN_MS 50
+#define LIVE_ALIGN_MS 33
 #define LIVE_ALIGN_MS_N3DS 33
 
 bool liveAlignAvailable(void);
