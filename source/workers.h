@@ -23,7 +23,8 @@
 
 #define WORKERS_MAX 3 
 #define WORKERS_SLOTS (WORKERS_MAX + 1)
-#define WORKERS_CORE1_LIMIT 50
+// % to take from Core1 for ourselves
+#define WORKERS_CORE1_LIMIT 70
 
 void workersInit(void);
 void workersExit(void);

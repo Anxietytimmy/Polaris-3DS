@@ -14,21 +14,30 @@ static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
 // Wouldn't be me without some A11 bullshit
 static inline u32 sadRow(const u8 *a, const u8 *b, int n)
 {
-    u32 c = 0;
+    u32 c0 = 0, c1 = 0;
     int x = 0;
 #if defined(__arm__) && !defined(__thumb__)
-    for (; x + 4 <= n; x += 4) {
+    // Two totals so each usada8 doesn't wait on the one before it
+    for (; x + 8 <= n; x += 8) {
+        u32 a0, a1, b0, b1;
+        memcpy(&a0, a + x, 4); memcpy(&a1, a + x + 4, 4);
+        memcpy(&b0, b + x, 4); memcpy(&b1, b + x + 4, 4);
+        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(a0), "r"(b0));
+        __asm__("usada8 %0, %1, %2, %0" : "+r"(c1) : "r"(a1), "r"(b1));
+    }
+    if (x + 4 <= n) {
         u32 va, vb;
         memcpy(&va, a + x, 4);
         memcpy(&vb, b + x, 4);
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c) : "r"(va), "r"(vb));
+        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(va), "r"(vb));
+        x += 4;
     }
 #endif
     for (; x < n; x++) {
         int d = (int)a[x] - (int)b[x];
-        c += (u32)(d < 0 ? -d : d);
+        c0 += (u32)(d < 0 ? -d : d);
     }
-    return c;
+    return c0 + c1;
 }
 
 
@@ -134,23 +143,30 @@ AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, i
     if (var < 16.0f) { snprintf(res.msg, sizeof res.msg, " Auto align: not enough detail"); return res; }
 
     // Sum of differences for given values
-    u32 cost[MAX_NDY][MAX_NDX];   // on the stack: live align runs this on another core
+    // Live align runs on a different core
+    u32 cost[MAX_NDY][MAX_NDX];  
+    memset(cost, 0, sizeof cost);
+    int nx = x1 - x0;
+    for (int y = y0; y < y1; y++) {
+        const u8 *lr = L + y * sw + x0;
+        for (int dy = -dyR; dy <= dyR; dy++) {
+            const u8 *rr = R + (y - dy) * sw + x0;    // right pixel that lands on (x, y) is rr[-dx]
+            u32 *c = cost[dy + dyR] - minDx;
+            for (int dx = minDx; dx <= maxDx; dx++)
+                c[dx] += sadRow(lr, rr - dx, nx);
+        }
+    }
     u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
     u64 total = 0; int count = 0;
     for (int dy = -dyR; dy <= dyR; dy++)
         for (int dx = minDx; dx <= maxDx; dx++) {
-            u32 c = 0;
-            for (int y = y0; y < y1; y++) {
-                const u8 *lr = L + y * sw;
-                const u8 *rr = R + (y - dy) * sw - dx;   // right pixel that lands on (x, y)
-                c += sadRow(lr + x0, rr + x0, x1 - x0);
-            }
-            cost[dy + dyR][dx - minDx] = c;
+            u32 c = cost[dy + dyR][dx - minDx];
             total += c; count++;
             if (c < best) { best = c; bdx = dx; bdy = dy; }
         }
 
     u32 ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+
 
     // Given the average shift, find the best match
     if ((float)best > 0.85f * (float)total / count) {
