@@ -84,8 +84,10 @@
 - Enable or disable camera aligment calibration when taking a picture
 
 ### Live Align
-- Controls realtime alignment of the camera view
-- Fairly taxing on O3DS however can be enabled with almost no performance hit on N3DS
+- Controls realtime alignment of the camera view for Dual/3D Mode
+- On O3DS models, it samples 5 times per second, running on Core1
+- On N3DS models, it samples 30 times per second, running on Core2 instead
+- The performance gulf is mainly due to the lack of L2 on O3DS as well as Core1 being shared with the OS
 
 ## Info
 ### Calibration
