@@ -89,9 +89,7 @@
 
 ### Live Align
 - Controls realtime alignment of the camera view for Dual/3D Mode
-- On O3DS models, it samples 6.6 times per second, running on Core1
-- On N3DS models, it samples 30 times per second, running on Core2 instead
-- The performance gulf is mainly due to the lack of L2 on O3DS as well as Core1 being shared with the OS
+- On all models, it samples 30 times per second and adjusts accordingly.
 
 ## Info
 ### Calibration
