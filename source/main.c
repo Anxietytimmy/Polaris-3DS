@@ -19,6 +19,8 @@
 #include <math.h>
 #include <sys/stat.h>
 #include "vshader_shbin.h"
+#include "workers.h"
+
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -323,8 +325,11 @@ static bool changeSetting(Settings *s, int item, int dir)
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
 // Performance monitor
-static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, double gpuMs, float cmdBuf)
+static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, double gpuMs, float cmdBuf, u64 elapsedTicks)
 {
+    char cores[40];
+    workersStatsText(cores, sizeof cores, elapsedTicks);
+
     // Used/allocated SYSTEM
     s64 appUsed = osGetMemRegionUsed(MEMREGION_APPLICATION);
     s64 appSize = osGetMemRegionSize(MEMREGION_APPLICATION);
@@ -335,7 +340,7 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
     struct mallinfo mi = mallinfo();
  
     printf("\x1b[24;1H Display: %2d fps  CPU/frame: %5.2f ms \n", fps, cpuMs);
-    printf(" CPU (app core): %5.1f%%               \n", cpuBusy < 0 ? 0 : cpuBusy);
+    printf(" CPU c0 %3.0f%%%-27s\n", cpuBusy < 0 ? 0 : cpuBusy, cores);
     printf(" GPU: %5.1f%%  %5.2f ms  cmdbuf %3.0f%%  \n", gpuBusy, gpuMs, cmdBuf * 100.0f);
     printf(" VRAM: %4lu / 6144 KB used           \n", (6144UL * 1024 - vramFree) / 1024);
     printf(" RAM:  %5lld / %5lld KB used         \n",
@@ -373,6 +378,7 @@ int main(void)
                 .shutter = false, .alignOnShot = true, .stack = 0 };
 
     renderInit(s.wide, canWide, can3D);
+    workersInit();
 
     if (R_FAILED(camInit())) {
         printf("camInit failed. Press START.\n");
@@ -381,6 +387,7 @@ int main(void)
             if (hidKeysDown() & KEY_START) break;
             gspWaitForVBlank();
         }
+        workersExit();
         renderExit();
         gfxExit();
         return 0;
@@ -621,7 +628,7 @@ int main(void)
                        frames ? (double)workTicks / CPU_TICKS_PER_MSEC / frames : 0.0,
                        100.0 * gpuMsTotal / elapsedMs,
                        frames ? gpuMsTotal / frames : 0.0,
-                       C3D_GetCmdBufUsage());
+                       C3D_GetCmdBufUsage(), tick - lastTick);
             frames = 0;
             lastFps = now;
             lastTick = tick;
@@ -643,6 +650,7 @@ int main(void)
     for (int p = 0; p < 2; p++)
         for (int b = 0; b < 2; b++)
             linearFree(bufs[p][b]);
+    workersExit();
     renderExit();
     gfxExit();
     return 0;

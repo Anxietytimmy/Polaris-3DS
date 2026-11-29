@@ -5,6 +5,15 @@
 // And the main Arm 11 that Apps run on
 // O3DS has 2 cores, N3DS has 4
 // On O3DS we get Core0 to ourselves, while the OS gets Core1
+// However, the anemic fuck that the O3DS is, can ask the OS for some time on Core1
+// Because we share it, the most we can really take is about 80% before basic system functions break
+// However the home menu becomes unusable well before then
+// N3DS gives us Core0 and Core2 to ourselves, although funnily enough only Xenoblade every used Core2
+// We can still steal time from Core1, but Core3 is almost entirely exclusive
+// Technically with a luma fork you can spawn threads there, but core3 runs QTM
+// QTM is face tracking, and as luck would have it, the GPU driver heavily depends on it
+// So, at best its slow, at worst its broken when using 3D.
+// Its only really viable on N2DSXL, and even then who knows.
 
 // Either way, for laughs we still try Core3 access.
 #ifndef POLARIS_WORKERS_H
@@ -17,7 +26,10 @@
 #define WORKERS_CORE1_LIMIT 30
 
 void workersInit(void);
-viud workersExit(void);
+void workersExit(void);
+int workersCount(void);
+bool workersHasCore(int core);
+
 
 // Split work into chunks ad spread over threads
 typedef void (*RangeFn)(int start, int end, int slot, void *arg);

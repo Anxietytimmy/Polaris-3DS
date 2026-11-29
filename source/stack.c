@@ -9,6 +9,7 @@
 #include "stack.h"
 #include "autoalign.h"
 #include "settings.h"
+#include "workers.h"
 
 // How much a frame can shift from the previous one visually and still count towards the final result
 #define STACK_MAX_SHIFT 48
@@ -66,8 +67,8 @@ static inline u32 lerpRB(u32 a, u32 b, u32 f)
     return ((a * (256 - f) + b * f + 0x00800080u) >> 8) & 0x00FF00FFu;
 }
 
-static u32 rowRB[2][MAX_CAM_W];
-static u16 rowG[2][MAX_CAM_W];
+static u32 rowRB[WORKERS_SLOTS][2][MAX_CAM_W];
+static u16 rowG[WORKERS_SLOTS][2][MAX_CAM_W];
 
 static void shiftRow(const u16 *src, int xa, int xb, int ix, int fx, u32 *outRB, u16 *outG)
 {
@@ -88,27 +89,27 @@ static void shiftRow(const u16 *src, int xa, int xb, int ix, int fx, u32 *outRB,
     }
 }
 
-// Accumulate data
-static void accumulate(const u16 *img, float dx, float dy)
-{
-    float sx = -dx, sy = -dy;
-    int ix = (int)floorf(sx), iy = (int)floorf(sy);
-    int fx = (int)((sx - ix) * 256.0f), fy = (int)((sy - iy) * 256.0f);
-    if (fx > 255) fx = 255;
-    if (fy > 255) fy = 255;
+typedef struct {
+    const u16 *img;
+    int ix, iy, fx, fy, xa, xb, ya;
+} AccJob;
 
-    int xa = -ix > 0 ? -ix : 0, xb = (fx ? sW - 1 : sW) - ix;
-    int ya = -iy > 0 ? -iy : 0, yb = (fy ? sH - 1 : sH) - iy;
-    if (xb > sW) xb = sW;
-    if (yb > sH) yb = sH;
-    if (xa >= xb || ya >= yb) return;
+// Accumulate rowws ya+start through ya+end-1
+static void accumulateRows(int start, int end, int slot, void *arg)
+{
+    const AccJob *j = (const AccJob *)arg;
+    const u16 *img = j->img;
+    int ix = j->ix, iy = j->iy, fx = j->fx, fy = j->fy, xa = j->xa, xb = j->xb;
+    int y0 = j->ya + start, y1 = j->ya + end;
+    u32 (*rowRBs)[MAX_CAM_W] = rowRB[slot];
+    u16 (*rowGs)[MAX_CAM_W] = rowG[slot];
 
     int cur = 0;
-    shiftRow(img + (ya + iy) * sW, xa, xb, ix, fx, rowRB[0], rowG[0]);
-    for (int y = ya; y < yb; y++) {
-        const u32 *rb0 = rowRB[cur], *rb1 = rowRB[cur ^ 1];
-        const u16 *g0 = rowG[cur], *g1 = rowG[cur ^ 1];
-        if (fy) shiftRow(img + (y + iy + 1) * sW, xa, xb, ix, fx, rowRB[cur ^ 1], rowG[cur ^ 1]);
+    shiftRow(img + (y0 + iy) * sW, xa, xb, ix, fx, rowRBs[0], rowGs[0]);
+    for (int y = y0; y < y1; y++) {
+        const u32 *rb0 = rowRBs[cur], *rb1 = rowRBs[cur ^ 1];
+        const u16 *g0 = rowGs[cur], *g1 = rowGs[cur ^ 1];
+        if (fy) shiftRow(img + (y + iy + 1) * sW, xa, xb, ix, fx, rowRBs[cur ^ 1], rowGs[cur ^ 1]);
         size_t o = (size_t)y * sW;
         if (fy == 0) {
             for (int x = xa; x < xb; x++) {
@@ -125,8 +126,29 @@ static void accumulate(const u16 *img, float dx, float dy)
             }
             cur ^= 1;
         }
-        if (!fy && y + 1 < yb) shiftRow(img + (y + 1 + iy) * sW, xa, xb, ix, fx, rowRB[cur], rowG[cur]);
+        if (!fy && y + 1 < y1) shiftRow(img + (y + 1 + iy) * sW, xa, xb, ix, fx, rowRBs[cur], rowGs[cur]);
     }
+}
+
+// Acumulate accross cores
+static void accumulate(const u16 *img, float dx, float dy)
+{
+    float sx = -dx, sy = -dy;
+    AccJob j;
+    j.img = img;
+    j.ix = (int)floorf(sx); j.iy = (int)floorf(sy);
+    j.fx = (int)((sx - j.ix) * 256.0f); j.fy = (int)((sy - j.iy) * 256.0f);
+    if (j.fx > 255) j.fx = 255;
+    if (j.fy > 255) j.fy = 255;
+
+    j.xa = -j.ix > 0 ? -j.ix : 0; j.xb = (j.fx ? sW - 1 : sW) - j.ix;
+    j.ya = -j.iy > 0 ? -j.iy : 0;
+    int yb = (j.fy ? sH - 1 : sH) - j.iy;
+    if (j.xb > sW) j.xb = sW;
+    if (yb > sH) yb = sH;
+    if (j.xa >= j.xb || j.ya >= yb) return;
+
+    parallelFor(yb - j.ya, 16, accumulateRows, &j);
 }
 
 
@@ -234,6 +256,23 @@ static float buildBoostLut(u8 *lut, size_t n, int frames)
     return gain;
 }
 
+// Row colors
+typedef struct { u8 *rgb; const u8 *lut; } FinishJob;
+static void finishRows(int start, int end, int slot, void *arg)
+{
+    const FinishJob *f = (const FinishJob *)arg;
+    u8 *rgb = f->rgb;
+    const u8 *lut = f->lut;
+    for (size_t i = (size_t)start * sW; i < (size_t)end * sW; i++) {
+        int c = accN[i];
+        if (c == 0) { rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0; continue; }
+        rgb[i * 3 + 0] = lut[avg12(ACC_R(i), c)];
+        rgb[i * 3 + 1] = lut[avg12(accG[i], c)];
+        rgb[i * 3 + 2] = lut[avg12(ACC_B(i), c)];
+    }
+}
+
+
 
 u8 *stackFinish(int *w, int *h, bool boost, float *gainOut)
 {
@@ -247,14 +286,10 @@ u8 *stackFinish(int *w, int *h, bool boost, float *gainOut)
         static u8 lut[LUT_N];
         if (boost) gain = buildBoostLut(lut, n, added);
         else for (int v = 0; v < LUT_N; v++) lut[v] = (u8)((v + 8) / 16);   // plain average
-        for (size_t i = 0; i < n; i++) {
-            int c = accN[i];
-            if (c == 0) { rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0; continue; }
-            rgb[i * 3 + 0] = lut[avg12(ACC_R(i), c)];
-            rgb[i * 3 + 1] = lut[avg12(accG[i], c)];
-            rgb[i * 3 + 2] = lut[avg12(ACC_B(i), c)];
-        }
-        *w = sW; *h = sH;
+        FinishJob f = { rgb, lut };
+        parallelFor(sH, 16, finishRows, &f);
+        *w = sW;
+        *h = sH; 
     }
     if (gainOut) *gainOut = gain;
     stackAbort();
