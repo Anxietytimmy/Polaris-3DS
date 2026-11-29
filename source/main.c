@@ -21,7 +21,7 @@
 #include "vshader_shbin.h"
 #include "workers.h"
 #include "ui.h"
-
+#include "livealign.h"
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -55,6 +55,7 @@ static int readyIdx[2];
 static bool fresh[2];
 static u16 *bufs[2][2]; // Number of buffers
 static u32 unitBytes = 0;
+static int skipFrames[2];
 
 static u32 portMask(int p) { return p == 0 ? PORT_CAM1 : PORT_CAM2; }
 static int singlePort(const Settings *s) { return CAMS[s->cam].port == PORT_CAM1 ? 0 : 1; }
@@ -80,6 +81,32 @@ static void cancelReceive(void)
         if (camRecv[p]) {svcCloseHandle(camRecv[p]); camRecv[p] = 0; }
 }
 
+// Wait for transfers to finish
+static void finishReceives(void)
+{
+    Handle h[2];
+    int n = 0;
+    for (int p = 0; p < 2; p++) if (camRecv[p]) h[n++] = camRecv[p];
+    if (n) {
+        s32 which;
+        svcWaitSynchronizationN(&which, h, n, true, 250000000LL);   
+    }
+    cancelReceive();
+}
+
+// wait for camptures to complete from camera for about 100ms
+static void waitCaptureIdle(void)
+{
+    for (int i = 0; i < 50; i++) {
+        bool b1 = false, b2 = false;
+        CAMU_IsBusy(&b1, PORT_CAM1);
+        CAMU_IsBusy(&b2, PORT_CAM2);
+        if (!b1 && !b2) break;
+        svcSleepThread(2000000LL);
+    }
+}
+
+
 //You've always been the new you
 static void armReceive(const Settings *s, int p, int idx)
 {
@@ -95,8 +122,9 @@ static void restartStream(const Settings *s)
     const SizeOpt *z = &SIZES[s->size];
     u32 sel = activeSelect(s), ports = activePorts(s);
 
-    cancelReceive();
+    finishReceives();
     CAMU_StopCapture(PORT_BOTH);
+    waitCaptureIdle();
     CAMU_Activate(SELECT_NONE);
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
@@ -114,6 +142,7 @@ static void restartStream(const Settings *s)
     CAMU_StartCapture(ports);
 
     fresh[0] = fresh[1] = false;
+    skipFrames[0] = skipFrames[1] = 1;
     if (isDual(s)) { armReceive(s, 0, 0); armReceive(s, 1, 0); }
     else 
     armReceive(s, singlePort(s), 0);
@@ -165,6 +194,7 @@ static void computeLayout(const Settings *s)
 
 static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
 {
+    liveAlignCancel();
     layoutAutoAlign(s, left, right, alignMsg, sizeof alignMsg);
 }
 
@@ -175,8 +205,9 @@ static void enterGallery(void)
 {
     // Wait in case a picture is still being saved as we are entering.
     waitPhotoThread();   
-    cancelReceive();
+    finishReceives();
     CAMU_StopCapture(PORT_BOTH);
+    waitCaptureIdle();
     CAMU_Activate(SELECT_NONE);
     galPending = GAL_OPEN;
     uiSetGallery("Loading...");
@@ -211,6 +242,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
+    case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
 
 
     }
@@ -295,6 +327,11 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_SHUTTER:   s->shutter = !s->shutter; return false;
     case M_SHOTALIGN: s->alignOnShot = !s->alignOnShot; return false;
     case M_STACK: s->stack = wrap(s->stack + dir, NUM_STACKS); return false;
+    case M_LIVEALIGN: if (!liveAlignAvailable()) return false;
+                  s->liveAlign = !s->liveAlign;
+                  if (!s->liveAlign) liveAlignCancel();
+                  return false;
+
 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
@@ -521,6 +558,12 @@ int main(void)
         int p = port[which];
         svcCloseHandle(camRecv[p]);
         camRecv[p] = 0;
+        if (skipFrames[p] > 0){
+            // after restarting throw the first frame
+            skipFrames[p]--;
+            armReceive(&s, p, readyIdx[p] ^ 1);
+            continue;
+        }
         readyIdx[p] = camRecvIdx[p];
         fresh[p] = true;
         armReceive(&s, p, readyIdx[p] ^ 1);
@@ -537,6 +580,16 @@ int main(void)
             computeLayout(&s);
             uiInvalidate();
         }
+
+        // Align in real time on a seperate app core
+        {
+            bool liveOn = s.liveAlign && (s.mode == MODE_DUAL || s.mode == MODE_3D) && !stacking;
+            int l = s.swapLR ? 1 : 0;
+            const u16 *L = liveOn ? bufs[l][readyIdx[l]] : NULL;
+            const u16 *R = liveOn ? bufs[l ^ 1][readyIdx[l ^ 1]] : NULL;
+            if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
+        }
+
 
         // Pending photos to save
         if (photoPending) {
@@ -642,6 +695,7 @@ int main(void)
 
     stackAbort();
     waitPhotoThread();
+    liveAlignExit();
     galleryFree();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);

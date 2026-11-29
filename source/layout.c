@@ -71,17 +71,34 @@ float currentShift(const Settings *s)
     return base + (float)s->fineX;
 }
 
+
+
+// Use the measured shift from live alignment and leave fineX alone
+void layoutApplyAlign(Settings *s, const AlignResult *r, float measuredW, bool live)
+{
+    if (!r->ok || measuredW <= 0.0f) return;
+    float dx = r->dx * 640.0f / measuredW, dy = r->dy * 640.0f / measuredW;
+    if (live && autoOn) {
+        // Ease towards the new value so the seam doesn't jitter
+        autoDx640 += (dx - autoDx640) * 0.35f;
+        autoDy640 += (dy - autoDy640) * 0.35f;
+    } else {
+        autoDx640 = dx;
+        autoDy640 = dy;
+    }
+    autoOn = true;
+    if (!live) s->fineX = 0;
+}
+
 // Measure the shift between the cameras; msg gets the result line for the bottom screen
 void layoutAutoAlign(Settings *s, const u16 *left, const u16 *right, char *msg, size_t msgSize)
 {
     AlignResult r = runAutoAlign(left, right, (int)view.camW, (int)view.camH, focalPx(), baselineMm);
     snprintf(msg, msgSize, "%s", r.msg);
-    if (!r.ok) return;
-    autoDx640 = r.dx * 640.0f / view.camW;
-    autoDy640 = r.dy * 640.0f / view.camW;
-    autoOn = true;
-    s->fineX = 0;
+    layoutApplyAlign(s, &r, view.camW, false);
 }
+
+
 
 static void computeRightTransform(const Settings *s)
 {

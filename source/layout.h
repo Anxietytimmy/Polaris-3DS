@@ -14,6 +14,7 @@
 
 #include <3ds.h>
 #include "settings.h"
+#include "autoalign.h"
 
 // Stores photo data required for computing layouts
 typedef struct {
@@ -43,6 +44,8 @@ float parallaxPx(float distMm);
 float currentShift(const Settings *s);;
 
 void layoutAutoAlign(Settings *s, const u16 *left, const u16 *right, char *msg, size_t msgSize);
+// Shift measured externally
+void layoutApplyAlign(Settings *s, const AlignResult *r, float measuredW, bool live);
 bool layoutAutoOn(void);
 void layoutAutoOff(void);
 

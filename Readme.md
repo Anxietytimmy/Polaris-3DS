@@ -83,6 +83,10 @@
 ### Align on shot
 - Enable or disable camera aligment calibration when taking a picture
 
+### Live Align
+- Controls realtime alignment of the camera view
+- Fairly taxing on O3DS however can be enabled with almost no performance hit on N3DS
+
 ## Info
 ### Calibration
 - Displays the calibration pulled from the hardware

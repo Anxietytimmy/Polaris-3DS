@@ -23,6 +23,10 @@ typedef struct {
 static Worker workers[WORKERS_MAX];
 static int numWorkers = 0;
 
+static inline bool isBusy(Worker *w) { return __atomic_load_n(&w->busy, __ATOMIC_ACQUIRE); }
+static inline void setFree(Worker *w) { __atomic_store_n(&w->busy, false, __ATOMIC_RELEASE); }
+
+
 // Current parallelFor, helpers get chunks from next until n gets passed
 // Slow cores do ferwer chunks by default
 
@@ -64,7 +68,7 @@ static void workerMain(void *arg)
         __sync_synchronize();            
         LightEvent_Signal(&w->done);
         // Free helper 
-        if (mode == 2) w->busy = false;   
+        if (mode == 2) setFree(w);   
     }
 }
 
@@ -101,7 +105,7 @@ void workersExit(void)
 {
     for (int i = 0; i < numWorkers; i++) {
         Worker *w = &workers[i];
-        if (w->busy) LightEvent_Wait(&w->done);  
+        if (isBusy(w)) LightEvent_Wait(&w->done);  
         w->mode = -1;
         __sync_synchronize();
         LightEvent_Signal(&w->go);
@@ -140,7 +144,7 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
     Worker *help[WORKERS_MAX];
     int nh = 0;
     for (int i = 0; i < numWorkers; i++)
-        if (!workers[i].busy) help[nh++] = &workers[i];
+        if (!isBusy(&workers[i])) help[nh++] = &workers[i];
     if (nh == 0 || n <= minChunk) { fn(0, n, 0, arg); return; }
 
     // 4 Chunks per thread as a minimum
@@ -153,7 +157,7 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
     runChunks(0);                                   
     for (int i = 0; i < nh; i++) {
         LightEvent_Wait(&help[i]->done);
-        help[i]->busy = false;                      
+        setFree(help[i]);                    
     }
     // Sync helper writes
     __sync_synchronize();                         
@@ -164,10 +168,10 @@ int workersStart(int core, void (*fn)(void *), void *arg)
     Worker *w = NULL;
     if (core >= 0) {
         w = findCore(core);
-        if (w && w->busy) w = NULL;
+        if (w && isBusy(w)) w = NULL;
     } else {
         for (int i = 0; i < numWorkers && !w; i++)   
-            if (!workers[i].busy) w = &workers[i];
+            if (!isBusy(&workers[i])) w = &workers[i];
     }
     if (!w) return -1;
     w->task = fn;
@@ -179,15 +183,15 @@ int workersStart(int core, void (*fn)(void *), void *arg)
 bool workersBusy(int core)
 {
     Worker *w = findCore(core);
-    return w && w->busy;
+    return w && isBusy(w);
 }
 
 void workersWait(int core)
 {
     Worker *w = findCore(core);
-    if (w && w->busy) {
+    if (w && isBusy(w)) {
         LightEvent_Wait(&w->done);
-        w->busy = false;
+        setFree(w);
     }
     __sync_synchronize();
 }

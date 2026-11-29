@@ -10,7 +10,6 @@
 #define AA_MAX_W 256
 #define AA_MAX_H 192
 static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
-static u8 aaL2[(AA_MAX_W / 2) * (AA_MAX_H / 2)], aaR2[(AA_MAX_W / 2) * (AA_MAX_H / 2)];
 
 // Wouldn't be me without some A11 bullshit
 static inline u32 sadRow(const u8 *a, const u8 *b, int n)
@@ -171,6 +170,11 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
 // Align frame to frame for stacking in low light
 static int refW, refH, refDs, refSw, refSh;
 
+// Seperate autoalign and live align
+static u8 stL[AA_MAX_W * AA_MAX_H], stR[AA_MAX_W * AA_MAX_H];
+static u8 stL2[(AA_MAX_W / 2) * (AA_MAX_H / 2)], stR2[(AA_MAX_W / 2) * (AA_MAX_H / 2)];
+
+
 // halve for coarse searching
 static void halve(const u8 *src, int sw, int sh, u8 *dst)
 {
@@ -192,6 +196,7 @@ static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y
 
 
 
+
 void alignSetReference(const u16 *ref, int w, int h)
 {
     int ds = w / 160; if (ds < 1) ds = 1;
@@ -199,8 +204,8 @@ void alignSetReference(const u16 *ref, int w, int h)
     refW = w; refH = h; refDs = ds;
     refSw = w / ds; refSh = h / ds;
     GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   
-    downsampleLuma(ref, w, ds, refSw, refSh, aaL);
-    halve(aaL, refSw, refSh, aaL2);
+    downsampleLuma(ref, w, ds, refSw, refSh, stL);
+    halve(stL, refSw, refSh, stL2);
 }
 
 bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
@@ -208,7 +213,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     enum { MAX_R = 12 };   
     int ds = refDs, sw = refSw, sh = refSh;
     GSPGPU_InvalidateDataCache(img, (u32)refW * refH * 2);
-    downsampleLuma(img, refW, ds, sw, sh, aaR);
+    downsampleLuma(img, refW, ds, sw, sh, stR);
 
     int r = maxShiftPx / ds;
     if (r < 2) r = 2;
@@ -219,7 +224,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
 
     // Coarse: search the whole range on the half size image, every row
     int hw = sw / 2, hh = sh / 2, hr = (r + 1) / 2;
-    halve(aaR, sw, sh, aaR2);
+    halve(stR, sw, sh, stR2);
     int hx0 = hr, hx1 = hw - hr, hy0 = hr, hy1 = hh - hr;
     if (hx1 <= hx0 || hy1 <= hy0) return false;
     u32 best = 0xFFFFFFFFu; int cbx = 0, cby = 0;
@@ -228,7 +233,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
         for (int sx = -hr; sx <= hr; sx++) {
             u32 c = 0;
             for (int y = hy0; y < hy1; y++)
-                c += sadRow(aaL2 + y * hw + hx0, aaR2 + (y - sy) * hw - sx + hx0, hx1 - hx0);
+                c += sadRow(stL2 + y * hw + hx0, stR2 + (y - sy) * hw - sx + hx0, hx1 - hx0);
             total += c; count++;
             if (c < best) { best = c; cbx = sx; cby = sy; }
         }
@@ -242,7 +247,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     for (int sy = 2 * cby - 2; sy <= 2 * cby + 2; sy++)
         for (int sx = 2 * cbx - 2; sx <= 2 * cbx + 2; sx++) {
             if (sx < -r || sx > r || sy < -r || sy > r) continue;
-            u32 c = shiftCost(aaL, aaR, sw, x0, x1, y0, y1, sx, sy);
+            u32 c = shiftCost(stL, stR, sw, x0, x1, y0, y1, sx, sy);
             cost[sy + r][sx + r] = c;
             if (c < best) { best = c; bdx = sx; bdy = sy; }
         }
@@ -251,7 +256,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
 
     // Neighbours for the sub pixel fit (one of them may be outside the +-2 window)
     #define COST_AT(X, Y) (((X) < 2 * cbx - 2 || (X) > 2 * cbx + 2 || (Y) < 2 * cby - 2 || (Y) > 2 * cby + 2) \
-        ? shiftCost(aaL, aaR, sw, x0, x1, y0, y1, (X), (Y)) : cost[(Y) + r][(X) + r])
+        ? shiftCost(stL, stR, sw, x0, x1, y0, y1, (X), (Y)) : cost[(Y) + r][(X) + r])
     u32 cL = COST_AT(bdx - 1, bdy), cR = COST_AT(bdx + 1, bdy);
     u32 cU = COST_AT(bdx, bdy - 1), cD = COST_AT(bdx, bdy + 1);
     #undef COST_AT

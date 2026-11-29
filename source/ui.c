@@ -12,7 +12,7 @@
 #define ROW_Y0 30
 #define ROW_STEP 30
 #define ROW_H 26
-#define MAX_ROWS 5
+#define MAX_ROWS 6
 #define BTN_Y 206
 #define BTN_H 28
 
@@ -30,12 +30,17 @@
 // Settings per tab
 static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Dual/3D", "Info" };
 static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
-    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE },
-    { M_AE, M_EXP, M_WB, M_NOISE, -1 },
-    { M_STACK, M_FMT, M_SHUTTER, -1, -1 },
-    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN },
-    { -1, -1, -1, -1, -1 },  
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, -1 },
+    { M_AE, M_EXP, M_WB, M_NOISE, -1, -1 },
+    { M_STACK, M_FMT, M_SHUTTER, -1, -1, -1 },
+    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN },
+    { -1, -1, -1, -1, -1, -1 },  
 };
+
+// Row spacing
+static int rowStep(int rows) { return rows > 5 ? 25 : ROW_STEP; }
+static int rowH(int rows)    { return rows > 5 ? 22 : ROW_H; }
+
 
 static UiValueFn valueFn;
 static C2D_TextBuf textBuf;
@@ -204,8 +209,8 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
                 return a;
             }
         for (int r = 0; r < rows; r++) {
-            int y = ROW_Y0 + r * ROW_STEP;
-            if (!inRect(px, py, 6, y, SCR_W - 12, ROW_H)) continue;
+            int y = ROW_Y0 + r * rowStep(rows);
+            if (!inRect(px, py, 6, y, SCR_W - 12, rowH(rows))) continue;
             focus = r;
             if (tab == TAB_INFO) { infoPage ^= 1; return a; }
             int item = TAB_ITEMS[tab][r];
@@ -293,29 +298,32 @@ void uiDrawCamera(const Settings *s)
     // Rows
     char val[48];
     int rows = rowCount(tab);
+    int rh = rowH(rows);
     for (int r = 0; r < rows; r++) {
-        float y = ROW_Y0 + r * ROW_STEP;
-        roundRect(6, y, SCR_W - 12, ROW_H, 5, COL_ROW);
-        if (r == focus) outline(6, y, SCR_W - 12, ROW_H, COL_FOCUS);
+        float y = ROW_Y0 + r * rowStep(rows);
+        float ty = y + (rh - 14) * 0.5f;   // text top
+        roundRect(6, y, SCR_W - 12, rh, 5, COL_ROW);
+        if (r == focus) outline(6, y, SCR_W - 12, rh, COL_FOCUS);
         if (tab == TAB_INFO) {
-            text("View", 14, y + 6, 0.5f, COL_DIM, 0, 120);
+            text("View", 14, ty, 0.5f, COL_DIM, 0, 120);
             snprintf(val, sizeof val, "%s", infoPage ? "Calibration" : "Stats");
         } else {
             int item = TAB_ITEMS[tab][r];
-            text(MENU_LABELS[item], 14, y + 6, 0.5f, COL_DIM, 0, 150);
+            text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
             valueFn(s, item, val, sizeof val);
         }
         bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
         if (onOff) {   // toggles get a pill instead of arrows
             bool on = val[1] == 'n';
-            roundRect(SCR_W - 76, y + 4, 62, ROW_H - 8, 4, on ? COL_ON_BG : COL_BTN);
-            text(on ? "On" : "Off", SCR_W - 45, y + 6, 0.45f, on ? COL_ON_TEXT : COL_DIM, 1, 56);
+            roundRect(SCR_W - 76, y + 4, 62, rh - 8, 4, on ? COL_ON_BG : COL_BTN);
+            text(on ? "On" : "Off", SCR_W - 45, ty, 0.45f, on ? COL_ON_TEXT : COL_DIM, 1, 56);
         } else {
-            arrow(182, y + ROW_H * 0.5f, -1, COL_DIM);
-            arrow(304, y + ROW_H * 0.5f, +1, COL_DIM);
-            text(val, 243, y + 6, 0.5f, COL_TEXT, 1, 100);
+            arrow(182, y + rh * 0.5f, -1, COL_DIM);
+            arrow(304, y + rh * 0.5f, +1, COL_DIM);
+            text(val, 243, ty, 0.5f, COL_TEXT, 1, 100);
         }
     }
+
 
     // Info tab
     if (tab == TAB_INFO) {
