@@ -22,6 +22,7 @@
 #include "workers.h"
 #include "ui.h"
 #include "livealign.h"
+#include "ramstore.h"
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -243,6 +244,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
+    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam ? "RAM (test)" : "SD card"); break;
 
 
     }
@@ -259,6 +261,7 @@ static void refreshInfo(const Settings *s)
     if (uiInfoPage() == 0) {
         ADD("%s", statsText);
         ADD("Base %.0fmm  f %.0fpx  shift %.0fpx  +%.1f%%\n", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
+        ADD("RAM photos %d  (%lu / %lu KB)\n", ramStoreCount(), (unsigned long)(ramStoreBytes() / 1024), (unsigned long)(RAM_MAX_BYTES / 1024));
     } else {
         // display calibration data
         const CAMU_StereoCameraCalibrationData *c = layoutCalibration();
@@ -331,6 +334,8 @@ static bool changeSetting(Settings *s, int item, int dir)
                   s->liveAlign = !s->liveAlign;
                   if (!s->liveAlign) liveAlignCancel();
                   return false;
+    case M_SAVERAM: s->saveRam = !s->saveRam; return false;
+
 
 
     case M_AE:    s->autoExp = !s->autoExp; break;
@@ -345,6 +350,8 @@ static bool changeSetting(Settings *s, int item, int dir)
     return false;
 }
 
+extern u32 __ctru_heap_size, __ctru_linear_heap_size;
+
 
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
@@ -354,11 +361,10 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
     char cores[40];
     workersStatsText(cores, sizeof cores, elapsedTicks);
 
-    // Used/allocated SYSTEM
-    s64 appUsed = osGetMemRegionUsed(MEMREGION_APPLICATION);
-    s64 appSize = osGetMemRegionSize(MEMREGION_APPLICATION);
-    // Linear
-    unsigned long linFree  = (unsigned long)linearSpaceFree();
+    // Linear Heap
+    unsigned long linSize = (unsigned long)__ctru_linear_heap_size;
+    unsigned long linUsed = linSize - (unsigned long)linearSpaceFree();
+
     // Vram
     unsigned long vramFree = (unsigned long)vramSpaceFree(); 
     struct mallinfo mi = mallinfo();
@@ -368,12 +374,12 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
              "CPU c0 %3.0f%%%s\n"
              "GPU %5.1f%%  %5.2f ms  cmdbuf %3.0f%%\n"
              "VRAM %4lu / 6144 KB used\n"
-             "RAM %5lld / %5lld KB used\n"
-             "Linear free %5lu KB  malloc %4lu KB\n",
+             "Heap %5lu / %5lu KB used\n"
+             "Linear %5lu / %5lu KB used\n",
              fps, cpuMs, cpuBusy < 0 ? 0 : cpuBusy, cores, gpuBusy, gpuMs, cmdBuf * 100.0f,
              (6144UL * 1024 - vramFree) / 1024,
-             (long long)(appUsed / 1024), (long long)(appSize / 1024),
-             linFree / 1024, (unsigned long)mi.uordblks / 1024);
+             (unsigned long)mi.uordblks / 1024, (unsigned long)__ctru_heap_size / 1024,
+             linUsed / 1024, linSize / 1024);
 
 }
 
@@ -697,6 +703,7 @@ int main(void)
     waitPhotoThread();
     liveAlignExit();
     galleryFree();
+    ramStoreClear();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);

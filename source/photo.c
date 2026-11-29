@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include "settings.h"
 #include "photo.h"
+#include "ramstore.h"
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -27,6 +28,9 @@ typedef struct {
     int outX0;
     float feather;
     u8 *rgb;
+    bool ram;
+    u32 savedBytes;
+    u32 ms;
 } PhotoJob;
 
 static PhotoJob job;
@@ -34,7 +38,9 @@ static Thread photoThread = NULL;
 //  0 = idle, 1 = saving, 2 = saved, 3 = failed
 static volatile int photoState = 0;
 static int photoShown = -1;
+static int saveSeq = 0;
 static int nextPhotoNum = 1;
+static int nextRamNum = 1;
 
 // Check if file already exists
 static bool fileExists(const char *path)
@@ -176,13 +182,42 @@ static u8 *sideBySide(const PhotoJob *j)
 
 }
 
+typedef struct { u8 *data; size_t size, cap; bool fail; } MemOut;
+static void memWrite(void *ctx, void *data, int size)
+{
+    MemOut *m = (MemOut *)ctx;
+    if (m->fail || size <= 0) return;
+    if (m->size + (size_t)size > m->cap) {
+        size_t cap = m->cap ? m->cap * 2 : 256 * 1024;
+        while (cap < m->size + (size_t)size) cap *= 2;
+        u8 *p = realloc(m->data, cap);
+        if (!p) { m->fail = true; return; }
+        m->data = p;
+        m->cap = cap;
+    }
+    memcpy(m->data + m->size, data, (size_t)size);
+    m->size += (size_t)size;
+}
+
+
 // I mean I have no idea what this does but if I squint I think it says save image?
 // oh mah gaw
-static bool writeImage(const char *path, int w, int h, const u8 *rgb, bool png)
+static bool writeImage(PhotoJob *j, const char *path, int w, int h, const u8 *rgb)
 {
     if (!rgb) return false;
-    return png ? stbi_write_png(path, w, h, 3, rgb, w * 3) != 0
-               : stbi_write_jpg(path, w, h, 3, rgb, 92) != 0;   // quality 92
+    if (j->ram) {
+        MemOut m = { NULL, 0, 0, false };
+        int ok = j->png ? stbi_write_png_to_func(memWrite, &m, w, h, 3, rgb, w * 3)
+                        : stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+        if (!ok || m.fail) { free(m.data); return false; }
+        j->savedBytes += (u32)m.size;
+        return ramStoreAdd(path, m.data, m.size);  
+    }
+    bool ok = j->png ? stbi_write_png(path, w, h, 3, rgb, w * 3) != 0
+                     : stbi_write_jpg(path, w, h, 3, rgb, 92) != 0;  
+    struct stat st;
+    if (ok && stat(path, &st) == 0) j->savedBytes += (u32)st.st_size;
+    return ok;
 }
 
 // photo thread
@@ -194,45 +229,51 @@ static void photoWorker(void *arg)
     char path[64];
     bool ok;
     u8 *rgb;
+    // SD card: full path. RAM: just a name, RAM_0001.jpg
+    const char *pre = j->ram ? "RAM_" : PHOTO_DIR "/POL_";
+    u64 t0 = svcGetSystemTick();
+    j->savedBytes = 0;
 
     // I came out of a bender holy FUCK AM I FUCKIN JOHN ELSE IF 
     if (j->rgb) {
         // On low light stacks, save directly since most of our work is done already.
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, j->rgb, j->png);
+        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->w, j->h, j->rgb);
         free(j->rgb);
         j->rgb = NULL;
     } else if (j->mode == MODE_3D) {
         rgb = sideBySide(j);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_3D.%s", j->num, ext);
-        ok = writeImage(path, 2 * (j->outW - j->outX0), j->h, rgb, j->png);
+        snprintf(path, sizeof path, "%s%04d_3D.%s", pre, j->num, ext);
+        ok = writeImage(j, path, 2 * (j->outW - j->outX0), j->h, rgb);
         free(rgb);
     } else if (j->mode == MODE_DUAL) {
         rgb = stitch(j);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
-        ok = writeImage(path, j->outW, j->h, rgb, j->png);
+        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->outW, j->h, rgb);
         free(rgb);
     } else if (j->mode == MODE_ALIGN) {
         rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_L.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png);
+        snprintf(path, sizeof path, "%s%04d_L.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->w, j->h, rgb);
         free(rgb);
         rgb = to888(j->right, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d_R.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png) && ok;
+        snprintf(path, sizeof path, "%s%04d_R.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->w, j->h, rgb) && ok;
         free(rgb);
     } else {
         rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d.%s", j->num, ext);
-        ok = writeImage(path, j->w, j->h, rgb, j->png);
+        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->w, j->h, rgb);
         free(rgb);
     }
     free(j->left);
     free(j->right);
     j->left = j->right = NULL;
+    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
     photoState = ok ? 2 : 3;
 
 }
+
 
 void waitPhotoThread(void)
 {
@@ -279,29 +320,39 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int
     memcpy(job.left, left, bytes);
     if (right) { GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
 
-    mkdir(PHOTO_DIR, 0777);   // If the directory exists, it doesn't matter
-    nextPhotoNum = findFreeNumber(nextPhotoNum);
-    job.num = nextPhotoNum++;
+    job.ram = s->saveRam;
+    if (job.ram) {
+        job.num = nextRamNum++;
+    } else {
+        mkdir(PHOTO_DIR, 0777);   // If the directory exists, it doesn't matter
+        nextPhotoNum = findFreeNumber(nextPhotoNum);
+        job.num = nextPhotoNum++;
+    }
 
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
+    saveSeq++;
     photoState = 1;
 
     launchWorker();
 }
+
 
 // indicate if saving actually worked
 const char *photoStatusText(void)
 {
     static char msg[48] = "";
     int st = photoState;
-    if (st == photoShown) return msg;
-    photoShown = st;
+    int key = saveSeq * 4 + st;   
+    if (key == photoShown) return msg;
+    photoShown = key;
     msg[0] = '\0';
     if (st == 1) snprintf(msg, sizeof msg, "Photo: saving...");
-    else if (st == 2) snprintf(msg, sizeof msg, "Photo: saved POL_%04d", job.num);
+    else if (st == 2) snprintf(msg, sizeof msg, "Photo: %s_%04d  %lu KB  %lu ms", job.ram ? "RAM" : "saved POL",
+                               job.num, (unsigned long)(job.savedBytes + 1023) / 1024, (unsigned long)job.ms);
     else if (st == 3) snprintf(msg, sizeof msg, "Photo: save failed");
     return msg;
 }
+
 
 
 bool photoBusy(void)
@@ -319,9 +370,16 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
     job.mode = MODE_SINGLE; job.w = w; job.h = h; job.png = s->png;
     job.left = job.right = NULL;
     job.rgb = rgb;
-    mkdir(PHOTO_DIR, 0777);
-    nextPhotoNum = findFreeNumber(nextPhotoNum);
-    job.num = nextPhotoNum++;
+    job.ram = s->saveRam;
+    if (job.ram) {
+        job.num = nextRamNum++;
+    } else {
+        mkdir(PHOTO_DIR, 0777);
+        nextPhotoNum = findFreeNumber(nextPhotoNum);
+        job.num = nextPhotoNum++;
+    }
+    saveSeq++;
     photoState = 1;
     launchWorker();
+
 }

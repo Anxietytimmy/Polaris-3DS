@@ -11,6 +11,7 @@
 #include "photo.h"     // PHOTO_DIR
 #include "render.h"
 #include "gallery.h"
+#include "ramstore.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -50,17 +51,28 @@ void galleryFree(void)
     galCount = 0;
 }
 
+#define RAM_PREFIX "ram:"
+static bool isRam(const char *n) { return !strncmp(n, RAM_PREFIX, 4); }
+
+
 static void galleryScan(void)
 {
     galleryFree();
-    DIR *d = opendir(PHOTO_DIR);
-    if (!d) return;
     galFiles = malloc(MAX_PHOTOS * sizeof(char *));
-    struct dirent *e;
-    while (galFiles && galCount < MAX_PHOTOS && (e = readdir(d)) != NULL)
-        if (isImageName(e->d_name)) galFiles[galCount++] = strdup(e->d_name);
-    closedir(d);
-    if (galCount > 1) qsort(galFiles, galCount, sizeof(char *), cmpName);
+    if (!galFiles) return;
+    DIR *d = opendir(PHOTO_DIR);
+    if (d) {
+        struct dirent *e;
+        while (galCount < MAX_PHOTOS && (e = readdir(d)) != NULL)
+            if (isImageName(e->d_name)) galFiles[galCount++] = strdup(e->d_name);
+        closedir(d);
+        if (galCount > 1) qsort(galFiles, galCount, sizeof(char *), cmpName);
+    }
+    for (int i = 0; i < ramStoreCount() && galCount < MAX_PHOTOS; i++) {
+        char n[40];
+        snprintf(n, sizeof n, RAM_PREFIX "%s", ramStoreGet(i)->name);
+        galFiles[galCount++] = strdup(n);
+    }
 }
 
 // Converts picture data to textures
@@ -102,17 +114,19 @@ void galleryInfoText(char *out, size_t n)
         ADD("No photos in %s yet.\n", PHOTO_DIR);
     } else {
         ADD("Photo %d / %d\n", galIdx + 1, galCount);
-        ADD("%.38s\n", galFiles[galIdx]);
+        if (isRam(galFiles[galIdx])) ADD("%.30s  (in RAM)\n", galFiles[galIdx] + 4);
+        else ADD("%.38s\n", galFiles[galIdx]);
         if (galErr[0]) {
             ADD("%s\n", galErr);
         } else {
             if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
-            else           ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
+            else ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
         }
     }
     #undef ADD
 }
+
 
 static void galleryLoad(int idx)
 {
@@ -120,14 +134,21 @@ static void galleryLoad(int idx)
     vImgW = vImgH = 0;
     galStereo = false;
     if (galCount == 0) return;
-    char path[96];
-    snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
-
-    struct stat st;
-    galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
-
     int w, h, comp;
-    u8 *rgb = stbi_load(path, &w, &h, &comp, 3);   
+    u8 *rgb;
+    if (isRam(galFiles[idx])) {
+        // Decode straight from the copy in memory
+        const RamPhoto *rp = ramStoreFind(galFiles[idx] + 4);
+        if (!rp) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
+        galBytes = (long)rp->size;
+        rgb = stbi_load_from_memory(rp->data, (int)rp->size, &w, &h, &comp, 3);
+    } else {
+        char path[96];
+        snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
+        struct stat st;
+        galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
+        rgb = stbi_load(path, &w, &h, &comp, 3);
+    }
     if (!rgb) {
         snprintf(galErr, sizeof galErr, "Can't open: %.26s", stbi_failure_reason());
         return;
@@ -144,6 +165,7 @@ static void galleryLoad(int idx)
     }
     stbi_image_free(rgb);
 }
+
 
 
 // List the photos and show the newest one (the cameras must already be off)
