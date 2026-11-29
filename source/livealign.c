@@ -70,10 +70,13 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
 
     // Start next alignment
     if (!active || jobCore >= 0 || !left || !right) return changed;
-    u64 now = osGetTime();
-    if (now - lastStart < LIVE_ALIGN_MS) return changed;
     int core = pickCore();
     if (core < 0) return changed;
+    u64 now = osGetTime();
+    // If N3DS, sample more often
+    if (now - lastStart < (core == 2 ? LIVE_ALIGN_MS_N3DS : LIVE_ALIGN_MS)) return changed;
+
+
 
     if (!job.left) {
         job.left  = malloc((size_t)MAX_CAM_W * MAX_CAM_H * 2);

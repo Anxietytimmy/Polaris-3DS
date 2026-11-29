@@ -6,6 +6,7 @@
 
 // Realign at this value in ms
 #define LIVE_ALIGN_MS 250
+#define LIVE_ALIGN_MS_N3DS 100
 
 bool liveAlignAvailable(void);
 
