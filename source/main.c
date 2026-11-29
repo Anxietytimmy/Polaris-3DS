@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include "vshader_shbin.h"
 #include "workers.h"
+#include "ui.h"
 
 
 //Fair warning
@@ -167,6 +168,9 @@ static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
     layoutAutoAlign(s, left, right, alignMsg, sizeof alignMsg);
 }
 
+#define GAL_OPEN 2
+static int galPending = 0;
+
 static void enterGallery(void)
 {
     // Wait in case a picture is still being saved as we are entering.
@@ -174,11 +178,9 @@ static void enterGallery(void)
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);
-    galleryOpen();
+    galPending = GAL_OPEN;
+    uiSetGallery("Loading...");
 }
-
-
-
 
 
 //Repeat the word
@@ -214,58 +216,43 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     }
 }
 
-static void printDualInfo(const Settings *s)
-{
-    char line[48];
-    snprintf(line, sizeof line, " Base %.0fmm f %.0fpx shift %.0fpx +%.1f%%", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
-    printf("\x1b[22;1H%-39s", line);
-    printf("\x1b[23;1H%-39s", alignMsg);
+// Info tab
+static char statsText[400] = "Stats appear after a second\n";
 
-}
-
-// display calibration data
-static void drawCalibration(void)
+static void refreshInfo(const Settings *s)
 {
-    consoleClear();
-    printf("\x1b[1;1H Stereo calibration (raw)\n\n");
-    const CAMU_StereoCameraCalibrationData *c = layoutCalibration();
-    if (!c) { printf(" Not available on this console.\n"); }
-    else {
-        printf(" validRotXY     %u\n",   c->isValidRotationXY);
-        printf(" scale          %.5f\n", c->scale);
-        printf(" rotationZ      %.4f\n", c->rotationZ);
-        printf(" translationX   %.3f\n", c->translationX);
-        printf(" translationY   %.3f\n", c->translationY);
-        printf(" rotationX      %.4f\n", c->rotationX);
-        printf(" rotationY      %.4f\n", c->rotationY);
-        printf(" angleOfViewR   %.3f\n", c->angleOfViewRight);
-        printf(" angleOfViewL   %.3f\n", c->angleOfViewLeft);
-        printf(" distToChart    %.3f\n", c->distanceToChart);
-        printf(" distCameras    %.3f\n", c->distanceCameras);
-        printf(" image size     %d x %d\n", c->imageWidth, c->imageHeight);
+    char out[640];
+    size_t len = 0;
+    #define ADD(...) do { if (len < sizeof out) len += snprintf(out + len, sizeof out - len, __VA_ARGS__); } while (0)
+    if (uiInfoPage() == 0) {
+        ADD("%s", statsText);
+        ADD("Base %.0fmm  f %.0fpx  shift %.0fpx  +%.1f%%\n", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
+    } else {
+        // display calibration data
+        const CAMU_StereoCameraCalibrationData *c = layoutCalibration();
+        if (!c) ADD("No calibration data on this console\n");
+        else {
+            ADD("validRotXY  %u\n", c->isValidRotationXY);
+            ADD("scale  %.5f\n", c->scale);
+            ADD("rotationZ  %.4f\n", c->rotationZ);
+            ADD("translationX  %.3f\n", c->translationX);
+            ADD("translationY  %.3f\n", c->translationY);
+            ADD("rotationX  %.4f\n", c->rotationX);
+            ADD("rotationY  %.4f\n", c->rotationY);
+            ADD("angleOfViewR  %.3f\n", c->angleOfViewRight);
+            ADD("angleOfViewL  %.3f\n", c->angleOfViewLeft);
+            ADD("distToChart  %.3f\n", c->distanceToChart);
+            ADD("distCameras  %.3f\n", c->distanceCameras);
+            ADD("image size  %d x %d\n", c->imageWidth, c->imageHeight);
+        }
     }
-    printf("\n SELECT: back to menu\n");
+    #undef ADD
+    uiSetInfo(out);
 }
-
 
 
 //It resonates in your house
-// Draw the actual menu
-static void drawMenu(const Settings *s, int sel)
-{
-    consoleClear();
-    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33m%s\x1b[0m\n\n", MODE_NAMES[s->mode]);
-    for (int i = 0; i < M_COUNT; i++) {
-        char v[40];
-        valueText(s, i, v, sizeof v);
-        printf("%s %-14s %s\x1b[0m\n", i == sel ? "\x1b[36m>" : " ", MENU_LABELS[i], v);
-    }
-    printf(" D-Pad: menu  Y: camera  X: 400/800px\n");
-    printf(" A:align L/R:photo B:gallery SEL:cal\n");
-    printDualInfo(s);
-    photoRedrawStatus(); 
 
-}
 
 //After the song, time for applause
 // True if streams need a restart
@@ -339,14 +326,18 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
     unsigned long vramFree = (unsigned long)vramSpaceFree(); 
     struct mallinfo mi = mallinfo();
  
-    printf("\x1b[24;1H Display: %2d fps  CPU/frame: %5.2f ms \n", fps, cpuMs);
-    printf(" CPU c0 %3.0f%%%-27s\n", cpuBusy < 0 ? 0 : cpuBusy, cores);
-    printf(" GPU: %5.1f%%  %5.2f ms  cmdbuf %3.0f%%  \n", gpuBusy, gpuMs, cmdBuf * 100.0f);
-    printf(" VRAM: %4lu / 6144 KB used           \n", (6144UL * 1024 - vramFree) / 1024);
-    printf(" RAM:  %5lld / %5lld KB used         \n",
-           (long long)(appUsed / 1024), (long long)(appSize / 1024));
-    printf(" Linear free: %5lu KB  malloc: %4lu KB\n",
-           linFree / 1024, (unsigned long)mi.uordblks / 1024);
+    snprintf(statsText, sizeof statsText,
+             "Display %2d fps   CPU/frame %5.2f ms\n"
+             "CPU c0 %3.0f%%%s\n"
+             "GPU %5.1f%%  %5.2f ms  cmdbuf %3.0f%%\n"
+             "VRAM %4lu / 6144 KB used\n"
+             "RAM %5lld / %5lld KB used\n"
+             "Linear free %5lu KB  malloc %4lu KB\n",
+             fps, cpuMs, cpuBusy < 0 ? 0 : cpuBusy, cores, gpuBusy, gpuMs, cmdBuf * 100.0f,
+             (6144UL * 1024 - vramFree) / 1024,
+             (long long)(appUsed / 1024), (long long)(appSize / 1024),
+             linFree / 1024, (unsigned long)mi.uordblks / 1024);
+
 }
 
 
@@ -359,7 +350,6 @@ int main(void)
     // Run with 804+L2 on N3DS
     osSetSpeedupEnable(true);
     gfxInit(GSP_BGR8_OES, GSP_RGB565_OES, false);
-    consoleInit(GFX_BOTTOM, NULL);
 
     // Check if we are on 2DS to disable 800px
     // 800px only really works on every other model because of the way the displays work
@@ -379,8 +369,10 @@ int main(void)
 
     renderInit(s.wide, canWide, can3D);
     workersInit();
+    uiInit(valueText);
 
     if (R_FAILED(camInit())) {
+        consoleInit(GFX_BOTTOM, NULL);   // the UI isn't running yet: plain text
         printf("camInit failed. Press START.\n");
         while (aptMainLoop()) {
             hidScanInput();
@@ -388,6 +380,7 @@ int main(void)
             gspWaitForVBlank();
         }
         workersExit();
+        uiExit();
         renderExit();
         gfxExit();
         return 0;
@@ -404,13 +397,11 @@ int main(void)
     computeLayout(&s);
     restartStream(&s);
  
-    int menuSel = 0;
-    bool showCal = false;
     bool alignPending = false;
     bool photoPending = false;
     bool gallery = false;
     bool stacking = false;
-    drawMenu(&s, menuSel);
+    refreshInfo(&s);
  
     int frames = 0, timeouts = 0;
     u64 lastFps = osGetTime();
@@ -425,7 +416,9 @@ int main(void)
         u32 kDown = hidKeysDown();
         if (kDown & KEY_START) break;
 
-        if (kDown & KEY_B) {
+        UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
+
+        if ((kDown & KEY_B) || ua.kind == UI_GALLERY) {
             if (stacking) {
                 stackAbort();
                 stacking = false;
@@ -433,49 +426,57 @@ int main(void)
             }
             gallery = !gallery;
             if (gallery) {
-                showCal = false; alignPending = false; photoPending = false;
+                alignPending = false; photoPending = false;
                 enterGallery();
             } else {
                 // Restart cameras
+                galPending = 0;
                 renderSetStereo(s.mode == MODE_3D, s.wide);
                 computeLayout(&s);
                 restartStream(&s);   
-                drawMenu(&s, menuSel);
             }
+            uiInvalidate();
         }
         if (gallery) {
             int step = 0;
-            if (kDown & (KEY_DRIGHT | KEY_R)) step = +1;
-            if (kDown & (KEY_DLEFT  | KEY_L)) step = -1;
-            if (step) galleryStep(step);
+            if ((kDown & (KEY_DRIGHT | KEY_R)) || ua.kind == UI_GAL_NEXT) step = +1;
+            if ((kDown & (KEY_DLEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
+            if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
             renderSetStereo(galleryIsStereo(), s.wide);
             renderBeginFrame();
             int gw = 0, gh = 0;
             galleryPictureSize(&gw, &gh);
             renderGallery(gw, gh);
+            if (uiNeedsDraw()) { renderBeginUi(); uiDrawGallery(); }
             renderEndFrame();
+            // Load after "Loading..." is on screen
+            if (galPending) {
+                if (galPending == GAL_OPEN) galleryOpen();
+                else galleryStep(galPending);
+                galPending = 0;
+                char info[320];
+                galleryInfoText(info, sizeof info);
+                uiSetGallery(info);
+            }
             continue;
         }
 
- 
-        bool redraw = false, restart = false;
-        if (kDown & KEY_SELECT) { showCal = !showCal; redraw = true; }
-        if (!showCal && !stacking){
-        if (kDown & KEY_DUP)    { menuSel = wrap(menuSel - 1, M_COUNT); redraw = true; }
-        if (kDown & KEY_DDOWN)  { menuSel = wrap(menuSel + 1, M_COUNT); redraw = true; }
-        if (kDown & KEY_DLEFT)  { restart |= changeSetting(&s, menuSel, -1); redraw = true; }
-        if (kDown & KEY_DRIGHT) { restart |= changeSetting(&s, menuSel, +1); redraw = true; }
-        if (kDown & KEY_Y)      { restart |= changeSetting(&s, M_CAM, +1);   redraw = true; }
-        if (kDown & KEY_X)      { restart |= changeSetting(&s, M_WIDE, +1);  redraw = true; }
-        if (kDown & KEY_A)  {if (isDual(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
-            else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
-            redraw = true;
-        }
-        if (kDown & (KEY_L | KEY_R)) photoPending = true;
+        bool restart = false;
+        if (kDown & KEY_SELECT) uiToggleCalibration();
+        // Settings are locked while a low light shot is running
+        if (!stacking) {
+            if (ua.kind == UI_CHANGE) restart |= changeSetting(&s, ua.item, ua.dir);
+            if (kDown & KEY_Y) restart |= changeSetting(&s, M_CAM, +1);
+            if (kDown & KEY_X) restart |= changeSetting(&s, M_WIDE, +1);
+            if ((kDown & KEY_A) || ua.kind == UI_ALIGN) {
+                if (isDual(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
+                else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
+            }
+            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) photoPending = true;
         }
         if (restart) restartStream(&s);
-        if (redraw)  { if (showCal) drawCalibration(); else drawMenu(&s, menuSel); }
+        if (kDown) { uiInvalidate(); refreshInfo(&s); }
 
 
         // wait for a frame or a buffer error on whichever ports are running
@@ -534,7 +535,7 @@ int main(void)
             doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             alignPending = false;
             computeLayout(&s);
-            if (!showCal) drawMenu(&s, menuSel);
+            uiInvalidate();
         }
 
         // Pending photos to save
@@ -551,7 +552,6 @@ int main(void)
                         if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
                     } else {
                         snprintf(alignMsg, sizeof alignMsg, " Low light: out of memory");
-                        printf("\x1b[23;1H%-39s", alignMsg);
                     }
                 }
             } else if (isDual(&s)) {
@@ -559,7 +559,7 @@ int main(void)
                     if ((s.mode == MODE_DUAL || s.mode == MODE_3D) && s.alignOnShot && !photoBusy()) {
                         doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
-                    if (!showCal) drawMenu(&s, menuSel);
+                    uiInvalidate();
                 }
                 startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)view.camW, (int)view.camH, &view.rightXf,(int)view.canvasX0, (int)view.canvasX1);
             } else {
@@ -589,10 +589,10 @@ int main(void)
             } else {
                 snprintf(alignMsg, sizeof alignMsg, " Stacking %d/%d (skipped %d)...", stackCount(), STACKS[s.stack].frames, stackSkipped());
             }
-            printf("\x1b[23;1H%-39s", alignMsg);
         }
 
-        printPhotoStatus();
+        // Status lines on the bottom screen (alignMsg starts with a space from the old text menu)
+        uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
 
  
         u64 f0 = svcGetSystemTick();
@@ -607,6 +607,7 @@ int main(void)
             renderUploadFrame(bufs[p][readyIdx[p]], 0);
         }
         renderFrame(&s);
+        if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); }
         renderEndFrame();
         u64 t1 = svcGetSystemTick();
  
@@ -629,6 +630,7 @@ int main(void)
                        100.0 * gpuMsTotal / elapsedMs,
                        frames ? gpuMsTotal / frames : 0.0,
                        C3D_GetCmdBufUsage(), tick - lastTick);
+            refreshInfo(&s);
             frames = 0;
             lastFps = now;
             lastTick = tick;
@@ -651,10 +653,12 @@ int main(void)
         for (int b = 0; b < 2; b++)
             linearFree(bufs[p][b]);
     workersExit();
+    uiExit();
     renderExit();
     gfxExit();
     return 0;
 }
+
 
 // Special thanks to Ray.
 // For always beliving in me.

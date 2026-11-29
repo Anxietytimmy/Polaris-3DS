@@ -93,26 +93,25 @@ static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye
     galShrink = f;
 }
 
-void galleryRedrawInfo(void)
+void galleryInfoText(char *out, size_t n)
 {
-    consoleClear();
-    printf("\x1b[1;1H Polaris-3DS  -  \x1b[33mGallery\x1b[0m\n\n");
+    size_t len = 0;
+    out[0] = '\0';
+    #define ADD(...) do { if (len < n) len += snprintf(out + len, n - len, __VA_ARGS__); } while (0)
     if (galCount == 0) {
-        printf(" No photos in %s yet.\n", PHOTO_DIR);
+        ADD("No photos in %s yet.\n", PHOTO_DIR);
     } else {
-        printf(" Photo %d / %d\n", galIdx + 1, galCount);
-        printf(" %.38s\n\n", galFiles[galIdx]);
+        ADD("Photo %d / %d\n", galIdx + 1, galCount);
+        ADD("%.38s\n", galFiles[galIdx]);
         if (galErr[0]) {
-            printf(" \x1b[31m%s\x1b[0m\n", galErr);
+            ADD("%s\n", galErr);
         } else {
-            if (galStereo) printf(" %d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
-            else           printf(" %d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
-             if (galShrink > 1) printf(" (shown at 1/%d size)\n", galShrink);
+            if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
+            else           ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
+            if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
         }
     }
-    printf("\x1b[24;1H D-Pad L/R or L/R: browse\n");
-    printf(" X: 400/800px\n");
-    printf(" B: back to camera   START: quit\n");
+    #undef ADD
 }
 
 static void galleryLoad(int idx)
@@ -127,7 +126,6 @@ static void galleryLoad(int idx)
     struct stat st;
     galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
 
-    printf("\x1b[8;1H Loading...                    ");
     int w, h, comp;
     u8 *rgb = stbi_load(path, &w, &h, &comp, 3);   
     if (!rgb) {
@@ -153,9 +151,7 @@ void galleryOpen(void)
 {
     galleryScan();
     galIdx = galCount > 0 ? galCount - 1 : 0;
-    galleryRedrawInfo();
     galleryLoad(galIdx);
-    galleryRedrawInfo();
 }
 
 // Step to the next (+1) or previous (-1) photo, wrapping around
@@ -163,9 +159,7 @@ void galleryStep(int dir)
 {
     if (galCount == 0) return;
     galIdx = wrap(galIdx + dir, galCount);
-    galleryRedrawInfo();
     galleryLoad(galIdx);
-    galleryRedrawInfo();
 }
 
 // Size of the picture currently in the texture; false if there isn't one

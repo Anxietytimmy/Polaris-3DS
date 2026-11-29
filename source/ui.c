@@ -1,0 +1,353 @@
+#include <3ds.h>
+#include <citro2d.h>
+#include <stdio.h>
+#include <string.h>
+#include "settings.h"
+#include "ui.h"
+
+// Element sizes
+#define SCR_W 320
+#define SCR_H 240
+#define TAB_H 24
+#define ROW_Y0 30
+#define ROW_STEP 30
+#define ROW_H 26
+#define MAX_ROWS 5
+#define BTN_Y 206
+#define BTN_H 28
+
+// UI colors
+#define COL_BG       C2D_Color32(0x00, 0x00, 0x00, 0xFF)
+#define COL_ROW      C2D_Color32(0x1A, 0x1A, 0x1C, 0xFF)
+#define COL_BTN      C2D_Color32(0x2C, 0x2C, 0x2E, 0xFF)
+#define COL_PRIMARY  C2D_Color32(0xFF, 0x00, 0x00, 0xFF)
+#define COL_FOCUS    C2D_Color32(0x37, 0x8A, 0xDD, 0xFF)
+#define COL_TEXT     C2D_Color32(0xF2, 0xF2, 0xF2, 0xFF)
+#define COL_DIM      C2D_Color32(0x8E, 0x8E, 0x93, 0xFF)
+#define COL_ON_BG    C2D_Color32(0x0C, 0x44, 0x7C, 0xFF)
+#define COL_ON_TEXT  C2D_Color32(0xB5, 0xD4, 0xF4, 0xFF)
+
+// Settings per tab
+static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Dual/3D", "Info" };
+static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE },
+    { M_AE, M_EXP, M_WB, M_NOISE, -1 },
+    { M_STACK, M_FMT, M_SHUTTER, -1, -1 },
+    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN },
+    { -1, -1, -1, -1, -1 },  
+};
+
+static UiValueFn valueFn;
+static C2D_TextBuf textBuf;
+static int tab = TAB_CAMERA;
+static int focus = 0;           
+static int infoPage = 0;
+static int tabBeforeCal = TAB_CAMERA;
+static bool dirty = true;
+static char status1[48], status2[48];
+static char infoText[640], galText[320];
+
+// Only show DUAL settings if we are actually in DUAL, insane concept
+static bool tabVisible(const Settings *s, int t)
+{
+    return t != TAB_DUAL || isDual(s);   
+}
+
+static int visibleTabs(const Settings *s, int *list)
+{
+    int n = 0;
+    for (int t = 0; t < NUM_TABS; t++) if (tabVisible(s, t)) list[n++] = t;
+    return n;
+}
+
+static int rowCount(int t)
+{
+    if (t == TAB_INFO) return 1;
+    int n = 0;
+    while (n < MAX_ROWS && TAB_ITEMS[t][n] >= 0) n++;
+    return n;
+}
+
+static void fixState(const Settings *s)
+{
+    if (!tabVisible(s, tab)) tab = TAB_CAMERA;
+    int rows = rowCount(tab);
+    if (focus >= rows) focus = rows - 1;
+    if (focus < -1) focus = -1;
+}
+
+static bool inRect(int px, int py, int x, int y, int w, int h)
+{
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+// Whatever we print here shrinks to fit bottom screen
+static void text(const char *str, float x, float y, float scale, u32 col, int align, float maxW)
+{
+    if (!str || !str[0]) return;
+    C2D_Text t;
+    C2D_TextParse(&t, textBuf, str);
+    C2D_TextOptimize(&t);
+    float w, h;
+    C2D_TextGetDimensions(&t, scale, scale, &w, &h);
+    if (maxW > 0 && w > maxW) { scale *= maxW / w; w = maxW; }
+    if (align == 1) x -= w * 0.5f;
+    else if (align == 2) x -= w;
+    C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, scale, scale, col);
+}
+
+static void roundRect(float x, float y, float w, float h, float r, u32 col)
+{
+    C2D_DrawRectSolid(x + r, y, 0.5f, w - 2 * r, h, col);
+    C2D_DrawRectSolid(x, y + r, 0.5f, r, h - 2 * r, col);
+    C2D_DrawRectSolid(x + w - r, y + r, 0.5f, r, h - 2 * r, col);
+    C2D_DrawCircleSolid(x + r, y + r, 0.5f, r, col);
+    C2D_DrawCircleSolid(x + w - r, y + r, 0.5f, r, col);
+    C2D_DrawCircleSolid(x + r, y + h - r, 0.5f, r, col);
+    C2D_DrawCircleSolid(x + w - r, y + h - r, 0.5f, r, col);
+}
+
+static void outline(float x, float y, float w, float h, u32 col)
+{
+    C2D_DrawRectSolid(x, y, 0.5f, w, 1.5f, col);
+    C2D_DrawRectSolid(x, y + h - 1.5f, 0.5f, w, 1.5f, col);
+    C2D_DrawRectSolid(x, y, 0.5f, 1.5f, h, col);
+    C2D_DrawRectSolid(x + w - 1.5f, y, 0.5f, 1.5f, h, col);
+}
+
+static void arrow(float cx, float cy, int dir, u32 col)
+{
+    C2D_DrawTriangle(cx + 4 * dir, cy, col, cx - 4 * dir, cy - 5, col, cx - 4 * dir, cy + 5, col, 0.5f);
+}
+
+static void button(float x, float w, const char *label, u32 bg, u32 fg)
+{
+    roundRect(x, BTN_Y, w, BTN_H, 5, bg);
+    text(label, x + w * 0.5f, BTN_Y + 7, 0.5f, fg, 1, w - 8);
+}
+
+
+static const int BTN_X[3] = { 6, 102, 224 };
+static const int BTN_W[3] = { 90, 116, 90 };
+
+void uiInit(UiValueFn valueText)
+{
+    valueFn = valueText;
+    textBuf = C2D_TextBufNew(2048);
+    dirty = true;
+}
+
+void uiExit(void)
+{
+    if (textBuf) C2D_TextBufDelete(textBuf);
+    textBuf = NULL;
+}
+
+int  uiTab(void) { return tab; }
+int  uiInfoPage(void) { return infoPage; }
+void uiInvalidate(void) { dirty = true; }
+bool uiNeedsDraw(void) { return dirty; }
+
+void uiToggleCalibration(void)
+{
+    if (tab == TAB_INFO && infoPage == 1) { tab = tabBeforeCal; infoPage = 0; }
+    else { if (tab != TAB_INFO) tabBeforeCal = tab; tab = TAB_INFO; infoPage = 1; }
+    focus = 0;
+    dirty = true;
+}
+
+static void setText(char *dst, size_t n, const char *src)
+{
+    if (!src) src = "";
+    if (strncmp(dst, src, n - 1) == 0) return;
+    snprintf(dst, n, "%s", src);
+    dirty = true;
+}
+
+void uiSetStatus(const char *line1, const char *line2)
+{
+    setText(status1, sizeof status1, line1);
+    setText(status2, sizeof status2, line2);
+}
+
+void uiSetInfo(const char *t)
+{
+    if (strncmp(infoText, t ? t : "", sizeof infoText - 1) == 0) return;
+    snprintf(infoText, sizeof infoText, "%s", t ? t : "");
+    if (tab == TAB_INFO) dirty = true;   // only visible on the Info tab
+}
+
+void uiSetGallery(const char *t) { setText(galText, sizeof galText, t); }
+
+UiAction uiCameraInput(const Settings *s, u32 kDown)
+{
+    UiAction a = { UI_NONE, 0, 0 };
+    if (!kDown) return a;
+    fixState(s);
+    int vis[NUM_TABS], nv = visibleTabs(s, vis);
+    int rows = rowCount(tab);
+
+    // All of this just for touch lmfao
+    if (kDown & KEY_TOUCH) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        int px = tp.px, py = tp.py;
+        dirty = true;
+        if (py < TAB_H) {
+            int i = px * nv / SCR_W;
+            if (i >= 0 && i < nv) { tab = vis[i]; focus = 0; }
+            return a;
+        }
+        for (int i = 0; i < 3; i++)
+            if (inRect(px, py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H)) {
+                a.kind = i == 0 ? UI_GALLERY : i == 1 ? UI_PHOTO : UI_ALIGN;
+                return a;
+            }
+        for (int r = 0; r < rows; r++) {
+            int y = ROW_Y0 + r * ROW_STEP;
+            if (!inRect(px, py, 6, y, SCR_W - 12, ROW_H)) continue;
+            focus = r;
+            if (tab == TAB_INFO) { infoPage ^= 1; return a; }
+            int item = TAB_ITEMS[tab][r];
+            char val[48];
+            valueFn(s, item, val, sizeof val);
+            bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
+            if (!onOff && px < 168) return a;
+            a.kind = UI_CHANGE; a.item = item; a.dir = (!onOff && px < 214) ? -1 : +1;
+            return a;
+        }
+        return a;
+    }
+
+    if (kDown & KEY_DUP)   { if (focus > -1) focus--; dirty = true; }
+    if (kDown & KEY_DDOWN) { if (focus < rows - 1) focus++; dirty = true; }
+    int dir = (kDown & KEY_DRIGHT) ? +1 : (kDown & KEY_DLEFT) ? -1 : 0;
+    if (dir) {
+        dirty = true;
+        if (focus < 0) {   
+            int cur = 0;
+            for (int i = 0; i < nv; i++) if (vis[i] == tab) cur = i;
+            tab = vis[wrap(cur + dir, nv)];
+        } else if (tab == TAB_INFO) {
+            infoPage ^= 1;
+        } else {
+            a.kind = UI_CHANGE; a.item = TAB_ITEMS[tab][focus]; a.dir = dir;
+        }
+    }
+    return a;
+}
+
+
+UiAction uiGalleryInput(u32 kDown)
+{
+    UiAction a = { UI_NONE, 0, 0 };
+    if (!(kDown & KEY_TOUCH)) return a;
+    touchPosition tp;
+    hidTouchRead(&tp);
+    for (int i = 0; i < 3; i++)
+        if (inRect(tp.px, tp.py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H))
+            a.kind = i == 0 ? UI_GAL_PREV : i == 1 ? UI_GALLERY : UI_GAL_NEXT;
+    return a;
+}
+
+static void drawLines(const char *src, float x, float y, float lineH, float scale, u32 col, int maxLines, float maxW)
+{
+    char line[64];
+    int n = 0;
+    while (*src && n < maxLines) {
+        const char *nl = strchr(src, '\n');
+        size_t len = nl ? (size_t)(nl - src) : strlen(src);
+        if (len >= sizeof line) len = sizeof line - 1;
+        memcpy(line, src, len);
+        line[len] = '\0';
+        text(line, x, y + n * lineH, scale, col, 0, maxW);
+        n++;
+        src += len;
+        if (*src == '\n') src++;
+    }
+}
+
+static int countLines(const char *s)
+{
+    if (!*s) return 0;
+    int n = 1;
+    for (; *s; s++) if (*s == '\n' && s[1]) n++;
+    return n;
+}
+
+void uiDrawCamera(const Settings *s)
+{
+    dirty = false;
+    fixState(s);
+    C2D_TextBufClear(textBuf);
+    int vis[NUM_TABS], nv = visibleTabs(s, vis);
+
+    // Tab bar
+    float tw = (float)SCR_W / nv;
+    for (int i = 0; i < nv; i++) {
+        bool sel = vis[i] == tab;
+        text(TAB_NAMES[vis[i]], tw * i + tw * 0.5f, 5, 0.45f, sel ? COL_TEXT : COL_DIM, 1, tw - 4);
+        if (sel) C2D_DrawRectSolid(tw * i + 6, TAB_H - 3, 0.5f, tw - 12, 2, focus < 0 ? COL_TEXT : COL_FOCUS);
+    }
+
+    // Rows
+    char val[48];
+    int rows = rowCount(tab);
+    for (int r = 0; r < rows; r++) {
+        float y = ROW_Y0 + r * ROW_STEP;
+        roundRect(6, y, SCR_W - 12, ROW_H, 5, COL_ROW);
+        if (r == focus) outline(6, y, SCR_W - 12, ROW_H, COL_FOCUS);
+        if (tab == TAB_INFO) {
+            text("View", 14, y + 6, 0.5f, COL_DIM, 0, 120);
+            snprintf(val, sizeof val, "%s", infoPage ? "Calibration" : "Stats");
+        } else {
+            int item = TAB_ITEMS[tab][r];
+            text(MENU_LABELS[item], 14, y + 6, 0.5f, COL_DIM, 0, 150);
+            valueFn(s, item, val, sizeof val);
+        }
+        bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
+        if (onOff) {   // toggles get a pill instead of arrows
+            bool on = val[1] == 'n';
+            roundRect(SCR_W - 76, y + 4, 62, ROW_H - 8, 4, on ? COL_ON_BG : COL_BTN);
+            text(on ? "On" : "Off", SCR_W - 45, y + 6, 0.45f, on ? COL_ON_TEXT : COL_DIM, 1, 56);
+        } else {
+            arrow(182, y + ROW_H * 0.5f, -1, COL_DIM);
+            arrow(304, y + ROW_H * 0.5f, +1, COL_DIM);
+            text(val, 243, y + 6, 0.5f, COL_TEXT, 1, 100);
+        }
+    }
+
+    // Info tab
+    if (tab == TAB_INFO) {
+        int n = countLines(infoText);
+        if (n <= 9) {
+            drawLines(infoText, 10, 62, 13, 0.42f, COL_TEXT, 9, SCR_W - 20);
+        } else {
+            drawLines(infoText, 10, 62, 13, 0.42f, COL_TEXT, 9, 145);
+            const char *p = infoText;
+            for (int i = 0; i < 9 && p; i++) { p = strchr(p, '\n'); if (p) p++; }
+            if (p) drawLines(p, 165, 62, 13, 0.42f, COL_TEXT, 9, 145);
+        }
+    } else {
+        text(status1, 10, 180, 0.42f, COL_DIM, 0, SCR_W - 20);
+        text(status2, 10, 193, 0.42f, COL_DIM, 0, SCR_W - 20);
+    }
+
+    // Buttons
+    button(BTN_X[0], BTN_W[0], "Gallery", COL_BTN, COL_TEXT);
+    button(BTN_X[1], BTN_W[1], "Take photo", COL_PRIMARY, COL_TEXT);
+    button(BTN_X[2], BTN_W[2], "Align", COL_BTN, isDual(s) ? COL_TEXT : COL_DIM);
+}
+
+void uiDrawGallery(void)
+{
+    dirty = false;
+    C2D_TextBufClear(textBuf);
+    text("Gallery", 10, 6, 0.6f, COL_TEXT, 0, 200);
+    C2D_DrawRectSolid(10, 28, 0.5f, SCR_W - 20, 1, COL_ROW);
+    drawLines(galText, 10, 38, 16, 0.5f, COL_TEXT, 8, SCR_W - 20);
+    text("L/R or D-pad: browse   X: 400/800px", SCR_W * 0.5f, 186, 0.4f, COL_DIM, 1, SCR_W - 20);
+    button(BTN_X[0], BTN_W[0], "Previous", COL_BTN, COL_TEXT);
+    button(BTN_X[1], BTN_W[1], "Back to camera", COL_PRIMARY, COL_TEXT);
+    button(BTN_X[2], BTN_W[2], "Next", COL_BTN, COL_TEXT);
+}

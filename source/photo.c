@@ -290,27 +290,26 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int
 }
 
 // indicate if saving actually worked
-void printPhotoStatus(void)
+const char *photoStatusText(void)
 {
+    static char msg[48] = "";
     int st = photoState;
-    if (st == photoShown) return;
+    if (st == photoShown) return msg;
     photoShown = st;
-    char msg[48] = "";
-    if (st == 1) snprintf(msg, sizeof msg, " Photo: saving...");
-    else if (st == 2) snprintf(msg, sizeof msg, " Photo: saved POL_%04d", job.num);
-    else if (st == 3) snprintf(msg, sizeof msg, " Photo: save failed");
-    printf("\x1b[30;1H%-39s", msg);
+    msg[0] = '\0';
+    if (st == 1) snprintf(msg, sizeof msg, "Photo: saving...");
+    else if (st == 2) snprintf(msg, sizeof msg, "Photo: saved POL_%04d", job.num);
+    else if (st == 3) snprintf(msg, sizeof msg, "Photo: save failed");
+    return msg;
 }
+
 
 bool photoBusy(void)
 {
     return photoState == 1;
 }
 
-void photoRedrawStatus(void)
-{
-    photoShown = -1;   // printPhotoStatus() will print it again
-}
+
 
 // Save already finished image
 void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)

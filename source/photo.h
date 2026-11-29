@@ -16,7 +16,6 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h);
 
 bool photoBusy(void);           // true if a photo is being written
 void waitPhotoThread(void);     // Blocks if a save is occuring
-void printPhotoStatus(void);    // Gee I sure wonder
-void photoRedrawStatus(void);   // Call after clearing the screen from a transition
+const char *photoStatusText(void);
 
 #endif

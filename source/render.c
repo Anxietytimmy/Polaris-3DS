@@ -3,6 +3,7 @@
 
 #include <3ds.h>
 #include <citro3d.h>
+#include <citro2d.h>
 #include <string.h>
 #include "settings.h"
 #include "layout.h"
@@ -17,6 +18,12 @@ static bool can3D = true;
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+ #define BOTTOM_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
 
 // Transfer RGB565 camera data to a texture
 #define TEXTURE_TRANSFER_FLAGS \
@@ -38,6 +45,9 @@ static int texSet = 0; // Set in use by frame
 static u16 *staging; //camera frame
 static float screenW = 400.0f;
 static u32 *cmdStart = NULL;
+// Bottom screen
+static C3D_RenderTarget *bottom = NULL;
+static bool uiDrawn = false;
 
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
@@ -84,6 +94,28 @@ void renderSetStereo(bool on, bool wide)
     }
 }
 
+// 2D swaps shader/GPU settings whenever the bottom screen is drawn, so we need to restore states on redraws
+static void restoreState(void)
+{
+    C3D_BindProgram(&program);
+    // Get and set attributes (position texcoord color)
+    C3D_AttrInfo *ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
+
+    // Disable depth/culling
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    // Alpha blend dual mode textures
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    // Only use texture stages that we need
+    for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_ProcTexBind(1, NULL);
+}
+
+
 
 void renderInit(bool wide, bool allowWide, bool allow3D)
 {
@@ -129,6 +161,12 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
  
     createTarget(wide && canWide);
+
+    // Bottom screen 2D
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    bottom = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH16);
+    C3D_RenderTargetSetOutput(bottom, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
+
 }
 
 
@@ -138,6 +176,8 @@ void renderExit(void)
     for (int i = 0; i < 2; i++)
         for(int e = 0; e < 2; e++)
             C3D_TexDelete(&tex[i][e]);
+    if (bottom) C3D_RenderTargetDelete(bottom);
+    C2D_Fini();
     if (targetR) C3D_RenderTargetDelete(targetR);
     C3D_RenderTargetDelete(target);
     shaderProgramFree(&program);
@@ -292,6 +332,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
 
 void renderFrame(const Settings *s)
 {
+    restoreState();
     // get 3D slider states
     if (s->mode == MODE_3D && stereoOn)
     {
@@ -344,16 +385,29 @@ void renderBeginFrame(void)
     cmdStart = gpuCmdBuf;
 }
 
+// Draw bottom screen
+void renderBeginUi(void)
+{
+    C2D_Prepare();
+    C2D_TargetClear(bottom, C2D_Color32(0, 0, 0, 0xFF));
+    C2D_SceneBegin(bottom);
+    uiDrawn = true;
+}
+
+
+// Have to modify this for 2D as their buffers are seperate. 
 void renderEndFrame(void)
 {
+    if (uiDrawn) {
+        C3D_FrameEnd(0);
+    } else {
     if (cmdStart) {
         u32 words = (u32)(gpuCmdBuf - cmdStart) + gpuCmdBufOffset;
         GSPGPU_FlushDataCache(cmdStart, words * 4);
     }
-    u16 fbW = 0, fbH = 0;
-    u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fbW, &fbH);
-    if (fb) GSPGPU_FlushDataCache(fb, (u32)fbW * fbH * 2);
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    }
+    uiDrawn = false;
     cmdStart = NULL;
 }
 
@@ -365,6 +419,7 @@ bool renderStereoOn(void) { return stereoOn; }
 // Gallery picture
 void renderGallery(int w, int h)
 {
+    restoreState();
     drawGallery(target, 0, w, h);
     if (stereoOn) drawGallery(targetR, osGet3DSliderState() > 0.0f ? 1 : 0, w, h);
 }

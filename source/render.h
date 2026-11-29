@@ -13,6 +13,7 @@ void renderSetStereo(bool on, bool wide);
 
 void renderBeginFrame(void);
 void renderEndFrame(void);
+void renderBeginUi(void);
 
 void renderNextTextureSet(void);
 void renderUploadFrame(const u16 *cam, int eye);

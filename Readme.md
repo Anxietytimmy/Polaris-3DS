@@ -1,4 +1,101 @@
 # Polaris-3DS
 
-- A 3/2DS camera app with nice additions
-- Depending on your model, some features wont be avaliable.
+- A 3/2DS camera app with nice features
+
+## Feautures
+- Take 640x480 images with all 3 cameras
+- Display the camera output and view images at 800px (not avalible on 2DS)
+- Control various settings such as exposure bias, noise filtering, and white balance
+- Stack camera frames for enhanced quality and noise reduction in low light conditions
+- Take 3D images using the outer cameras (N2DSXL and 2DS can take 3D pictures, but can't view them in 3D)
+- Use data from both outer cameras to extend the field of view in Dual mode.
+- Extension depends on distance to subject and 3DS model.
+- Save images as either JPG or PNG
+
+## Modes
+### Single Camera
+- Use one of the 3 cameras to take images with manual control.
+- Low light stacking is avalible.
+
+### Dual
+- Only avalible when using the outer cameras, extends FOV
+- This mode uses the calibration data from the 3DS as well as a manual calibration
+- This manual calibration is always triggered by taking an image, although it can be triggered with a button press
+- The calibration will take into account the physical characteristics such as seperation of each lens 
+- It will also analyize the current camera data to automatically align itself depending on the distance to the subject
+- The closer the subject the larger the FOV extension is
+- Different 3DS models will have varrying effects
+- When using low light stacking in this mode, its effect is greatly enhanced
+
+### Alignment Test
+- Only avalible when using the outer cameras
+- This mode is useful for troubleshooting alignment issues in Dual or 3D mode
+- It shows both camera feeds overlayed for manual per pixel calibration if desired
+- This mode also saves seperate files for each camera
+
+### 3D mode
+- Only avalible when using outer cameras
+- While 2DS/N2DSXL consoles can take 3D images, they cannot view them in 3D
+- 800px is unavalible in this mode as 3D must activate the paralax barrier, halving the horizontal resolution
+- This mode functions similarly to Dual, however it also saves 3D images which can be viewed in 3D as well
+- Low light stacking is disabled in this mode
+- FOV is reduced
+
+## Image settings
+### Auto Exposure/Exposure
+- Controls weather the 3DS will automatically adjust exposure and ISO or if it should be disabled
+- As of right now, I haven't found a way to manually set exposure/ISO values, so this is as close as it gets
+- When using auto exposure, the exposure setting acts as a bias, while without it, it can sometimes influence the final image
+- However most of the time it seems to just do nothing at all except when set to a positive value
+### White Balance
+ - Allows the user to have WB be automatically set or manually set to a desired value
+
+### Noise Filter
+- Toggles the camera's default Noise Filter on or off
+- Off can reduce the time taken when writing images and is recommend to be off for stacking
+
+## Photo settings
+### Low Light
+- Controls the amount of frames stacked for low light conditons
+- At 32frames, there is an option to instead stack images for denoising only
+- Dependiong on the mode, it will also use both cameras to increase its effect.
+
+### Photo format
+- Sets JPG or PNG as the format of choice for saved images
+
+### Shutter sound
+- Sets if the shutter sound is active or not
+
+## Dual/#D settings
+### Distance
+- Sets the distance value used for automatic alignment
+- Pressing A sets this to automatic.
+
+### Fine X/Calibration
+- Per pixel X value for the camera displacement
+- Useful if camera calibration is incorrect or otherwise misbehaving
+- Calibration toggles if the default calibration stored on device should be used or ignored
+
+### Left Camera
+- Chooses which camera is assigned as the left one
+- So far on every model I have tested it has been Outer 2, but if for some reason it is flipped on yours, the option is there
+
+### Align on shot
+- Enable or disable camera aligment calibration when taking a picture
+
+## Info
+### Calibration
+- Displays the calibration pulled from the hardware
+- Shows the viewing angle, distance and other factors for the outer cameras
+
+### Stats
+- Status checks, displays framerate, time taken
+- CPU usage per core (4 on N3/2DS and 2 on O3/2DS)
+- GPU usage, time taken, and CMDBUF usage
+- VRAM usage
+- RAM usage
+- Linear memory and malloc usage
+- Baseline values for pixel data
+
+
+
