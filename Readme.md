@@ -63,6 +63,10 @@
 ### Photo format
 - Sets JPG or PNG as the format of choice for saved images
 
+### Save to
+- Sets save location, either the SD card or RAM
+- RAM has 16MB for saving images, only really inteded for testing.
+
 ### Shutter sound
 - Sets if the shutter sound is active or not
 
@@ -99,8 +103,7 @@
 - CPU usage per core (4 on N3/2DS and 2 on O3/2DS)
 - GPU usage, time taken, and CMDBUF usage
 - VRAM usage
-- RAM usage
-- Linear memory and malloc usage
+- Linear/Heap usage
 - Baseline values for pixel data
 
 
