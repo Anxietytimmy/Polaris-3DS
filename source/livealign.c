@@ -6,22 +6,53 @@
 #include "autoalign.h"
 #include "layout.h"
 #include "workers.h"
+#include "render.h"
 #include "livealign.h"
 
+#define LUMA_MAX (256 * 192)
+#define GPU_TMP_BYTES (640 * 480 * 2)
+#define GPU_HALF_BYTES (320 * 240 * 2)
+#define GPU_OUT_BYTES (200 * 144 * 2)
+
 typedef struct {
-    // Frame copies
-    u16 *left, *right;       
+    bool gpu;
+    // Frame copies, CPU
+    u16 *left, *right;
+    // gpu, shrink factor/size    
+    int ds, ow, oh;
+    bool flip, bgr;
+    // both
     int w, h;
     // Which camera is Left when measured
     bool swapLR;              
     float focal, baseline;
     AlignResult res;         
+    u32 ms;
 } LiveJob;
 
 
 static LiveJob job;
 static int jobCore = -1;      
 static u64 lastStart = 0;
+
+// Gpu shrink image state, ready once the next frame starts
+enum { GPU_IDLE, GPU_REQUESTED, GPU_QUEUED, GPU_READY };
+static int gpuState = GPU_IDLE;
+static const u16 *reqFrame[2];
+static int reqW, reqH, reqDs;
+// In linear mem
+static u16 *gpuTmp, *gpuHalf, *gpuOut[2]; 
+static u8 lumaL[LUMA_MAX], lumaR[LUMA_MAX];
+
+// Result of comparing CPU <-> GPU shrink
+static struct {
+    int w, h;
+    int verdict;             
+    bool flip, bgr;
+    u64 lastTry;
+} check = { 0, 0, 0, false, true, 0 };
+
+
 
 // If on N3DS use core 2, if on O3DS use Core1
 static int pickCore(void)
@@ -33,18 +64,123 @@ static int pickCore(void)
 
 bool liveAlignAvailable(void) { return pickCore() >= 0; }
 
-static void measure(void *arg)
+// Sizes the GPU can handle, shrink 2x or 4x with multiples of 8
+static bool gpuSize(int w, int h, int *ds)
+{
+    int d = alignDownsampleFactor(w, h);
+    *ds = d;
+    if (d != 2 && d != 4) return false;
+    if ((w / 2) % 8 || (h / 2) % 8 || (w / d) % 8 || (h / d) % 8) return false;
+    // Tiled -> linear output must be at least 64 wide
+    if (w / d < 64) return false;
+    return w * h * 2 <= GPU_TMP_BYTES && (w / 2) * (h / 2) * 2 <= GPU_HALF_BYTES && (w / d) * (h / d) * 2 <= GPU_OUT_BYTES;
+}
+
+static bool gpuBuffers(void)
+{
+    if (!gpuTmp) gpuTmp = linearAlloc(GPU_TMP_BYTES);
+    if (!gpuHalf) gpuHalf = linearAlloc(GPU_HALF_BYTES);
+    for (int e = 0; e < 2; e++)
+        if (!gpuOut[e]) gpuOut[e] = linearAlloc(GPU_OUT_BYTES);
+    return gpuTmp && gpuHalf && gpuOut[0] && gpuOut[1];
+}
+
+
+static void rgbToLuma(const u16 *src, int ow, int oh, bool flip, bool bgr, u8 *dst)
+{
+    for (int y = 0; y < oh; y++) {
+        const u16 *row = src + (size_t)(flip ? oh - 1 - y : y) * ow;
+        u8 *out = dst + (size_t)y * ow;
+        for (int x = 0; x < ow; x++) {
+            u32 p = row[x], hi = (p >> 11) & 31, lo = p & 31;
+            out[x] = (u8)((bgr ? lo : hi) * 2 + ((p >> 5) & 63) + (bgr ? hi : lo));
+        }
+    }
+}
+
+
+// Check per resolution once so CPU/GPU agree
+static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t msgSize)
+{
+    int ow = w / ds, oh = h / ds, n = ow * oh;
+    check.lastTry = osGetTime();
+    // Waits outside a frame
+    renderDownscale(frame, w, h, ds, gpuTmp, gpuHalf, gpuOut[0]);  
+    GSPGPU_InvalidateDataCache(gpuOut[0], (u32)n * 2);
+    GSPGPU_InvalidateDataCache(frame, (u32)w * h * 2);
+    alignDownsample(frame, w, h, lumaL);
+
+    u32 sad[4];
+    for (int v = 0; v < 4; v++) {
+        rgbToLuma(gpuOut[0], ow, oh, v & 1, (v & 2) != 0, lumaR);
+        u32 s = 0;
+        for (int i = 0; i < n; i++) { int d = lumaL[i] - lumaR[i]; s += (u32)(d < 0 ? -d : d); }
+        sad[v] = s;
+    }
+    int best = 0;
+    for (int v = 1; v < 4; v++) if (sad[v] < sad[best]) best = v;
+
+    check.w = w; check.h = h;
+    // More than 3 levels off
+    if (sad[best] > (u32)n * 3) {                     
+        check.verdict = -1;
+        snprintf(msg, msgSize, " Live align: GPU shrink off at %dx%d", w, h);
+    } else if ((u64)sad[best ^ 1] * 2 < (u64)sad[best] * 3 + (u64)n * 2) {
+        check.verdict = 0;
+    } else {
+        check.verdict = 1;
+        check.flip = best & 1;
+        check.bgr = (best & 2) != 0;
+        snprintf(msg, msgSize, " Live align: GPU shrink on");
+    }
+}
+
+
+static void measureCpu(void *arg)
 {
     LiveJob *j = (LiveJob *)arg;
+    u64 t0 = svcGetSystemTick();
     j->res = runAutoAlign(j->left, j->right, j->w, j->h, j->focal, j->baseline);
+    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
 }
+
+static void measureGpu(void *arg)
+{
+    LiveJob *j = (LiveJob *)arg;
+    u64 t0 = svcGetSystemTick();
+    rgbToLuma(gpuOut[0], j->ow, j->oh, j->flip, j->bgr, lumaL);
+    rgbToLuma(gpuOut[1], j->ow, j->oh, j->flip, j->bgr, lumaR);
+    j->res = alignMeasureLuma(lumaL, lumaR, j->ow, j->oh, j->ds, j->w, j->focal, j->baseline, t0);
+    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+}
+
 
 void liveAlignCancel(void)
 {
-    if (jobCore < 0) return;
-    workersWait(jobCore);
+    if (jobCore >= 0) workersWait(jobCore);
     jobCore = -1;
+    if (gpuState == GPU_REQUESTED) gpuState = GPU_IDLE;
 }
+
+// Queue a reqested GPU Shrink and mark the previous one as done
+void liveAlignFrame(void)
+{
+    if (gpuState == GPU_QUEUED) gpuState = GPU_READY;   
+    if (gpuState == GPU_REQUESTED) {
+        renderDownscale(reqFrame[0], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[0]);
+        renderDownscale(reqFrame[1], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[1]);
+        gpuState = GPU_QUEUED;
+    }
+}
+
+static void setJobCommon(Settings *s, int w, int h)
+{
+    job.w = w; job.h = h;
+    job.swapLR = s->swapLR;
+    job.focal = focalPx();
+    job.baseline = layoutBaseLineMm();
+}
+
 
 bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active, char *msg, size_t msgSize)
 {
@@ -58,26 +194,60 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
             if (job.res.ok) {
                 layoutApplyAlign(s, &job.res, (float)job.w, true);
                 float dx = job.res.dx * view.camW / job.w;
-                if (dx > 0.5f) snprintf(msg, msgSize, " Live align: %.0fpx ~%.1fm", dx, job.focal * job.baseline / job.res.dx / 1000.0f);
-                else           snprintf(msg, msgSize, " Live align: %.0fpx (far)", dx);
+                if (dx > 0.5f) snprintf(msg, msgSize, " Live align: %.0fpx ~%.1fm %lums", dx,
+                                        job.focal * job.baseline / job.res.dx / 1000.0f, (unsigned long)job.ms);
+                else           snprintf(msg, msgSize, " Live align: %.0fpx (far) %lums", dx, (unsigned long)job.ms);
                 changed = true;
             } else {
-                // Not enough detail
-                snprintf(msg, msgSize, "%s", job.res.msg);   
+                // not enough detail
+                snprintf(msg, msgSize, "%s", job.res.msg);  
             }
         }
     }
 
-    // Start next alignment
-    if (!active || jobCore >= 0 || !left || !right) return changed;
+    if (!active) {
+        if (gpuState == GPU_REQUESTED || gpuState == GPU_READY) gpuState = GPU_IDLE;
+        return changed;
+    }
     int core = pickCore();
-    if (core < 0) return changed;
+    if (core < 0 || jobCore >= 0) return changed;
+
+    // GPU side done
+    if (gpuState == GPU_READY) {
+        gpuState = GPU_IDLE;
+        if (reqW == (int)view.camW && reqH == (int)view.camH) {
+            for (int e = 0; e < 2; e++) GSPGPU_InvalidateDataCache(gpuOut[e], (u32)(reqW / reqDs) * (reqH / reqDs) * 2);
+            job.gpu = true;
+            job.ds = reqDs; job.ow = reqW / reqDs; job.oh = reqH / reqDs;
+            job.flip = check.flip; job.bgr = check.bgr;
+            setJobCommon(s, reqW, reqH);
+            jobCore = workersStart(core, measureGpu, &job);
+        }
+        return changed;
+    }
+    if (gpuState != GPU_IDLE || !left || !right) return changed;  
+
     u64 now = osGetTime();
-    // If N3DS, sample more often
     if (now - lastStart < (core == 2 ? LIVE_ALIGN_MS_N3DS : LIVE_ALIGN_MS)) return changed;
+    lastStart = now;
+    int w = (int)view.camW, h = (int)view.camH, ds;
 
+    if (gpuSize(w, h, &ds) && gpuBuffers()) {
+        if (check.w != w || check.h != h || (check.verdict == 0 && now - check.lastTry > 2000)) {
+            runCheck(left, w, h, ds, msg, msgSize);
+            // Measure next frame on
+            return changed;  
+        }
+        if (check.verdict == 1) {
+            reqFrame[0] = left; reqFrame[1] = right;
+            reqW = w; reqH = h; reqDs = ds;
+            gpuState = GPU_REQUESTED;   
+            return changed;
+        }
 
+    }
 
+    // fallback on the CPU if failed
     if (!job.left) {
         job.left  = malloc((size_t)MAX_CAM_W * MAX_CAM_H * 2);
         job.right = malloc((size_t)MAX_CAM_W * MAX_CAM_H * 2);
@@ -87,22 +257,16 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
             return changed;
         }
     }
-    int w = (int)view.camW, h = (int)view.camH;
     size_t bytes = (size_t)w * h * 2;
-    // Written by the camera, drop stale lines
     GSPGPU_InvalidateDataCache(left, bytes);
     GSPGPU_InvalidateDataCache(right, bytes);
     memcpy(job.left, left, bytes);
     memcpy(job.right, right, bytes);
     GSPGPU_FlushDataCache(job.left, bytes);
     GSPGPU_FlushDataCache(job.right, bytes);
-
-    job.w = w; job.h = h;
-    job.swapLR = s->swapLR;
-    job.focal = focalPx();
-    job.baseline = layoutBaseLineMm();
-    jobCore = workersStart(core, measure, &job);
-    lastStart = now;
+    job.gpu = false;
+    setJobCommon(s, w, h);
+    jobCore = workersStart(core, measureCpu, &job);
     return changed;
 }
 
@@ -112,4 +276,11 @@ void liveAlignExit(void)
     free(job.left);
     free(job.right);
     job.left = job.right = NULL;
+    for (int e = 0; e < 2; e++) {
+        if (gpuOut[e]) linearFree(gpuOut[e]);
+        gpuOut[e] = NULL;
+    }
+    if (gpuTmp) linearFree(gpuTmp);
+    if (gpuHalf) linearFree(gpuHalf);
+    gpuTmp = gpuHalf = NULL;
 }

@@ -411,6 +411,32 @@ void renderEndFrame(void)
     cmdStart = NULL;
 }
 
+// Shrink camera frames on the GPU. 
+// RGB565 -> tiled RGB8 -> linear
+#define DS_TO_TILED (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
+    GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
+    GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+#define DS_SHRINK (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+    GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
+    GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_XY))
+
+
+
+void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *half, u16 *out)
+{
+    u32 full = GX_BUFFER_DIM(w, h), hd = GX_BUFFER_DIM(w / 2, h / 2);
+    C3D_SyncDisplayTransfer((u32 *)cam, full, (u32 *)tmp, full, DS_TO_TILED);
+    if (factor != 4) {
+        C3D_SyncDisplayTransfer((u32 *)tmp, full, (u32 *)out, full, DS_SHRINK);
+        return;
+    }
+    C3D_SyncDisplayTransfer((u32 *)tmp, full, (u32 *)half, full, DS_SHRINK);
+    C3D_SyncDisplayTransfer((u32 *)half, hd, (u32 *)tmp, hd, DS_TO_TILED);
+    C3D_SyncDisplayTransfer((u32 *)tmp, hd, (u32 *)out, hd, DS_SHRINK);
+}
+
+
+
 // Next frame writes the texture set the GPU isn't drawing from
 void renderNextTextureSet(void) { texSet ^= 1; }
 

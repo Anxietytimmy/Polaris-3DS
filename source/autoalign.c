@@ -75,13 +75,27 @@ static float subPixel(u32 cm, u32 c0, u32 cp)
     return denom > 0.0f ? 0.5f * ((float)cm - (float)cp) / denom : 0.0f;
 }
 
-// m8 this is pure dementia
-AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float focalPx, float baselineMm)
+int alignDownsampleFactor(int w, int h)
 {
-    AlignResult res = { false, 0.0f, 0.0f, "" };
-    u64 t0 = svcGetSystemTick();
     int ds = w / 160; if (ds < 1) ds = 1;
     while (w / ds > AA_MAX_W || h / ds > AA_MAX_H) ds++;
+    return ds;
+}
+
+void alignDownsample(const u16 *src, int w, int h, u8 *dst)
+{
+    int ds = alignDownsampleFactor(w, h);
+    downsampleLuma(src, w, ds, w / ds, h / ds, dst);
+}
+
+
+
+// m8 this is pure dementia
+// oi its undemented now
+AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float focalPx, float baselineMm)
+{
+    u64 t0 = svcGetSystemTick();
+    int ds = alignDownsampleFactor(w, h);
     int sw = w / ds, sh = h / ds;
 
     // Invalidate GPU caches as the CPU cares about them now
@@ -89,7 +103,13 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
     GSPGPU_InvalidateDataCache(right, (u32)w * h * 2);
     downsampleLuma(left,  w, ds, sw, sh, aaL);
     downsampleLuma(right, w, ds, sw, sh, aaR);
+    return alignMeasureLuma(aaL, aaR, sw, sh, ds, w, focalPx, baselineMm, t0);
+}
 
+// Searches on shrunk image
+AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, int w, float focalPx, float baselineMm, u64 t0)
+{
+    AlignResult res = { false, 0.0f, 0.0f, "" };
     // Search in a 130 pixel range.
     enum { MAX_NDX = 64, MAX_NDY = 17 };
     int minDx = -4;
@@ -108,21 +128,21 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
     // If there isn't enough detail, fockin say so
     u32 sum = 0; u64 sum2 = 0;
     for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) { u32 v = aaL[y * sw + x]; sum += v; sum2 += v * v; }
+        for (int x = x0; x < x1; x++) { u32 v = L[y * sw + x]; sum += v; sum2 += v * v; }
     float mean = (float)sum / npix;
     float var  = (float)sum2 / npix - mean * mean;
     if (var < 16.0f) { snprintf(res.msg, sizeof res.msg, " Auto align: not enough detail"); return res; }
 
     // Sum of differences for given values
-    static u32 cost[MAX_NDY][MAX_NDX];
+    u32 cost[MAX_NDY][MAX_NDX];   // on the stack: live align runs this on another core
     u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
     u64 total = 0; int count = 0;
     for (int dy = -dyR; dy <= dyR; dy++)
         for (int dx = minDx; dx <= maxDx; dx++) {
             u32 c = 0;
             for (int y = y0; y < y1; y++) {
-                const u8 *lr = aaL + y * sw;
-                const u8 *rr = aaR + (y - dy) * sw - dx;   // right pixel that lands on (x, y)
+                const u8 *lr = L + y * sw;
+                const u8 *rr = R + (y - dy) * sw - dx;   // right pixel that lands on (x, y)
                 c += sadRow(lr + x0, rr + x0, x1 - x0);
             }
             cost[dy + dyR][dx - minDx] = c;
@@ -166,6 +186,7 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
                  dxFull, dyFull, (unsigned long)ms);
     return res;
 }
+
 
 // Align frame to frame for stacking in low light
 static int refW, refH, refDs, refSw, refSh;

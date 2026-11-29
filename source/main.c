@@ -665,6 +665,7 @@ int main(void)
         }   else {
             renderUploadFrame(bufs[p][readyIdx[p]], 0);
         }
+        liveAlignFrame();
         renderFrame(&s);
         if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); }
         renderEndFrame();

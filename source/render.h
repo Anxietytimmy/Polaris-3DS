@@ -17,6 +17,7 @@ void renderBeginUi(void);
 
 void renderNextTextureSet(void);
 void renderUploadFrame(const u16 *cam, int eye);
+void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *half, u16 *out);
 void renderFrame(const Settings *s);
 
 
