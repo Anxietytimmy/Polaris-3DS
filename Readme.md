@@ -12,6 +12,7 @@
 - Extension depends on distance to subject and 3DS model.
 - Save images as either JPG or PNG.
 - Cache images into memory, or save a sequence of images into it.
+- Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
 
 ## Modes
 ### Single Camera
@@ -36,7 +37,7 @@
 
 ### 3D mode
 - Only avalible when using outer cameras
-- While 2DS/N2DSXL consoles can take 3D images, they cannot view them in 3D
+- Not avalible on 2DS/N2DSXL
 - 800px is unavalible in this mode as 3D must activate the paralax barrier, halving the horizontal resolution
 - This mode functions similarly to Dual, however it also saves 3D images which can be viewed in 3D as well
 - Low light stacking is disabled in this mode
@@ -70,7 +71,6 @@
 - RAM Frames will take as many frames as possible until the memory is full, the images can then be dumped into the SD card if desired.
 - The amount of frames is entirely dependent on the chosen photo mode, resolution and memory mode
 - O3DS supports 64 or 80MB modes, while N3DS supports 124 or 178MB modes.
-- 64MB can store about 71 images, 80 can store 99, 124 gets 174, and 178 gets 229
 
 ### Shutter sound
 - Sets if the shutter sound is active or not
