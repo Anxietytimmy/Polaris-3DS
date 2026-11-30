@@ -109,12 +109,13 @@ typedef struct {
 } Settings;
 
 // Menu items
-enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_COUNT };
+enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
+    M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
-    "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to"
+    "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM"
 };
 
 // Small helper functions

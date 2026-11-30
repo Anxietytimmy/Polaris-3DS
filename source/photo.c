@@ -42,6 +42,14 @@ static int saveSeq = 0;
 static int nextPhotoNum = 1;
 static int nextRamNum = 1;
 
+// Save progress
+// Eyes hurt
+enum { PROG_PREP, PROG_ENCODE, PROG_WRITE };
+static volatile int progPhase = PROG_PREP, progPct = 0, progPart = 1, progParts = 1;
+static volatile u32 progBytes = 0;
+#define WRITE_CHUNK (64 * 1024)
+
+
 // Check if file already exists
 static bool fileExists(const char *path)
 {
@@ -104,12 +112,15 @@ static u8 *to888(const u16 *src, int w, int h)
 {
     u8 *rgb = malloc((size_t)w * h * 3);
     if (!rgb) return NULL;
-    for (int i = 0; i < w * h; i++) {
-        u16 p = src[i];
-        u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-        rgb[i * 3 + 0] = (r << 3) | (r >> 2);
-        rgb[i * 3 + 1] = (g << 2) | (g >> 4);
-        rgb[i * 3 + 2] = (b << 3) | (b >> 2);
+    for (int y = 0; y < h; y++) {
+        progPct = y * 100 / h;
+        for (int i = y * w; i < (y + 1) * w; i++) {  
+            u16 p = src[i];
+            u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+            rgb[i * 3 + 0] = (r << 3) | (r >> 2);
+            rgb[i * 3 + 1] = (g << 2) | (g >> 4);
+            rgb[i * 3 + 2] = (b << 3) | (b >> 2);
+        }
     }
     return rgb;
 }
@@ -127,7 +138,8 @@ static u8 *stitch(const PhotoJob *j)
     float fadeStart = (float)w - j->feather;
     float invFeather = 1.0f / j->feather;
 
-    for (int y = 0; y < h; y++)
+    for (int y = 0; y < h; y++) {
+        progPct = y * 100 / h;
         for (int x = 0; x < ow; x++) {
             u8 *o = rgb + ((size_t)y * ow + x) * 3;
             float L[3] = { 0, 0, 0 }, R[3];
@@ -143,8 +155,10 @@ static u8 *stitch(const PhotoJob *j)
                 o[c] = (u8)(v > 255.0f ? 255.0f : v);
             }
         }
+    }
     return rgb;
 }
+
 
 // Between anyone who reads this dumpster fire and me for a sec
 // Theres plenty of times where I wanted to give up, and I don't mean just now.
@@ -164,7 +178,8 @@ static u8 *sideBySide(const PhotoJob *j)
     float det = m->a * m->d - m->b * m->c;
     float ia = m->d / det, ib = -m->b / det, ic = -m->c / det, id = m->a / det;
 
-    for (int y = 0; y < h; y++)
+    for (int y = 0; y < h; y++) {
+        progPct = y * 100 / h;
         for (int x = 0; x < ew; x++) {
             u8 *oL = rgb + ((size_t)y * ew * 2 + x) * 3;
             u8 *oR = oL + (size_t)ew * 3;
@@ -178,6 +193,7 @@ static u8 *sideBySide(const PhotoJob *j)
                 oR[c] = (u8)(v > 255.0f ? 255.0f : v);
             }
         }
+    }
     return rgb;
 
 }
@@ -197,6 +213,7 @@ static void memWrite(void *ctx, void *data, int size)
     }
     memcpy(m->data + m->size, data, (size_t)size);
     m->size += (size_t)size;
+    progBytes = (u32)m->size;
 }
 
 
@@ -205,19 +222,34 @@ static void memWrite(void *ctx, void *data, int size)
 static bool writeImage(PhotoJob *j, const char *path, int w, int h, const u8 *rgb)
 {
     if (!rgb) return false;
+    // Encode into RAM first before writing into SD
+    progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
+    MemOut m = { NULL, 0, 0, false };
+    int ok = j->png ? stbi_write_png_to_func(memWrite, &m, w, h, 3, rgb, w * 3) : stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+    if (!ok || m.fail) { free(m.data); return false; }
+    j->savedBytes += (u32)m.size;
     if (j->ram) {
-        MemOut m = { NULL, 0, 0, false };
-        int ok = j->png ? stbi_write_png_to_func(memWrite, &m, w, h, 3, rgb, w * 3)
-                        : stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
-        if (!ok || m.fail) { free(m.data); return false; }
-        j->savedBytes += (u32)m.size;
-        return ramStoreAdd(path, m.data, m.size);  
+        u8 *fit = realloc(m.data, m.size);   
+        if (fit) m.data = fit;
+        return ramStoreAdd(path, m.data, m.size);
     }
-    bool ok = j->png ? stbi_write_png(path, w, h, 3, rgb, w * 3) != 0
-                     : stbi_write_jpg(path, w, h, 3, rgb, 92) != 0;  
-    struct stat st;
-    if (ok && stat(path, &st) == 0) j->savedBytes += (u32)st.st_size;
-    return ok;
+    progPhase = PROG_WRITE;
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(m.data); return false; }
+    size_t done = 0;
+    bool good = true;
+    while (done < m.size) {
+        size_t n = m.size - done;
+        if (n > WRITE_CHUNK) n = WRITE_CHUNK;
+        if (fwrite(m.data + done, 1, n, f) != n) { good = false; break; }
+        done += n;
+        progPct = (int)((u64)done * 100 / m.size);
+    }
+    if (fclose(f) != 0) good = false;
+    free(m.data);
+    if (!good) remove(path);   
+    return good;
+
 }
 
 // photo thread
@@ -233,6 +265,10 @@ static void photoWorker(void *arg)
     const char *pre = j->ram ? "RAM_" : PHOTO_DIR "/POL_";
     u64 t0 = svcGetSystemTick();
     j->savedBytes = 0;
+    progPart = 1;
+    progParts = (!j->rgb && j->mode == MODE_ALIGN) ? 2 : 1;
+    progPhase = PROG_PREP; progPct = 0; progBytes = 0;
+
 
     // I came out of a bender holy FUCK AM I FUCKIN JOHN ELSE IF 
     if (j->rgb) {
@@ -256,6 +292,7 @@ static void photoWorker(void *arg)
         snprintf(path, sizeof path, "%s%04d_L.%s", pre, j->num, ext);
         ok = writeImage(j, path, j->w, j->h, rgb);
         free(rgb);
+        progPart = 2; progPhase = PROG_PREP; progPct = 0;
         rgb = to888(j->right, j->w, j->h);
         snprintf(path, sizeof path, "%s%04d_R.%s", pre, j->num, ext);
         ok = writeImage(j, path, j->w, j->h, rgb) && ok;
@@ -330,6 +367,8 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     }
 
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
+    progPart = 1; progParts = job.mode == MODE_ALIGN ? 2 : 1;
+    progPhase = PROG_PREP; progPct = 0; progBytes = 0;
     saveSeq++;
     photoState = 1;
 
@@ -355,6 +394,19 @@ const char *photoStatusText(void)
 {
     static char msg[48] = "";
     int st = photoState;
+    if (st == 1) {
+        char part[8] = "";
+        if (progParts > 1) snprintf(part, sizeof part, " %d/%d", progPart, progParts);
+        unsigned long kb = (unsigned long)(progBytes + 1023) / 1024;
+        if (progPhase == PROG_PREP)        
+        snprintf(msg, sizeof msg, "Photo%s: preparing %d%%", part, progPct);
+        else if (progPhase == PROG_ENCODE) 
+        snprintf(msg, sizeof msg, "Photo%s: encoding %lu KB", part, kb);
+        else                               
+        snprintf(msg, sizeof msg, "Photo%s: writing %d%% of %lu KB", part, progPct, kb);
+        photoShown = -1;
+        return msg;
+    }
     int key = saveSeq * 4 + st;   
     if (key == photoShown) return msg;
     photoShown = key;
@@ -391,6 +443,8 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
         nextPhotoNum = findFreeNumber(nextPhotoNum);
         job.num = nextPhotoNum++;
     }
+    progPart = 1; progParts = 1;
+    progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
     saveSeq++;
     photoState = 1;
     launchWorker();

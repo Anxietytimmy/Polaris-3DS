@@ -32,7 +32,7 @@ static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Du
 static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
     { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, -1 },
     { M_AE, M_EXP, M_WB, M_NOISE, -1, -1 },
-    { M_STACK, M_FMT, M_SAVERAM, M_SHUTTER, -1, -1 },
+    { M_STACK, M_FMT, M_SAVERAM, M_SHUTTER, M_CLEARRAM, -1 },
     { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN },
     { -1, -1, -1, -1, -1, -1 },  
 };

@@ -24,6 +24,10 @@
 #include "livealign.h"
 #include "ramstore.h"
 #include "framerec.h"
+#include "led.h"
+
+#define UI_WAIT_NS 16666667ULL
+#define CAM_STALL_MS 1500
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -261,8 +265,11 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
     case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_FRAMES ? "RAM frames (test)" : s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
-
-
+    case M_CLEARRAM: { size_t kb = (ramStoreBytes() + recBytes()) / 1024;
+        if (!ramStoreCount() && !recCount()) snprintf(out, n, "Nothing stored");
+        else snprintf(out, n, "%d pics %d frm %lu.%luMB", ramStoreCount(), recCount(), (unsigned long)(kb / 1024), (unsigned long)(kb % 1024 * 10 / 1024));
+        break;
+    }
     }
 }
 
@@ -356,6 +363,12 @@ static bool changeSetting(Settings *s, int item, int dir)
                   if (!s->liveAlign) liveAlignCancel();
                   return false;
     case M_SAVERAM: s->saveRam = (u8)wrap(s->saveRam + dir, 3); return false;
+    case M_CLEARRAM:
+        if (recActive()) recStop("cleared");
+        ramStoreClear();
+        recClear();
+        snprintf(alignMsg, sizeof alignMsg, " RAM cleared");
+        return false;
 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
@@ -432,6 +445,7 @@ int main(void)
     renderInit(s.wide, canWide, can3D);
     workersInit();
     uiInit(valueText);
+    ledInit();
 
     if (R_FAILED(camInit())) {
         consoleInit(GFX_BOTTOM, NULL);   // the UI isn't running yet: plain text
@@ -441,6 +455,7 @@ int main(void)
             if (hidKeysDown() & KEY_START) break;
             gspWaitForVBlank();
         }
+        ledExit();
         workersExit();
         uiExit();
         renderExit();
@@ -466,7 +481,9 @@ int main(void)
     bool stacking = false;
     refreshInfo(&s);
  
-    int frames = 0, timeouts = 0;
+    int frames = 0;
+    u64 lastFrameMs = osGetTime();
+    bool wasSaving = false;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
@@ -481,6 +498,13 @@ int main(void)
 
         UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
 
+        // Notification LED
+        {
+            bool saving = photoBusy() || recSaveNext >= 0;
+            if (wasSaving && !saving) ledEvent(photoLastFailed() ? LEDEV_FAILED : LEDEV_SAVED);
+            wasSaving = saving;
+            ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
+        }
         if ((kDown & KEY_B) || ua.kind == UI_GALLERY) {
             if (recActive()) { recStop("gallery"); recStatusText(alignMsg, sizeof alignMsg); }
             recPending = false;
@@ -588,22 +612,27 @@ int main(void)
         }
         s32 which = -1;
         u64 w0 = svcGetSystemTick();
-        Result r = svcWaitSynchronizationN(&which, wait, n, false, 300000000ULL);
+        Result r = svcWaitSynchronizationN(&which, wait, n, false, UI_WAIT_NS);
         idleTicks += svcGetSystemTick() - w0;
 
-
-
-        // timeouts only restart if nothing responds at all
-        // Reject out of range values
-        if (r != 0 || which < 0 || which >= n) {                      
-            if (++timeouts > 3) {    
-                if (stacking) { stackAbort(); stacking = false; applyImageSettings(&s); }      
+        // If a camera event doesn't appear, keep the UI independent of it.
+        if (r != 0 || which < 0 || which >= n) {
+            // Only restart if the cameras are stuck
+            if (osGetTime() - lastFrameMs > CAM_STALL_MS) {
+                if (stacking) { stackAbort(); stacking = false; applyImageSettings(&s); }
                 restartStream(&s);
-                timeouts = 0;
+                lastFrameMs = osGetTime();
+            }
+            uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
+            if (uiNeedsDraw()) {
+                renderBeginFrame();
+                renderBeginUi();
+                uiDrawCamera(&s);
+                renderEndFrame();
             }
             continue;
         }
-        timeouts = 0;
+
  
         // buffer errors force a restart/recalibration
         if (kind[which] == 0) {                
@@ -615,6 +644,7 @@ int main(void)
    
         // Once a frame gets here, load into another buffer
         int p = port[which];
+        lastFrameMs = osGetTime();
         svcCloseHandle(camRecv[p]);
         camRecv[p] = 0;
         if (skipFrames[p] > 0){
@@ -776,6 +806,7 @@ int main(void)
     galleryFree();
     ramStoreClear();
     recClear();
+    ledExit();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);
@@ -795,3 +826,4 @@ int main(void)
 
 // Special thanks to Ray.
 // For always beliving in me.
+// - 11/29/26
