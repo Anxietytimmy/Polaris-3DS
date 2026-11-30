@@ -14,6 +14,9 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int
 
 void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h);
 
+void startPhotoFrames(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW);
+bool photoLastFailed(void);
+
 bool photoBusy(void);           // true if a photo is being written
 void waitPhotoThread(void);     // Blocks if a save is occuring
 const char *photoStatusText(void);

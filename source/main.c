@@ -23,6 +23,7 @@
 #include "ui.h"
 #include "livealign.h"
 #include "ramstore.h"
+#include "framerec.h"
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -202,6 +203,21 @@ static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
 #define GAL_OPEN 2
 static int galPending = 0;
 
+static int recSaveNext = -1;
+static int recSaveFailed = 0;
+static char recSaveMsg[48] = "";
+
+static void refreshGalleryText(void)
+{
+    char info[400];
+    galleryInfoText(info, sizeof info);
+    size_t len = strlen(info);
+    if (recSaveNext >= 0) snprintf(info + len, sizeof info - len, "Saving to SD %d / %d...\n", recSaveNext, recCount());
+    else if (recSaveMsg[0]) snprintf(info + len, sizeof info - len, "%s\n", recSaveMsg);
+    uiSetGallery(info);
+}
+
+
 static void enterGallery(void)
 {
     // Wait in case a picture is still being saved as we are entering.
@@ -244,7 +260,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
-    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam ? "RAM (test)" : "SD card"); break;
+    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_FRAMES ? "RAM frames (test)" : s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
 
 
     }
@@ -262,6 +278,11 @@ static void refreshInfo(const Settings *s)
         ADD("%s", statsText);
         ADD("Base %.0fmm  f %.0fpx  shift %.0fpx  +%.1f%%\n", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
         ADD("RAM photos %d  (%lu / %lu KB)\n", ramStoreCount(), (unsigned long)(ramStoreBytes() / 1024), (unsigned long)(RAM_MAX_BYTES / 1024));
+        if (recCount() || recActive()) {
+            char rs[48];
+            recStatusText(rs, sizeof rs);
+            ADD("%s  %lu KB\n", rs + 1, (unsigned long)(recBytes() / 1024));
+        }
     } else {
         // display calibration data
         const CAMU_StereoCameraCalibrationData *c = layoutCalibration();
@@ -334,9 +355,7 @@ static bool changeSetting(Settings *s, int item, int dir)
                   s->liveAlign = !s->liveAlign;
                   if (!s->liveAlign) liveAlignCancel();
                   return false;
-    case M_SAVERAM: s->saveRam = !s->saveRam; return false;
-
-
+    case M_SAVERAM: s->saveRam = (u8)wrap(s->saveRam + dir, 3); return false;
 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;
@@ -442,6 +461,7 @@ int main(void)
  
     bool alignPending = false;
     bool photoPending = false;
+    bool recPending = false;
     bool gallery = false;
     bool stacking = false;
     refreshInfo(&s);
@@ -462,6 +482,8 @@ int main(void)
         UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
 
         if ((kDown & KEY_B) || ua.kind == UI_GALLERY) {
+            if (recActive()) { recStop("gallery"); recStatusText(alignMsg, sizeof alignMsg); }
+            recPending = false;
             if (stacking) {
                 stackAbort();
                 stacking = false;
@@ -472,6 +494,8 @@ int main(void)
                 alignPending = false; photoPending = false;
                 enterGallery();
             } else {
+                if (recSaveNext >= 0) snprintf(recSaveMsg, sizeof recSaveMsg, "Saving stopped at %d / %d", recSaveNext, recCount());
+                recSaveNext = -1;
                 // Restart cameras
                 galPending = 0;
                 renderSetStereo(s.mode == MODE_3D, s.wide);
@@ -486,6 +510,27 @@ int main(void)
             if ((kDown & (KEY_LEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
             if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
+            if ((kDown & KEY_Y) && galleryOnRecording() && recSaveNext < 0 && recCount() > 0) {
+                recSaveNext = 0;
+                recSaveFailed = 0;
+                recSaveMsg[0] = '\0';
+                refreshGalleryText();
+            }
+            if (recSaveNext >= 0 && !photoBusy()) {
+                if (recSaveNext > 0 && photoLastFailed()) recSaveFailed++;
+                if (recSaveNext < recCount()) {
+                    const RecSetup *su = recSetup();
+                    Settings ss = s;
+                    ss.mode = su->mode; ss.saveRam = SAVE_SD; ss.shutter = false;
+                    startPhotoFrames(&ss, recLeft(recSaveNext), recRight(recSaveNext), su->w, su->h, &su->xf, su->outX0, su->outW);
+                    recSaveNext++;
+                } else {
+                    snprintf(recSaveMsg, sizeof recSaveMsg, "Saved %d frames to SD%s", recCount() - recSaveFailed, recSaveFailed ? " (some failed)" : "");
+                    recSaveNext = -1;
+                }
+                refreshGalleryText();
+            }
+
             renderSetStereo(galleryIsStereo(), s.wide);
             renderBeginFrame();
             int gw = 0, gh = 0;
@@ -498,9 +543,7 @@ int main(void)
                 if (galPending == GAL_OPEN) galleryOpen();
                 else galleryStep(galPending);
                 galPending = 0;
-                char info[320];
-                galleryInfoText(info, sizeof info);
-                uiSetGallery(info);
+                refreshGalleryText();
             }
             continue;
         }
@@ -508,7 +551,14 @@ int main(void)
         bool restart = false;
         if (kDown & KEY_SELECT) uiToggleCalibration();
         // Settings are locked while a low light shot is running
-        if (!stacking) {
+        if (recActive()) {
+            // L/R again stops recording
+            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
+                recStop("stopped");
+                if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+                recStatusText(alignMsg, sizeof alignMsg);
+                }
+            } else if (!stacking) {
             if (ua.kind == UI_CHANGE) restart |= changeSetting(&s, ua.item, ua.dir);
             if (kDown & KEY_Y) restart |= changeSetting(&s, M_CAM, +1);
             if (kDown & KEY_X) restart |= changeSetting(&s, M_WIDE, +1);
@@ -516,7 +566,10 @@ int main(void)
                 if (isDual(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
-            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) photoPending = true;
+            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
+                if (s.saveRam == SAVE_FRAMES) recPending = true;
+                else photoPending = true;
+            }
         }
         if (restart) restartStream(&s);
         if (kDown) { uiInvalidate(); refreshInfo(&s); }
@@ -596,6 +649,23 @@ int main(void)
             if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
         }
 
+        // Frame recording test (Video rec/playback later)
+        if (recPending) {
+            recPending = false;
+            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s), s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1 };
+            recStart(&su);
+            if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
+        }
+        if (recActive()) {
+            if (isDual(&s)) {
+                int l = s.swapLR ? 1 : 0;
+                recAdd(bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+            } else {
+                recAdd(bufs[p][readyIdx[p]], NULL);
+            }
+            if (!recActive() && s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+            recStatusText(alignMsg, sizeof alignMsg);
+        }
 
         // Pending photos to save
         if (photoPending) {
@@ -705,6 +775,7 @@ int main(void)
     liveAlignExit();
     galleryFree();
     ramStoreClear();
+    recClear();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);

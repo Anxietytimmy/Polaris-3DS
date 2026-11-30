@@ -94,6 +94,8 @@ static const StackOpt STACKS[] = {
 
 static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
+enum { SAVE_SD, SAVE_RAM, SAVE_FRAMES };
+
 // Settings
 typedef struct {
     int  mode, cam, size, rate, wb;
@@ -103,7 +105,7 @@ typedef struct {
     int  stack;
     bool shutter, alignOnShot;
     bool liveAlign;
-    bool saveRam;
+    u8 saveRam;
 } Settings;
 
 // Menu items

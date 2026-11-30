@@ -12,6 +12,7 @@
 #include "render.h"
 #include "gallery.h"
 #include "ramstore.h"
+#include "framerec.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -54,6 +55,10 @@ void galleryFree(void)
 #define RAM_PREFIX "ram:"
 static bool isRam(const char *n) { return !strncmp(n, RAM_PREFIX, 4); }
 
+#define REC_PREFIX "rec:"
+static bool isRec(const char *n) { return !strncmp(n, REC_PREFIX, 4); }
+
+
 
 static void galleryScan(void)
 {
@@ -73,6 +78,12 @@ static void galleryScan(void)
         snprintf(n, sizeof n, RAM_PREFIX "%s", ramStoreGet(i)->name);
         galFiles[galCount++] = strdup(n);
     }
+    for (int i = 0; i < recCount() && galCount < MAX_PHOTOS; i++) {
+        char n[16];
+        snprintf(n, sizeof n, REC_PREFIX "%04d", i);
+        galFiles[galCount++] = strdup(n);
+    }
+
 }
 
 // Converts picture data to textures
@@ -114,7 +125,8 @@ void galleryInfoText(char *out, size_t n)
         ADD("No photos in %s yet.\n", PHOTO_DIR);
     } else {
         ADD("Photo %d / %d\n", galIdx + 1, galCount);
-        if (isRam(galFiles[galIdx])) ADD("%.30s  (in RAM)\n", galFiles[galIdx] + 4);
+        if (isRec(galFiles[galIdx]))      ADD("Recorded frame %d / %d  (in RAM)\n", atoi(galFiles[galIdx] + 4) + 1, recCount());
+        else if (isRam(galFiles[galIdx])) ADD("%.30s  (in RAM)\n", galFiles[galIdx] + 4);
         else ADD("%.38s\n", galFiles[galIdx]);
         if (galErr[0]) {
             ADD("%s\n", galErr);
@@ -122,6 +134,8 @@ void galleryInfoText(char *out, size_t n)
             if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
             else ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
+            if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\n", recCount());
+
         }
     }
     #undef ADD
@@ -136,6 +150,22 @@ static void galleryLoad(int idx)
     if (galCount == 0) return;
     int w, h, comp;
     u8 *rgb;
+    if (isRec(galFiles[idx])) {
+        // Raw RGB565
+        int i = atoi(galFiles[idx] + 4);
+        const RecSetup *su = recSetup();
+        const u16 *L = recLeft(i), *R = recRight(i);
+        if (!L) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
+        if (su->w > TEX_W || su->h > TEX_H) { snprintf(galErr, sizeof galErr, "Frame too big to show"); return; }
+        galOrigW = su->w; galOrigH = su->h;
+        galBytes = (long)su->w * su->h * 2 * (R ? 2 : 1);
+        galShrink = 1;
+        galStereo = su->mode == MODE_3D && R;
+        if (galStereo) { renderUploadPicture(R, su->w, su->h, 1); galOrigW = su->w * 2; }
+        renderUploadPicture(L, su->w, su->h, 0);
+        vImgW = su->w; vImgH = su->h;
+        return;
+    }
     if (isRam(galFiles[idx])) {
         // Decode straight from the copy in memory
         const RamPhoto *rp = ramStoreFind(galFiles[idx] + 4);
@@ -195,4 +225,9 @@ bool galleryPictureSize(int *w, int *h)
 bool galleryIsStereo(void)
 {
     return galStereo && vImgW > 0;
+}
+
+bool galleryOnRecording(void)
+{
+    return galCount > 0 && isRec(galFiles[galIdx]);
 }

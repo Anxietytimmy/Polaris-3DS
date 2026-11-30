@@ -299,7 +299,7 @@ static void launchWorker(void)
 }
 
 // Give frames to worker 
-void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW)
+static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW, bool camDma)
 {
     if (photoState == 1) return;   // still saving the previous photo
     waitPhotoThread();
@@ -316,11 +316,11 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int
         return;
     }
     // Camera already wrote a previous frame so invalidate
-    GSPGPU_InvalidateDataCache(left, bytes);
+    if (camDma) GSPGPU_InvalidateDataCache(left, bytes);
     memcpy(job.left, left, bytes);
-    if (right) { GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
+    if (right) { if (camDma) GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
 
-    job.ram = s->saveRam;
+    job.ram = s->saveRam == SAVE_RAM;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
@@ -335,6 +335,19 @@ void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int
 
     launchWorker();
 }
+
+void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW)
+{
+    startPhotoFrom(s, left, right, w, h, xf, outX0, outW, true);
+}
+
+
+void startPhotoFrames(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW)
+{
+    startPhotoFrom(s, left, right, w, h, xf, outX0, outW, false);
+}
+
+bool photoLastFailed(void) { return photoState == 3; }
 
 
 // indicate if saving actually worked
@@ -370,7 +383,7 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
     job.mode = MODE_SINGLE; job.w = w; job.h = h; job.png = s->png;
     job.left = job.right = NULL;
     job.rgb = rgb;
-    job.ram = s->saveRam;
+    job.ram = s->saveRam == SAVE_RAM;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
