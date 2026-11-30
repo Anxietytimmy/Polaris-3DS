@@ -10,7 +10,8 @@
 - Take 3D images using the outer cameras (N2DSXL and 2DS can take 3D pictures, but can't view them in 3D)
 - Use data from both outer cameras to extend the field of view in Dual mode.
 - Extension depends on distance to subject and 3DS model.
-- Save images as either JPG or PNG
+- Save images as either JPG or PNG.
+- Cache images into memory, or save a sequence of images into it.
 
 ## Modes
 ### Single Camera
@@ -39,7 +40,7 @@
 - 800px is unavalible in this mode as 3D must activate the paralax barrier, halving the horizontal resolution
 - This mode functions similarly to Dual, however it also saves 3D images which can be viewed in 3D as well
 - Low light stacking is disabled in this mode
-- FOV is reduced
+- FOV is reduced 
 
 ## Image settings
 ### Auto Exposure/Exposure
@@ -66,6 +67,10 @@
 ### Save to
 - Sets save location, either the SD card or RAM
 - RAM has 16MB for saving images, only really inteded for testing.
+- RAM Frames will take as many frames as possible until the memory is full, the images can then be dumped into the SD card if desired.
+- The amount of frames is entirely dependent on the chosen photo mode, resolution and memory mode
+- O3DS supports 64 or 80MB modes, while N3DS supports 124 or 178MB modes.
+- 64MB can store about 71 images, 80 can store 99, 124 gets 174, and 178 gets 229
 
 ### Shutter sound
 - Sets if the shutter sound is active or not
