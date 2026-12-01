@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include "settings.h"
 #include "photo.h"
@@ -49,31 +50,35 @@ static volatile int progPhase = PROG_PREP, progPct = 0, progPart = 1, progParts 
 static volatile u32 progBytes = 0;
 #define WRITE_CHUNK (64 * 1024)
 
+static bool numbersScanned = false;
 
-// Check if file already exists
-static bool fileExists(const char *path)
+static void scanPhotoNumbers(void)
 {
-    struct stat st;
-    return stat(path, &st) == 0;
-}
-
-// Find a sutable name
-static int findFreeNumber (int start)
-{
-    static const char *suffix[] = { ".jpg", ".png", "_L.jpg", "_L.png", "_3D.jpg", "_3D.png" };
-    char path[64];
-    for (int n = start; n < 10000; n++) 
-    {
-        bool used = false;
-        for (int i = 0; i < 6 && !used; i++)
-        {
-            snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d%s", n, suffix[i]);
-            used = fileExists(path);
+    mkdir(PHOTO_DIR, 0777);
+    int highest = 0;
+    DIR *d = opendir(PHOTO_DIR);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            const char *n = e->d_name;
+            if (strncmp(n, "POL_", 4) != 0) continue;
+            int num = 0, digits = 0;
+            while (digits < 4 && n[4 + digits] >= '0' && n[4 + digits] <= '9') num = num * 10 + (n[4 + digits++] - '0');
+            if (digits == 4 && num > highest) highest = num;
         }
-        if (!used) return n;
+        closedir(d);
     }
-    return 9999;
+    nextPhotoNum = highest + 1;
+    numbersScanned = true;
 }
+
+static int takePhotoNumber(void)
+{
+    if (!numbersScanned) scanPhotoNumbers();
+    if (nextPhotoNum > 9999) nextPhotoNum = 9999;   // same cap as before
+    return nextPhotoNum++;
+}
+
 
 // convert 565 data to RGB8
 static inline void unpack565(u16 p, float *r, float *g, float *b)
@@ -361,9 +366,7 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
-        mkdir(PHOTO_DIR, 0777);   // If the directory exists, it doesn't matter
-        nextPhotoNum = findFreeNumber(nextPhotoNum);
-        job.num = nextPhotoNum++;
+        job.num = takePhotoNumber();
     }
 
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
@@ -439,9 +442,7 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
-        mkdir(PHOTO_DIR, 0777);
-        nextPhotoNum = findFreeNumber(nextPhotoNum);
-        job.num = nextPhotoNum++;
+        job.num = takePhotoNumber();
     }
     progPart = 1; progParts = 1;
     progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
