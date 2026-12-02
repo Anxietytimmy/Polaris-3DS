@@ -27,7 +27,7 @@ static void progress(Prog *pr, int y, int h)
 // ring = rad + 1 rows: y - rad .. y
 static void ringRows(u8 *img, u8 *ring, int rad, int y, int h, int stride, const u8 **rows)
 {
-    memcpy(rint + (size_t)(y % (rad + 1)) * stride, img + (size_t)y * stride, stride);
+    memcpy(ring + (size_t)(y % (rad + 1)) * stride, img + (size_t)y * stride, stride);
         for (int k = -rad; k <= rad; k++){
             int yy = y + k;
             if (yy < 0) yy = 0;
@@ -64,14 +64,14 @@ static bool denoise(u8 *img, int w, int h, int level, Prog *pr)
                     else if (xx >= w) xx = w - 1;
                     const u8 *q = row + xx * 3;
                     int d = iabs(q[0] - c[0]) + iabs(q[1] - c[1]) + iabs(q[2] - c[2]);
-                    if (d <= thr) { sr += q[0]; sg += q[1]; sb += q[2]; n++}
+                    if (d <= thr) { sr += q[0]; sg += q[1]; sb += q[2]; n++; }
                 }
             }
 
             u32 m = rc[n];
-            o[x + 3 + 0] = (u8)mulDiv((u32)(sr + (n >> 1)), m);
-            o[x + 3 + 1] = (u8)mulDiv((u32)(sr + (n >> 1)), m);
-            o[x + 3 + 2] = (u8)mulDiv((u32)(sr + (n >> 1)), m);
+            o[x * 3 + 0] = (u8)mulDiv((u32)(sr + (n >> 1)), m);
+            o[x * 3 + 1] = (u8)mulDiv((u32)(sg + (n >> 1)), m);
+            o[x * 3 + 2] = (u8)mulDiv((u32)(sb + (n >> 1)), m);
         }
     }
     free(ring);

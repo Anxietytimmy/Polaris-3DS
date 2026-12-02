@@ -245,24 +245,24 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     switch (item) 
     {
     case M_MODE: snprintf(out, n, "%s%s", MODE_NAMES[s->mode], s->mode == MODE_3D && !can3D ? " (2DS)" : ""); break;
-    case M_CAM:  snprintf(out, n, "%s", s->mode == MODE_FB ? "Innter + Outer 2" : isDual(s) ? "Outer 1 + Outer 2" : CAMS[s->cam].name); break;
-    case M_SIZE:  snprintf(out, n, "%s", SIZES[s->size].name); break;
-    case M_WIDE:  snprintf(out, n, "%s", s->mode == MODE_3D ? "400px (3D)" : s->wide ? "800px (wide)" : "400px");
+    case M_CAM: snprintf(out, n, "%s", s->mode == MODE_FB ? "Inner + Outer 2" : isDual(s) ? "Outer 1 + Outer 2" : CAMS[s->cam].name); break;
+    case M_SIZE: snprintf(out, n, "%s", SIZES[s->size].name); break;
+    case M_WIDE: snprintf(out, n, "%s", s->mode == MODE_3D ? "400px (3D)" : s->wide ? "800px (wide)" : "400px");
 
     if (!canWide) snprintf(out, n, "400px (Unavailable on 2DS)");
     break;
 
-    case M_AE:  snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
-    case M_EXP:  snprintf(out, n, "%+d", s->exposure); break;
-    case M_WB:  snprintf(out, n, "%s", WBS[s->wb].name); break;
-    case M_RATE:  snprintf(out, n, "%s", RATES[s->rate].name); break;
-    case M_NOISE:  snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
-    case M_DIST:  snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
+    case M_AE: snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
+    case M_EXP: snprintf(out, n, "%+d", s->exposure); break;
+    case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
+    case M_RATE: snprintf(out, n, "%s", RATES[s->rate].name); break;
+    case M_NOISE: snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
+    case M_DIST: snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
-    case M_CAL:   snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
-    case M_SWAP:  snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
-    case M_FMT:   snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
-    case M_SHUTTER:   snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
+    case M_CAL: snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
+    case M_SWAP: snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
+    case M_FMT: snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
+    case M_SHUTTER: snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
@@ -272,6 +272,21 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
         else snprintf(out, n, "%d pics %d frm %lu.%luMB", ramStoreCount(), recCount(), (unsigned long)(kb / 1024), (unsigned long)(kb % 1024 * 10 / 1024));
         break;
     }
+    case M_PCOLOR: snprintf(out, n, "%s", COLORS[s->post.color].name); break;
+    case M_PDENOISE: snprintf(out, n, "%s", LEVEL_NAMES[s->post.denoise]); break;
+    case M_PSHARP: snprintf(out, n, "%s", LEVEL_NAMES[s->post.sharpen]); break;
+    case M_PCONTRAST:
+        if (s->post.contrast) snprintf(out, n, "%+d", s->post.contrast);
+        else snprintf(out, n, "Normal");
+        break;
+    case M_PSAT:
+        if (COLORS[s->post.color].mono) snprintf(out, n, "n/a (mono)");
+        else if (s->post.sat) snprintf(out, n, "%+d", s->post.sat);
+        else snprintf(out, n, "Normal");
+        break;
+    case M_PDITHER: snprintf(out, n, "%s", DITHER_NAMES[s->post.dither]); break;
+    case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
+
     }
 }
 
@@ -371,6 +386,23 @@ static bool changeSetting(Settings *s, int item, int dir)
         recClear();
         snprintf(alignMsg, sizeof alignMsg, " RAM cleared");
         return false;
+
+    case M_PCOLOR:   s->post.color = (u8)wrap(s->post.color + dir, NUM_COLORS); return false;
+    case M_PDENOISE: s->post.denoise = (u8)wrap(s->post.denoise + dir, 4); return false;
+    case M_PSHARP:   s->post.sharpen = (u8)wrap(s->post.sharpen + dir, 4); return false;
+    case M_PCONTRAST:
+        s->post.contrast += dir;
+        if (s->post.contrast < -3) s->post.contrast = -3;
+        if (s->post.contrast >  3) s->post.contrast =  3;
+        return false;
+    case M_PSAT:
+        s->post.sat += dir;
+        if (s->post.sat < -3) s->post.sat = -3;
+        if (s->post.sat >  3) s->post.sat =  3;
+        return false;
+    case M_PDITHER:  s->post.dither = (u8)wrap(s->post.dither + dir, NUM_DITHERS); return false;
+    case M_RAW:      s->raw = !s->raw; return false;
+
 
     case M_AE:    s->autoExp = !s->autoExp; break;
     case M_EXP:   s->exposure += dir;

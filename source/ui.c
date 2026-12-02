@@ -17,22 +17,23 @@
 #define BTN_H 28
 
 // UI colors
-#define COL_BG       C2D_Color32(0x00, 0x00, 0x00, 0xFF)
-#define COL_ROW      C2D_Color32(0x1A, 0x1A, 0x1C, 0xFF)
-#define COL_BTN      C2D_Color32(0x2C, 0x2C, 0x2E, 0xFF)
-#define COL_PRIMARY  C2D_Color32(0xFF, 0x00, 0x00, 0xFF)
-#define COL_FOCUS    C2D_Color32(0x37, 0x8A, 0xDD, 0xFF)
-#define COL_TEXT     C2D_Color32(0xF2, 0xF2, 0xF2, 0xFF)
-#define COL_DIM      C2D_Color32(0x8E, 0x8E, 0x93, 0xFF)
-#define COL_ON_BG    C2D_Color32(0x0C, 0x44, 0x7C, 0xFF)
-#define COL_ON_TEXT  C2D_Color32(0xB5, 0xD4, 0xF4, 0xFF)
+#define COL_BG C2D_Color32(0x00, 0x00, 0x00, 0xFF)
+#define COL_ROW C2D_Color32(0x1A, 0x1A, 0x1C, 0xFF)
+#define COL_BTN C2D_Color32(0x2C, 0x2C, 0x2E, 0xFF)
+#define COL_PRIMARY C2D_Color32(0xFF, 0x00, 0x00, 0xFF)
+#define COL_FOCUS C2D_Color32(0x37, 0x8A, 0xDD, 0xFF)
+#define COL_TEXT C2D_Color32(0xF2, 0xF2, 0xF2, 0xFF)
+#define COL_DIM C2D_Color32(0x8E, 0x8E, 0x93, 0xFF)
+#define COL_ON_BG C2D_Color32(0x0C, 0x44, 0x7C, 0xFF)
+#define COL_ON_TEXT C2D_Color32(0xB5, 0xD4, 0xF4, 0xFF)
 
 // Settings per tab
-static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Dual/3D", "Info" };
+static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Post",  "Dual/3D", "Info" };
 static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
     { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, -1 },
     { M_AE, M_EXP, M_WB, M_NOISE, -1, -1 },
-    { M_STACK, M_FMT, M_SAVERAM, M_SHUTTER, M_CLEARRAM, -1 },
+    { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM },
+    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER },
     { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN },
     { -1, -1, -1, -1, -1, -1 },  
 };

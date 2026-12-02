@@ -259,6 +259,36 @@ static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
     C3D_ImmDrawEnd();
 }
 
+static int liveColor = 0;
+
+static void colorStages(int mode)
+{
+    for (int i = 1; i <= 4; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    if (mode <= 0 || mode >= NUM_COLORS) return;
+    const ColorOpt *c = &COLORS[mode];
+    int st = 1;
+    C3D_TexEnv *e;
+    if (c->mono) {
+        e = C3D_GetTexEnv(st++);
+        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_CONSTANT);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_MULTIPLY_ADD);
+        C3D_TexEnvColor(e, 0xFF808080);
+        e = C3D_GetTexEnv(st++);
+        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_DOT3_RGB);
+        C3D_TexEnvColor(e, 0xFF000000 | (142 << 16) | (202 << 8) | 166);   
+    }
+    e = C3D_GetTexEnv(st++);
+    C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+    C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+    C3D_TexEnvColor(e, 0xFF000000 | (c->mul[2] << 16) | (c->mul[1] << 8) | c->mul[0]);
+    e = C3D_GetTexEnv(st++);
+    C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+    C3D_TexEnvFunc(e, C3D_RGB, GPU_ADD);
+    C3D_TexEnvColor(e, 0xFF000000 | (c->add[2] << 16) | (c->add[1] << 8) | c->add[0]);
+}
+
+
 static void useTexture(bool textured)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
@@ -273,6 +303,7 @@ static void useTexture(bool textured)
         C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
     }
+    colorStages(textured ? liveColor : 0);
 }
 
 
@@ -283,6 +314,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
     C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+    liveColor = s->post.color;
  
     useTexture(true);
     
@@ -348,10 +380,10 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
         C3D_TexBind(0, &tex[texSet][1]);
         float u1 = view.camW / TEX_W, v1 = texV(view.camH);
         C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-        vtx(ix,      iy,      0.0f, 0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix,      iy + ih, 0.0f, v1,   0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy,      u1,   0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy + ih, u1,   v1,   0xFFFFFF, 1.0f);
+        vtx(ix, iy, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix, iy + ih, 0.0f, v1, 0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy, u1, 0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy + ih, u1, v1, 0xFFFFFF, 1.0f);
         C3D_ImmDrawEnd();
         useTexture(false);
      }
@@ -405,6 +437,7 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     float x = (400.0f * px - w) / 2.0f, y = (TOP_H - h) / 2.0f;
     float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
 
+    liveColor = 0;
     useTexture(true);
     C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);

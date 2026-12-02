@@ -9,6 +9,8 @@
 #include "settings.h"
 #include "photo.h"
 #include "ramstore.h"
+#include "rawdng.h"
+#include "postfx.h"
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -48,7 +50,7 @@ static int nextRamNum = 1;
 
 // Save progress
 // Eyes hurt
-enum { PROG_PREP, PROG_ENCODE, PROG_WRITE };
+enum { PROG_PREP, PROG_RAW, PROG_POST, PROG_ENCODE, PROG_WRITE };
 static volatile int progPhase = PROG_PREP, progPct = 0, progPart = 1, progParts = 1;
 static volatile u32 progBytes = 0;
 #define WRITE_CHUNK (64 * 1024)
@@ -287,7 +289,7 @@ static bool writeDng(const char *path, int w, int h, const u8 *rgb)
 
 // I mean I have no idea what this does but if I squint I think it says save image?
 // oh mah gaw
-static bool writeImage(PhotoJob *j, const char *path, int w, int h, const u8 *rgb)
+static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
 {
     if (!rgb) return false;
     // Raw writing first
@@ -343,6 +345,7 @@ static void photoWorker(void *arg)
     // SD card: full path. RAM: just a name, RAM_0001.jpg
     const char *pre = j->ram ? "RAM_" : PHOTO_DIR "/POL_";
     u64 t0 = svcGetSystemTick();
+    j->rawSaved = false;
     j->savedBytes = 0;
     progPart = 1;
     progParts = (!j->rgb && (j->mode == MODE_ALIGN || j->mode == MODE_FB)) ? 2 : 1;
@@ -439,6 +442,8 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     if (right) { if (camDma) GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
 
     job.ram = s->saveRam == SAVE_RAM;
+    job.post = s->post;
+    job.raw = s->raw && !job.ram;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
@@ -495,8 +500,8 @@ const char *photoStatusText(void)
     photoShown = key;
     msg[0] = '\0';
     if (st == 1) snprintf(msg, sizeof msg, "Photo: saving...");
-    else if (st == 2) snprintf(msg, sizeof msg, "Photo: %s_%04d  %lu KB  %lu ms", job.ram ? "RAM" : "saved POL",
-                               job.num, (unsigned long)(job.savedBytes + 1023) / 1024, (unsigned long)job.ms);
+    else if (st == 2) snprintf(msg, sizeof msg, "Photo: %s_%04d  %lu KB%s  %lu ms", job.ram ? "RAM" : "saved POL",
+    job.num, (unsigned long)(job.savedBytes + 1023) / 1024, job.rawSaved ? " +DNG" : "", (unsigned long)job.ms);
     else if (st == 3) snprintf(msg, sizeof msg, "Photo: save failed");
     return msg;
 }
@@ -519,6 +524,8 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
     job.left = job.right = NULL;
     job.rgb = rgb;
     job.ram = s->saveRam == SAVE_RAM;
+    job.post = s->post;
+    job.raw = s->raw && !job.ram;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {

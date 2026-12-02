@@ -5,7 +5,7 @@
 #include <3ds.h>
 #include "settings.h"
 
-enum { TAB_CAMERA, TAB_IMAGE, TAB_PHOTO, TAB_DUAL, TAB_INFO, NUM_TABS };
+enum { TAB_CAMERA, TAB_IMAGE, TAB_PHOTO, TAB_POST, TAB_DUAL, TAB_INFO, NUM_TABS };
 
 typedef enum {
     UI_NONE,
