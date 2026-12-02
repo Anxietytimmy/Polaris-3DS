@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include "settings.h"
 #include "photo.h"
@@ -54,18 +55,38 @@ enum { PROG_PREP, PROG_RAW, PROG_POST, PROG_ENCODE, PROG_WRITE };
 static volatile int progPhase = PROG_PREP, progPct = 0, progPart = 1, progParts = 1;
 static volatile u32 progBytes = 0;
 #define WRITE_CHUNK (64 * 1024)
+#define DNG_CHUNK (256 * 1024)
+
+typedef struct { u32 open, alloc, write, close; } SaveTimes;
+static volatile SaveTimes saveT[2];
+static int folderFiles = -1;
+static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
+
+static FILE *openSized(const char *path, size_t size, volatile SaveTimes *t)
+{
+    u64 t0 = svcGetSystemTick();
+    FILE *f = fopen(path, "wb");
+    t->open += msSince(t0);
+    if (!f) return NULL;
+    t0 = svcGetSystemTick();
+    ftruncate(fileno(f), (off_t)size);
+    t->alloc += msSince(t0);
+    return f;
+
+}
 
 static bool numbersScanned = false;
 
 static void scanPhotoNumbers(void)
 {
     mkdir(PHOTO_DIR, 0777);
-    int highest = 0;
+    int highest = 0, count = 0;
     DIR *d = opendir(PHOTO_DIR);
     if (d) {
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
             const char *n = e->d_name;
+            count++;
             if (strncmp(n, "POL_", 4) != 0) continue;
             int num = 0, digits = 0;
             while (digits < 4 && n[4 + digits] >= '0' && n[4 + digits] <= '9') num = num * 10 + (n[4 + digits++] - '0');
@@ -74,6 +95,7 @@ static void scanPhotoNumbers(void)
         closedir(d);
     }
     nextPhotoNum = highest + 1;
+    folderFiles = count;
     numbersScanned = true;
 }
 
@@ -265,13 +287,14 @@ static bool writeDng(const char *path, int w, int h, const u8 *rgb)
     strcpy(dot, ".dng");
 
     progPhase = PROG_RAW; progPct = 0;
-    u8 *buf = malloc(WRITE_CHUNK);
+    u8 *buf = malloc(DNG_CHUNK);
     if (!buf) return false;
-    FILE *f = fopen(dp, "wb");
-    if (!f) { free(buf); return false; }
     u32 hdr = dngHeader(buf, w, h);
+    FILE *f = openSized(dp, hdr + (size_t)w * h * 6, &saveT[0]);
+    if (!f) { free(buf); return false; }
+    u64 t0 = svcGetSystemTick();
     bool good = fwrite(buf, 1, hdr, f) == hdr;
-    int rowsPer = WRITE_CHUNK / (w * 6);
+    int rowsPer = DNG_CHUNK / (w * 6);
     if (rowsPer < 1) rowsPer = 1;  
     for (int y = 0; good && y < h; y += rowsPer) {
         int y1 = y + rowsPer < h ? y + rowsPer : h;
@@ -280,10 +303,14 @@ static bool writeDng(const char *path, int w, int h, const u8 *rgb)
         if (fwrite(buf, 1, n, f) != n) good = false;
         progPct = y1 * 100 / h;
     }
+    saveT[0].write += msSince(t0);
+    t0 = svcGetSystemTick();
     if (fclose(f) != 0) good = false;
+    saveT[0].close += msSince(t0);
     free(buf);
     if (!good) remove(dp);
     return good;
+    // Ill ask you to fly away with me
 
 }
 
@@ -315,8 +342,9 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
         return ramStoreAdd(path, m.data, m.size);
     }
     progPhase = PROG_WRITE;
-    FILE *f = fopen(path, "wb");
+    FILE *f = openSized(path, m.size, &saveT[1]);
     if (!f) { free(m.data); return false; }
+    u64 t0 = svcGetSystemTick();
     size_t done = 0;
     bool good = true;
     while (done < m.size) {
@@ -326,7 +354,10 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
         done += n;
         progPct = (int)((u64)done * 100 / m.size);
     }
+    saveT[1].write += msSince(t0);
+    t0 = svcGetSystemTick();
     if (fclose(f) != 0) good = false;
+    saveT[1].close += msSince(t0);
     free(m.data);
     if (!good) remove(path);   
     return good;
@@ -347,6 +378,7 @@ static void photoWorker(void *arg)
     u64 t0 = svcGetSystemTick();
     j->rawSaved = false;
     j->savedBytes = 0;
+    memset((void *)saveT, 0, sizeof saveT);
     progPart = 1;
     progParts = (!j->rgb && (j->mode == MODE_ALIGN || j->mode == MODE_FB)) ? 2 : 1;
     progPhase = PROG_PREP; progPct = 0; progBytes = 0;
@@ -506,6 +538,23 @@ const char *photoStatusText(void)
     return msg;
 }
 
+const char *photoTimingText(void)
+{
+    static char out[128];
+    out[0] = '\0';
+    if (photoState < 2) return out;
+    size_t len = 0;
+    const char *ext = job.png ? "PNG" : "JPG";
+    if (job.rawSaved)
+        len += snprintf(out + len, sizeof out - len, "DNG ms: open %lu alloc %lu wr %lu close %lu\n",
+                        (unsigned long)saveT[0].open, (unsigned long)saveT[0].alloc, (unsigned long)saveT[0].write, (unsigned long)saveT[0].close);
+    if (len < sizeof out)
+        len += snprintf(out + len, sizeof out - len, "%s ms: open %lu alloc %lu wr %lu close %lu\n", ext,
+                        (unsigned long)saveT[1].open, (unsigned long)saveT[1].alloc, (unsigned long)saveT[1].write, (unsigned long)saveT[1].close);
+    if (folderFiles >= 0 && len < sizeof out)
+        snprintf(out + len, sizeof out - len, "Photo folder: %d files\n", folderFiles);
+    return out;
+}
 
 
 bool photoBusy(void)

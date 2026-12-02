@@ -24,4 +24,7 @@ bool photoBusy(void);           // true if a photo is being written
 void waitPhotoThread(void);     // Blocks if a save is occuring
 const char *photoStatusText(void);
 
+// time spend allocating/writing 
+const char *photoTimingText(void);
+
 #endif

@@ -302,6 +302,7 @@ static void refreshInfo(const Settings *s)
         ADD("%s", statsText);
         ADD("Base %.0fmm  f %.0fpx  shift %.0fpx  +%.1f%%\n", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
         ADD("RAM photos %d  (%lu / %lu KB)\n", ramStoreCount(), (unsigned long)(ramStoreBytes() / 1024), (unsigned long)(RAM_MAX_BYTES / 1024));
+        ADD("%s", photoTimingText());
         if (recCount() || recActive()) {
             char rs[48];
             recStatusText(rs, sizeof rs);
