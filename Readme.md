@@ -7,9 +7,10 @@
 - Display the camera output and view images at 800px (not avalible on 2DS)
 - Control various settings such as exposure bias, noise filtering, and white balance
 - Stack camera frames for enhanced quality and noise reduction in low light conditions
-- Take 3D images using the outer cameras (N2DSXL and 2DS can take 3D pictures, but can't view them in 3D)
+- Take 3D images using the outer cameras (N2DSXL and 2DS unavalible)
 - Use data from both outer cameras to extend the field of view in Dual mode.
 - Extension depends on distance to subject and 3DS model.
+- Take pictures from both an outer and the inner camera simultaniously.
 - Save images as either JPG or PNG.
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
@@ -42,6 +43,12 @@
 - This mode functions similarly to Dual, however it also saves 3D images which can be viewed in 3D as well
 - Low light stacking is disabled in this mode
 - FOV is reduced 
+
+### Front + Back
+- Uses the front and Outer2 (usually left) camera at the same time.
+- The inner camera is shown in a smaller window at the bottom right of the image
+- Pictures will be taken at the same time at both cameras and saved as seperate files
+- Low light stacking is disabled in this mode. 
 
 ## Image settings
 ### Auto Exposure/Exposure
