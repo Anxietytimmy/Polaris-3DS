@@ -32,6 +32,9 @@ typedef struct {
     bool ram;
     u32 savedBytes;
     u32 ms;
+    PostOpts post;
+    bool raw;
+    bool rawSaved;
 } PhotoJob;
 
 static PhotoJob job;
@@ -249,11 +252,55 @@ static void memWrite(void *ctx, void *data, int size)
 }
 
 
+// When this world is no more
+// The moon is all well see
+static bool writeDng(const char *path, int w, int h, const u8 *rgb)
+{
+    char dp[64];
+    snprintf(dp, sizeof dp, "%s", path);
+    char *dot = strrchr(dp, '.');
+    if (!dot || (size_t)(dot - dp) + 5 > sizeof dp) return false;
+    strcpy(dot, ".dng");
+
+    progPhase = PROG_RAW; progPct = 0;
+    u8 *buf = malloc(WRITE_CHUNK);
+    if (!buf) return false;
+    FILE *f = fopen(dp, "wb");
+    if (!f) { free(buf); return false; }
+    u32 hdr = dngHeader(buf, w, h);
+    bool good = fwrite(buf, 1, hdr, f) == hdr;
+    int rowsPer = WRITE_CHUNK / (w * 6);
+    if (rowsPer < 1) rowsPer = 1;  
+    for (int y = 0; good && y < h; y += rowsPer) {
+        int y1 = y + rowsPer < h ? y + rowsPer : h;
+        dngRows(rgb, w, y, y1, (u16 *)buf);
+        size_t n = (size_t)(y1 - y) * w * 6;
+        if (fwrite(buf, 1, n, f) != n) good = false;
+        progPct = y1 * 100 / h;
+    }
+    if (fclose(f) != 0) good = false;
+    free(buf);
+    if (!good) remove(dp);
+    return good;
+
+}
+
 // I mean I have no idea what this does but if I squint I think it says save image?
 // oh mah gaw
 static bool writeImage(PhotoJob *j, const char *path, int w, int h, const u8 *rgb)
 {
     if (!rgb) return false;
+    // Raw writing first
+    if (j->raw) {
+        if (!writeDng(path, w, h, rgb)) return false;
+        j->rawSaved = true;
+    }
+    // Post process 
+    if (postActive(&j->post)) {
+        progPhase = PROG_POST; progPct = 0;
+        postProcess(rgb, w, h, &j->post, &progPct);
+    }
+
     // Encode into RAM first before writing into SD
     progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
     MemOut m = { NULL, 0, 0, false };
@@ -432,6 +479,10 @@ const char *photoStatusText(void)
         unsigned long kb = (unsigned long)(progBytes + 1023) / 1024;
         if (progPhase == PROG_PREP)        
         snprintf(msg, sizeof msg, "Photo%s: preparing %d%%", part, progPct);
+        else if (progPhase == PROG_RAW)
+        snprintf(msg, sizeof msg, "Photo%s: writing RAW %d%%", part, progPct);
+        else if (progPhase == PROG_POST)
+        snprintf(msg, sizeof msg, "Photo%s: filters %d%%", part, progPct);
         else if (progPhase == PROG_ENCODE) 
         snprintf(msg, sizeof msg, "Photo%s: encoding %lu KB", part, kb);
         else                               

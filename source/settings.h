@@ -96,6 +96,30 @@ static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
 enum { SAVE_SD, SAVE_RAM, SAVE_FRAMES };
 
+// Post process
+typedef struct { const char *name; bool mono; u8 mul[3], add[3]; } ColorOpt;
+static const ColorOpt COLORS[] = {
+    { "None", false, { 255, 255, 255 }, { 0, 0, 0 } },
+    { "B/W", true, { 255, 255, 255 }, { 0, 0, 0 } },
+    { "Sepia", true, { 235, 220, 190 }, { 20, 10, 0 } },
+    { "Warm", false, { 255, 232, 200 }, { 12, 6, 0 } },
+    { "Cool", false, { 205, 225, 255 }, { 0, 6, 14 } },
+    { "Cyanotype", true, { 190, 195, 185 }, { 10, 30, 70 } },
+    { "Game Boy", true, { 140, 132, 0}, { 15, 56, 15 } },
+};
+#define NUM_COLORS (int)(sizeof(COLORS) / sizeof(COLORS[0]))
+
+static const char *const LEVEL_NAMES[4] = { "None", "Low", "Medium", "High" };
+
+enum { DITHER_NONE, DITHER_FS1, DITHER_FS2, DITHER_BAYER1, DITHER_BAYER2, NUM_DITHERS };
+static const char *const DITHER_NAMES[NUM_DITHERS] = { "None", "1-bit", "2-bit", "Bayer 1-bit", "Bayer 2-bit" };
+
+typedef struct {
+    u8 color, denoise, sharpen, dither;
+    s8 contrast, sat;
+} PostOpts;
+
+
 // Settings
 typedef struct {
     int  mode, cam, size, rate, wb;
@@ -106,16 +130,20 @@ typedef struct {
     bool shutter, alignOnShot;
     bool liveAlign;
     u8 saveRam;
+    PostOpts post;
+    bool raw;
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
-    M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM, M_COUNT };
+    M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
+    M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
-    "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM"
+    "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
+    "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)"
 };
 
 // Small helper functions
