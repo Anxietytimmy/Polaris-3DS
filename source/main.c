@@ -446,6 +446,7 @@ int main(void)
     workersInit();
     uiInit(valueText);
     ledInit();
+    photoInit();
 
     if (R_FAILED(camInit())) {
         consoleInit(GFX_BOTTOM, NULL);   // the UI isn't running yet: plain text

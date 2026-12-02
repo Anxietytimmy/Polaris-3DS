@@ -72,8 +72,35 @@ static void scanPhotoNumbers(void)
     numbersScanned = true;
 }
 
+static Thread scanThread = NULL;
+
+static void scanThreadFn(void *arg)
+{
+    (void)arg;
+    scanPhotoNumbers();
+}
+
+static void waitScan(void)
+{
+    if (scanThread) {
+        threadJoin(scanThread, U64_MAX);
+        threadFree(scanThread);
+        scanThread = NULL;
+    }
+}
+
+void photoInit(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (prio < 0x3F) prio++;
+    scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prio, -2, false);
+    if (!scanThread) scanPhotoNumbers();
+}
+
 static int takePhotoNumber(void)
 {
+    waitScan();
     if (!numbersScanned) scanPhotoNumbers();
     if (nextPhotoNum > 9999) nextPhotoNum = 9999;   // same cap as before
     return nextPhotoNum++;
@@ -319,6 +346,7 @@ static void photoWorker(void *arg)
 
 void waitPhotoThread(void)
 {
+    waitScan();
     if (photoThread) {
         threadJoin(photoThread, U64_MAX);
         threadFree(photoThread);

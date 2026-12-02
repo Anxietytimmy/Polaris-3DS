@@ -7,6 +7,9 @@
 // Photo save location
 #define PHOTO_DIR "sdmc:/Polaris"
 
+// Search for unused filename numbers.
+void photoInit(void);
+
 // Copies camera data and saves
 // Takes given camera, resolution, transform and width for dual mode
 // X0 for 3D.
