@@ -65,7 +65,8 @@ static int skipFrames[2];
 
 static u32 portMask(int p) { return p == 0 ? PORT_CAM1 : PORT_CAM2; }
 static int singlePort(const Settings *s) { return CAMS[s->cam].port == PORT_CAM1 ? 0 : 1; }
-static u32 activeSelect(const Settings *s) { return isDual(s) ? SELECT_OUT1_OUT2 : CAMS[s->cam].select; }
+static u32 activeSelect(const Settings *s) { return s->mode == MODE_FB ? SELECT_IN1_OUT2 : isDual(s) ? SELECT_OUT1_OUT2 : CAMS[s->cam].select; }
+static int firstPort(const Settings *s) { return s->mode == MODE_FB ? 1 : (s->swapLR ? 1 : 0); }
 static u32 activePorts(const Settings *s) { return isDual(s) ? PORT_BOTH : CAMS[s->cam].port; }
 
 
@@ -141,8 +142,10 @@ static void restartStream(const Settings *s)
     CAMU_SetTransferBytes(ports, unitBytes, z->w, z->h);
  
     CAMU_Activate(sel);
-    // If using both cameras, then capture both 
-    if (isDual(s)) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
+    // If using both cameras, then capture both
+    // Inner and outer cams need to be specifically synced as well
+    if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
+    else if (isDual(s)) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
     CAMU_ClearBuffer(ports);
     CAMU_StartCapture(ports);
@@ -167,7 +170,6 @@ static void recoverPort(const Settings *s, int p)
     CAMU_StartCapture(portMask(p));
     armReceive(s, p, readyIdx[p] ^ 1); // dont overwrite currently drawn frame
 }
-
 
 
 
@@ -243,7 +245,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     switch (item) 
     {
     case M_MODE: snprintf(out, n, "%s%s", MODE_NAMES[s->mode], s->mode == MODE_3D && !can3D ? " (2DS)" : ""); break;
-    case M_CAM:  snprintf(out, n, "%s", isDual(s) ? "Outer 1 + 2" : CAMS[s->cam].name); break;
+    case M_CAM:  snprintf(out, n, "%s", s->mode == MODE_FB ? "Innter + Outer 2" : isDual(s) ? "Outer 1 + Outer 2" : CAMS[s->cam].name); break;
     case M_SIZE:  snprintf(out, n, "%s", SIZES[s->size].name); break;
     case M_WIDE:  snprintf(out, n, "%s", s->mode == MODE_3D ? "400px (3D)" : s->wide ? "800px (wide)" : "400px");
 
@@ -588,7 +590,7 @@ int main(void)
             if (kDown & KEY_Y) restart |= changeSetting(&s, M_CAM, +1);
             if (kDown & KEY_X) restart |= changeSetting(&s, M_WIDE, +1);
             if ((kDown & KEY_A) || ua.kind == UI_ALIGN) {
-                if (isDual(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
+                if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
             if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
@@ -663,8 +665,8 @@ int main(void)
         fresh[0] = fresh[1] = false;
 
         // auto align on new frames
-        if (alignPending && isDual(&s)) {
-            int l = s.swapLR ? 1 : 0;
+        if (alignPending && isStereo(&s)) {
+            int l = firstPort(&s);
             doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             alignPending = false;
             computeLayout(&s);
@@ -674,7 +676,7 @@ int main(void)
         // Align in real time on a seperate app core
         {
             bool liveOn = s.liveAlign && (s.mode == MODE_DUAL || s.mode == MODE_3D) && !stacking;
-            int l = s.swapLR ? 1 : 0;
+            int l = firstPort(&s);
             const u16 *L = liveOn ? bufs[l][readyIdx[l]] : NULL;
             const u16 *R = liveOn ? bufs[l ^ 1][readyIdx[l ^ 1]] : NULL;
             if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
@@ -689,7 +691,7 @@ int main(void)
         }
         if (recActive()) {
             if (isDual(&s)) {
-                int l = s.swapLR ? 1 : 0;
+                int l = firstPort(&s);
                 recAdd(bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             } else {
                 recAdd(bufs[p][readyIdx[p]], NULL);
@@ -715,7 +717,7 @@ int main(void)
                     }
                 }
             } else if (isDual(&s)) {
-                int l = s.swapLR ? 1 : 0;
+                int l = firstPort(&s);
                     if ((s.mode == MODE_DUAL || s.mode == MODE_3D) && s.alignOnShot && !photoBusy()) {
                         doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
                         computeLayout(&s);
@@ -730,7 +732,7 @@ int main(void)
         if (stacking) {
             bool done;
             if (isDual(&s)) {
-                int l = s.swapLR ? 1 : 0;
+                int l = firstPort(&s);
                 done = stackAdd(bufs[l][readyIdx[l]]);
                 if (!done) done = stackAdd(bufs[l ^ 1][readyIdx[l ^ 1]]);
             } else {
@@ -760,7 +762,7 @@ int main(void)
         u64 f1 = svcGetSystemTick();
         renderNextTextureSet();
         if (isDual(&s)) {
-            int l = s.swapLR ? 1 : 0;
+            int l = firstPort(&s);
             renderUploadFrame(bufs[l][readyIdx[l]], 0);
             renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
         }   else {

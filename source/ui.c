@@ -55,7 +55,7 @@ static char infoText[640], galText[320];
 // Only show DUAL settings if we are actually in DUAL, insane concept
 static bool tabVisible(const Settings *s, int t)
 {
-    return t != TAB_DUAL || isDual(s);   
+    return t != TAB_DUAL || isStereo(s);   
 }
 
 static int visibleTabs(const Settings *s, int *list)
@@ -344,7 +344,7 @@ void uiDrawCamera(const Settings *s)
     // Buttons
     button(BTN_X[0], BTN_W[0], "Gallery", COL_BTN, COL_TEXT);
     button(BTN_X[1], BTN_W[1], "Take photo", COL_PRIMARY, COL_TEXT);
-    button(BTN_X[2], BTN_W[2], "Align", COL_BTN, isDual(s) ? COL_TEXT : COL_DIM);
+    button(BTN_X[2], BTN_W[2], "Align", COL_BTN, isStereo(s) ? COL_TEXT : COL_DIM);
 }
 
 void uiDrawGallery(void)

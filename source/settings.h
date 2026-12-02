@@ -70,8 +70,8 @@ static const WbOpt WBS[] = {
 #define NUM_WBS (int)(sizeof(WBS) / sizeof(WBS[0]))
 
 // View modes, for extended vs single camera
-enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, MODE_3D, NUM_MODES };
-static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test", "3D" };
+enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, MODE_3D, MODE_FB, NUM_MODES };
+static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test", "3D", "Front + Back" };
 
 // Distance from subject
 typedef struct { const char *name; float mm; } DistOpt;
@@ -121,6 +121,7 @@ static const char  *const MENU_LABELS[M_COUNT] = {
 // Small helper functions
 static inline int wrap(int v, int n) { return ((v % n) + n) % n; }
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
+static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || s->mode == MODE_ALIGN || s->mode == MODE_3D;}
 
 // A11 fuckery, as it turns out, A11 doesn't have a divide instruction
 // I thought I was tripping but no, A11 on 3DS is ArmV6 and a HW divide wasn't introduced until ArmV7

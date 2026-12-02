@@ -298,7 +298,7 @@ static void photoWorker(void *arg)
     u64 t0 = svcGetSystemTick();
     j->savedBytes = 0;
     progPart = 1;
-    progParts = (!j->rgb && j->mode == MODE_ALIGN) ? 2 : 1;
+    progParts = (!j->rgb && (j->mode == MODE_ALIGN || j->mode == MODE_FB)) ? 2 : 1;
     progPhase = PROG_PREP; progPct = 0; progBytes = 0;
 
 
@@ -319,14 +319,15 @@ static void photoWorker(void *arg)
         snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
         ok = writeImage(j, path, j->outW, j->h, rgb);
         free(rgb);
-    } else if (j->mode == MODE_ALIGN) {
+    } else if (j->mode == MODE_ALIGN || j->mode == MODE_FB) {
+        bool fb = j->mode == MODE_FB;
         rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, "%s%04d_L.%s", pre, j->num, ext);
+        snprintf(path, sizeof path, "%s%04d%s.%s", pre, j->num, fb ? "_B" : "_L", ext);
         ok = writeImage(j, path, j->w, j->h, rgb);
         free(rgb);
         progPart = 2; progPhase = PROG_PREP; progPct = 0;
         rgb = to888(j->right, j->w, j->h);
-        snprintf(path, sizeof path, "%s%04d_R.%s", pre, j->num, ext);
+        snprintf(path, sizeof path, "%s%04d%s.%s", pre, j->num, fb ? "_F" : "_R", ext);
         ok = writeImage(j, path, j->w, j->h, rgb) && ok;
         free(rgb);
     } else {
@@ -398,7 +399,7 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     }
 
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
-    progPart = 1; progParts = job.mode == MODE_ALIGN ? 2 : 1;
+    progPart = 1; progParts = (job.mode == MODE_ALIGN || job.mode == MODE_FB) ? 2 : 1;
     progPhase = PROG_PREP; progPct = 0; progBytes = 0;
     saveSeq++;
     photoState = 1;

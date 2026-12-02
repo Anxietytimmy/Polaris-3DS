@@ -333,10 +333,36 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
  
     // Set camera indicator when both cameras are set.
     float px = renderIsWide() ? 2.0f : 1.0f;
+
+    // Front + Back camera mode
+    // The image from the front camera gets an inset into the bottom right corner of the frame with the outer as the background
+     if (eye < 0 && s->mode == MODE_FB) {
+        float iw = view.dispW * 0.32f;
+        // Correct for 800px
+        float ih = (iw / px) * view.camH / view.camW;     
+        if (ih > view.dispH * 0.45f) { ih = view.dispH * 0.45f; iw = ih * view.camW / view.camH * px; }
+        float ix = view.originX + view.dispW - iw - 6.0f * px;
+        float iy = view.originY + view.dispH - ih - 6.0f;
+        quad(ix - 1.5f * px, iy - 1.5f, iw + 3.0f * px, ih + 3.0f, 0xFFFFFF);   
+        useTexture(true);
+        C3D_TexBind(0, &tex[texSet][1]);
+        float u1 = view.camW / TEX_W, v1 = texV(view.camH);
+        C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+        vtx(ix,      iy,      0.0f, 0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix,      iy + ih, 0.0f, v1,   0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy,      u1,   0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy + ih, u1,   v1,   0xFFFFFF, 1.0f);
+        C3D_ImmDrawEnd();
+        useTexture(false);
+     }
+
+
     for (int k = 0; k < NUM_CAMS; k++) {
-        bool lit = isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
+        bool lit = s->mode == MODE_FB ? (CAMS[k].select == SELECT_IN1 || CAMS[k].select == SELECT_OUT2)
+        : isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
         u32 c = lit ? CAMS[k].color : 0x283228;
         quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
+
     }
 }
 
