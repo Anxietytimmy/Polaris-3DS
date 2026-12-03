@@ -209,7 +209,8 @@ static inline int avg12(u32 sum, int c)
 
 // Build black levels and gain
 // What do you mean a night mode should in fact, boost brightness
-static float buildBoostLut(u8 *lut, size_t n, int frames)
+// output 8bit data + 8 fraction bits, so the last step can be dithered 
+static float buildBoostLut(u16 *lut, size_t n, int frames)
 {
     // Histogram of the brightest channel of each pixel
     static u32 hist[LUT_N];
@@ -251,32 +252,47 @@ static float buildBoostLut(u8 *lut, size_t n, int frames)
         float x = toLinear(v * toUnit) - blackLin;
         if (x < 0.0f) x = 0.0f;
         float y = fromLinear(shoulder(x * gain));
-        lut[v] = (u8)(y * 255.0f + 0.5f);
+        if (y > 1.0f) y = 1.0f;
+        lut[v] = (u16)(y * 255.0f * 256.0f + 0.5f);
     }
     return gain;
 }
 
+
 // Row colors
-typedef struct { u8 *rgb; const u8 *lut; u16 *raw; } FinishJob;
+typedef struct { u8 *rgb; const u16 *lut; u16 *raw; } FinishJob;
+
+static const u8 DITHER4[4][4] = {
+    { 8, 136, 40, 168 }, { 200, 72, 232, 104 },
+    { 56, 184, 24, 152 }, { 248, 120, 216, 88 },
+};
+
 static void finishRows(int start, int end, int slot, void *arg)
 {
     const FinishJob *f = (const FinishJob *)arg;
     u8 *rgb = f->rgb;
-    const u8 *lut = f->lut;
-    for (size_t i = (size_t)start * sW; i < (size_t)end * sW; i++) {
-        int c = accN[i];
-        if (c == 0) {
-            rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0;
-            if (f->raw) f->raw[i * 3] = f->raw[i * 3 + 1] = f->raw[i * 3 + 2] = 0;
-            continue;
-        }
-        int r = avg12(ACC_R(i), c), g = avg12(accG[i], c), b = avg12(ACC_B(i), c);
-        rgb[i * 3 + 0] = lut[r];
-        rgb[i * 3 + 1] = lut[g];
-        rgb[i * 3 + 2] = lut[b];
-        // keep 12bit data in RAW
-        if (f->raw) { f->raw[i * 3 + 0] = (u16)r; f->raw[i * 3 + 1] = (u16)g; f->raw[i * 3 + 2] = (u16)b; }
+    const u16 *lut = f->lut;
+    for (int y = start; y < end; y++) {
+        const u8 *th = DITHER4[y & 3];
+    
+        for (int x = 0; x < sW; x++) {
+            size_t i = (size_t)y * sW + x;
+            int c = accN[i];
+            if (c == 0) {
+                rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0;
+                if (f->raw) f->raw[i * 3] = f->raw[i * 3 + 1] = f->raw[i * 3 + 2] = 0;
+                continue;
+            }
+            int r = avg12(ACC_R(i), c), g = avg12(accG[i], c), b = avg12(ACC_B(i), c);
+            u32 t = th[x & 3];
+            rgb[i * 3 + 0] = (u8)((lut[r] + t) >> 8);
+            rgb[i * 3 + 1] = (u8)((lut[g] + t) >> 8);
+            rgb[i * 3 + 2] = (u8)((lut[b] + t) >> 8);
 
+            // keep 12bit data in RAW
+            if (f->raw) { f->raw[i * 3 + 0] = (u16)r; f->raw[i * 3 + 1] = (u16)g; f->raw[i * 3 + 2] = (u16)b; }
+
+        }
     }
 }
 
@@ -293,9 +309,9 @@ u8 *stackFinish(int *w, int *h, bool boost, float *gainOut, u16 **rawOut)
     for (int c = 1; c < 256; c++) 
     recipN[c] = recip31((u32)c);
     if (rgb) {
-        static u8 lut[LUT_N];
+        static u16 lut[LUT_N];
         if (boost) gain = buildBoostLut(lut, n, added);
-        else for (int v = 0; v < LUT_N; v++) lut[v] = (u8)((v + 8) / 16);   // plain average
+        else for (int v = 0; v < LUT_N; v++) lut[v] = (u16)(v * 16 < 65280 ? v * 16 : 65280);   // plain average
         FinishJob f = { rgb, lut, raw };
         parallelFor(sH, 16, finishRows, &f);
         *w = sW;
