@@ -41,6 +41,7 @@ typedef struct {
     bool rawSaved;
     u16 *raw12;
     float rawEv;
+    bool fbSide;
 } PhotoJob;
 
 static PhotoJob job;
@@ -293,6 +294,37 @@ static u8 *stitch(const PhotoJob *j)
     return rgb;
 }
 
+static int fbGap(int w ) 
+{
+    return (w * 4 + 99) / 198;
+}
+
+// its funny
+// For all the progress I've made it feels like theres parts stuck
+// I don't know what i'll do tomorrow
+static u8 *sideBySideFB(const PhotoJob *j, int *outW)
+{
+    int w = j->w, h = j->h, gap = fbGap(w), ow = 2 * w + gap;
+    u8 *rgb = calloc((size_t)ow * h * 3, 1);   // calloc: the gap is black
+    if (!rgb) return NULL;
+    for (int y = 0; y < h; y++) {
+        progPct = y * 100 / h;
+        for (int side = 0; side < 2; side++) {
+            const u16 *src = (side ? j->right : j->left) + (size_t)y * w;
+            u8 *o = rgb + ((size_t)y * ow + (side ? w + gap : 0)) * 3;
+            for (int x = 0; x < w; x++) {
+                u16 p = src[x];
+                u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+                o[x * 3 + 0] = (r << 3) | (r >> 2);
+                o[x * 3 + 1] = (g << 2) | (g >> 4);
+                o[x * 3 + 2] = (b << 3) | (b >> 2);
+            }
+        }
+    }
+    *outW = ow;
+    return rgb;
+}
+
 
 // Between anyone who reads this dumpster fire and me for a sec
 // Theres plenty of times where I wanted to give up, and I don't mean just now.
@@ -461,7 +493,7 @@ static void photoWorker(void *arg)
     j->savedBytes = 0;
     memset((void *)saveT, 0, sizeof saveT);
     progPart = 1;
-    progParts = (!j->rgb && (j->mode == MODE_ALIGN || j->mode == MODE_FB)) ? 2 : 1;
+    progParts = (!j->rgb && (j->mode == MODE_ALIGN || (j->mode == MODE_FB && !j->fbSide))) ? 2 : 1;
     progPhase = PROG_PREP; progPct = 0; progBytes = 0;
 
 
@@ -483,6 +515,12 @@ static void photoWorker(void *arg)
         rgb = stitch(j);
         snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
         ok = writeImage(j, path, j->outW, j->h, rgb);
+        free(rgb);
+    } else if (j->mode == MODE_FB && j->fbSide && j->right) {
+        int ow = 0;
+        rgb = sideBySideFB(j, &ow);
+        snprintf(path, sizeof path, "%s%04d_FB.%s", pre, j->num, ext);
+        ok = writeImage(j, path, ow, j->h, rgb);
         free(rgb);
     } else if (j->mode == MODE_ALIGN || j->mode == MODE_FB) {
         bool fb = j->mode == MODE_FB;
@@ -544,6 +582,7 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
 
     size_t bytes = (size_t)w * h * 2;
     job.mode = s->mode; job.w = w; job.h = h; job.png = s->png;
+    job.fbSide = s->fbSide;
     job.xf = *xf; job.outW = outW; job.outX0 = outX0; job.feather = 24.0f * w / 640.0f;
     job.left  = malloc(bytes);
     job.right = right ? malloc(bytes) : NULL;
@@ -570,7 +609,7 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     }
 
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
-    progPart = 1; progParts = (job.mode == MODE_ALIGN || job.mode == MODE_FB) ? 2 : 1;
+    progPart = 1; progParts = (job.mode == MODE_ALIGN || (job.mode == MODE_FB && !job.fbSide)) ? 2 : 1;
     progPhase = PROG_PREP; progPct = 0; progBytes = 0;
     saveSeq++;
     photoState = 1;
@@ -657,6 +696,7 @@ void startPhotoRGB(const Settings *s, u8 *rgb, u16 *raw12, int w, int h, float r
     if (photoState == 1) { free(rgb);  free(raw12); return; }   
     waitPhotoThread();
     job.mode = MODE_SINGLE; job.w = w; job.h = h; job.png = s->png;
+    job.fbSide = false;
     job.left = job.right = NULL;
     job.rgb = rgb;
     job.ram = s->saveRam == SAVE_RAM;
