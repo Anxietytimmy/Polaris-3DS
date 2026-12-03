@@ -13,11 +13,13 @@
 #include "gallery.h"
 #include "ramstore.h"
 #include "framerec.h"
+#include "gifsave.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_NO_THREAD_LOCALS
+#define STBI_ONLY_GIF
 #include "stb_image.h"
 
 #define MAX_PHOTOS 1000
@@ -29,23 +31,182 @@ static int galOrigW = 0, galOrigH = 0, galShrink = 1;
 static long galBytes = 0;
 static char galErr[40] = "";
 static bool galStereo = false;
+static bool galGif = false;
 
 // Get filename
 static bool isImageName(const char *n)
 {
     const char *dot = strrchr(n, '.');
-    return dot && (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".png"));
+    return dot && (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".png") || !strcasecmp(dot, ".gif"));
 }
 
+static bool isGifName(const char *n)
+{
+    const char *dot = strrchr(n, '.');
+    return dot && !strcasecmp(dot, ".gif");
+}
 
 static int cmpName(const void *a, const void *b)
 {
     return strcmp(*(char * const *)a, *(char * const *)b);
 }
 
+
+// Gif playback
+typedef struct { u16 *pic[2]; int delay; volatile bool ready; } AnimSlot;
+static struct {
+    FILE *f;
+    char *vbuf;
+    stbi__context ctx;
+    stbi__gif *g;
+    int w, h;              // GIF size
+    int ow, oh, shrink;    // size, per eye
+    bool stereo;
+    int frames;            // frames decoded 
+    AnimSlot slot[2];
+    int show;              // slot shown next
+    u64 due;               
+    Thread thread;
+    volatile bool stop;
+    bool playing;
+} anim;
+
+static void animClose(void)
+{
+    if (anim.thread) {
+        anim.stop = true;
+        threadJoin(anim.thread, U64_MAX);
+        threadFree(anim.thread);
+    }
+    if (anim.g) { STBI_FREE(anim.g->out); STBI_FREE(anim.g); }
+    if (anim.f) fclose(anim.f);
+    free(anim.vbuf);
+    for (int s = 0; s < 2; s++) { free(anim.slot[s].pic[0]); free(anim.slot[s].pic[1]); }
+    memset(&anim, 0, sizeof anim);
+}
+
+
+static int animDecode(void)
+{
+    int comp;
+    stbi_uc *p = stbi__gif_load_next(&anim.ctx, anim.g, &comp, 4, NULL);
+    if (p == (stbi_uc *)&anim.ctx) {
+        if (anim.frames <= 1) return -1;
+        if (fseek(anim.f, 0, SEEK_SET) != 0) return 0;
+        STBI_FREE(anim.g->out);
+        memset(anim.g, 0, sizeof *anim.g);
+        stbi__start_file(&anim.ctx, anim.f);
+        anim.frames = 0;
+        p = stbi__gif_load_next(&anim.ctx, anim.g, &comp, 4, NULL);
+        if (p == (stbi_uc *)&anim.ctx) return -1;
+    }
+    if (!p) return 0;
+    anim.frames++;
+    return 1;
+}
+
+// RGBA frame
+static void animConvert(u16 *dst, int x0)
+{
+    const u8 *out = anim.g->out;
+    int f = anim.shrink, W = anim.w;
+    u32 m = recip31((u32)(f * f));
+    for (int y = 0; y < anim.oh; y++)
+        for (int x = 0; x < anim.ow; x++) {
+            u32 r = 0, g = 0, b = 0;
+            for (int j = 0; j < f; j++) {
+                const u8 *src = out + ((size_t)(y * f + j) * W + x0 + x * f) * 4;
+                for (int i = 0; i < f; i++) { r += src[0]; g += src[1]; b += src[2]; src += 4; }
+            }
+            if (f > 1) { r = mulDiv(r, m); g = mulDiv(g, m); b = mulDiv(b, m); }
+            dst[y * anim.ow + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+}
+
+static int animDelay(void) { return anim.g->delay >= 20 ? anim.g->delay : 100; }   
+
+static void animThreadFn(void *arg)
+{
+    (void)arg;
+    int k = 0;
+    while (!anim.stop) {
+        AnimSlot *sl = &anim.slot[k];
+        if (sl->ready) { svcSleepThread(2000000LL); continue; }  
+        if (animDecode() <= 0) break;
+        animConvert(sl->pic[0], 0);
+        if (anim.stereo) animConvert(sl->pic[1], anim.w / 2);
+        sl->delay = animDelay();
+        __sync_synchronize();    
+        sl->ready = true;
+        k ^= 1;
+    }
+}
+
+// Open gif and show the first frame
+static bool animOpen(const char *path, bool stereo, bool play)
+{
+    animClose();
+    anim.f = fopen(path, "rb");
+    if (!anim.f) return false;
+    anim.vbuf = malloc(64 * 1024);
+    if (anim.vbuf) setvbuf(anim.f, anim.vbuf, _IOFBF, 64 * 1024);
+    anim.g = (stbi__gif *)STBI_MALLOC(sizeof(stbi__gif));
+    if (!anim.g) return false;
+    memset(anim.g, 0, sizeof *anim.g);
+    stbi__start_file(&anim.ctx, anim.f);
+    if (animDecode() != 1) return false;
+
+    anim.w = anim.g->w; anim.h = anim.g->h;
+    anim.stereo = stereo && anim.w >= 2;
+    int ew = anim.stereo ? anim.w / 2 : anim.w, f = 1;
+    while ((ew / f) > TEX_W || (anim.h / f) > TEX_H) f++;
+    anim.shrink = f; anim.ow = ew / f; anim.oh = anim.h / f;
+    size_t bytes = (size_t)anim.ow * anim.oh * 2;
+    for (int s = 0; s < 2; s++)
+        for (int e = 0; e < (anim.stereo ? 2 : 1); e++)
+            if (!(anim.slot[s].pic[e] = malloc(bytes))) return false;
+
+    // Display 1st frame
+    AnimSlot *sl = &anim.slot[0];
+    animConvert(sl->pic[0], 0);
+    if (anim.stereo) { animConvert(sl->pic[1], anim.w / 2); renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1); }
+    renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
+    anim.due = osGetTime() + (u64)animDelay();
+    if (!play) return true;
+
+    // Decode next frames
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (prio < 0x3F) prio++;
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    if (n3ds) anim.thread = threadCreate(animThreadFn, NULL, 64 * 1024, prio, 2, false);
+    if (!anim.thread) anim.thread = threadCreate(animThreadFn, NULL, 64 * 1024, prio, -2, false);
+    anim.playing = anim.thread != NULL;
+    return true;
+}
+
+void galleryTick(void)
+{
+    if (!anim.playing) return;
+    AnimSlot *sl = &anim.slot[anim.show];
+    if (!sl->ready) return;
+    u64 now = osGetTime();
+    if (now < anim.due) return;
+    __sync_synchronize();
+    if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
+    renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
+    anim.due = (now - anim.due > 100 ? now : anim.due) + (u64)sl->delay;
+    sl->ready = false;
+    anim.show ^= 1;
+}
+
+void galleryClose(void) { animClose(); }
+
 // Free slots
 void galleryFree(void)
 {
+    animClose();
     for (int i = 0; i < galCount; i++) free(galFiles[i]);
     free(galFiles);
     galFiles = NULL;
@@ -134,6 +295,7 @@ void galleryInfoText(char *out, size_t n)
             if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
             else ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
+            if (galGif) ADD("%s\n", anim.playing ? "GIF" : "GIF (paused while a GIF saves)");
             if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\nA: save as animated GIF\n", recCount());
 
         }
@@ -144,9 +306,11 @@ void galleryInfoText(char *out, size_t n)
 
 static void galleryLoad(int idx)
 {
+    animClose();
     galErr[0] = '\0';
     vImgW = vImgH = 0;
     galStereo = false;
+    galGif = false;
     if (galCount == 0) return;
     int w, h, comp;
     u8 *rgb;
@@ -164,6 +328,26 @@ static void galleryLoad(int idx)
         if (galStereo) { renderUploadPicture(R, su->w, su->h, 1); galOrigW = su->w * 2; }
         renderUploadPicture(L, su->w, su->h, 0);
         vImgW = su->w; vImgH = su->h;
+        return;
+    }
+    if (isGifName(galFiles[idx])) {
+        char path[96];
+        snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
+        struct stat st;
+        galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
+        bool stereo = strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d");
+        // Saving a GIF needs the free RAM, so only show the first frame meanwhile
+        if (!animOpen(path, stereo, !gifBusy())) {
+            animClose();
+            const char *why = stbi_failure_reason();
+            snprintf(galErr, sizeof galErr, "Can't open: %.26s", why ? why : "file");
+            return;
+        }
+        galGif = true;
+        galOrigW = anim.w; galOrigH = anim.h;
+        galStereo = anim.stereo;
+        galShrink = anim.shrink;
+        vImgW = anim.ow; vImgH = anim.oh;
         return;
     }
     if (isRam(galFiles[idx])) {

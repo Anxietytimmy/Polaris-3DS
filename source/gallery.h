@@ -10,5 +10,7 @@ bool galleryPictureSize(int *w, int *h);
 bool galleryIsStereo(void);
 bool galleryOnRecording(void);
 void galleryFree(void);
+void galleryTick(void);
+void galleryClose(void);
 
 #endif

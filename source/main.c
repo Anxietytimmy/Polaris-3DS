@@ -568,6 +568,7 @@ int main(void)
                 if (recSaveNext >= 0) snprintf(recSaveMsg, sizeof recSaveMsg, "Saving stopped at %d / %d", recSaveNext, recCount());
                 recSaveNext = -1;
                 gifCancel();
+                galleryClose();
                 // Restart cameras
                 galPending = 0;
                 renderSetStereo(s.mode == MODE_3D, s.wide);
@@ -609,6 +610,7 @@ int main(void)
                 refreshGalleryText();
             }
 
+            galleryTick();
             renderSetStereo(galleryIsStereo(), s.wide);
             renderBeginFrame();
             int gw = 0, gh = 0;
