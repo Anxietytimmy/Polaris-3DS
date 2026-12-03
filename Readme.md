@@ -11,7 +11,8 @@
 - Use data from both outer cameras to extend the field of view in Dual mode.
 - Extension depends on distance to subject and 3DS model.
 - Take pictures from both an outer and the inner camera simultaniously.
-- Save images as either JPG or PNG.
+- Save images as JPG, PNG or RAW (.DNG).
+- Apply various effects to images, simple ones like color filters to denoising and dithering effects
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
 
@@ -72,6 +73,12 @@
 ### Photo format
 - Sets JPG or PNG as the format of choice for saved images
 
+### Save RAW
+- Toggle saving a .DNG file
+- The 3DS camera doesn't actually support sending raw camera data, so what is written is the RGB565 data recieved.
+- .DNG files are saved alongside the chosen format
+- Not used in RAM as files saved there are already RAW
+
 ### Save to
 - Sets save location, either the SD card or RAM
 - RAM has 16MB for saving images, only really inteded for testing.
@@ -82,7 +89,24 @@
 ### Shutter sound
 - Sets if the shutter sound is active or not
 
-## Dual/#D settings
+### Clear RAM
+- Pressing this resets all images stored in RAM, useful after frames have been written.
+
+## Post Process filter settings
+### Color
+- Simple color filter
+- Options are B/W, Sepia, Warm, Cool, Cyanotype, and Puke Geen
+
+### Denoise/Sharpen
+- Post process denoising/sharpening step, with low, medium and high settings.
+
+### Contrast/Saturation
+- Post process Saturation/Contrast adjustment setting, from -3 to +3.
+
+### Dither
+- Simple dithering effect, between 1/2 bit dithering with or without bayer.
+
+## Dual/3D settings
 ### Distance
 - Sets the distance value used for automatic alignment
 - Pressing A sets this to automatic.
