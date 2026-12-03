@@ -306,6 +306,30 @@ static void useTexture(bool textured)
 
 }
 
+// Whole camera frame into a display rectangle 
+static void texRect(int eye, float x, float y, float w, float h)
+{
+    C3D_TexBind(0, &tex[texSet][eye]);
+    float u1 = view.camW / TEX_W, v1 = texV(view.camH);
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
+    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+// Cam indicators
+static void drawIndicators(const Settings *s, float px)
+{
+    for (int k = 0; k < NUM_CAMS; k++) {
+        bool lit = s->mode == MODE_FB ? (CAMS[k].select == SELECT_IN1 || CAMS[k].select == SELECT_OUT2)
+        : isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
+        u32 c = lit ? CAMS[k].color : 0x283228;
+        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
+    }
+}
+
 
 //The Word that describes this is redacted
 static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
@@ -315,6 +339,23 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
     livePost = s->post;
+
+    // Front + Back cameras, either display in side by side or a smaller area.
+    if (eye < 0 && s->mode == MODE_FB && s->fbSide) {
+        float px = renderIsWide() ? 2.0f : 1.0f;
+        const float gap = 4.0f;
+        float pw = (400.0f - gap) * 0.5f;
+        float ph = pw * view.camH / view.camW;
+        if (ph > TOP_H) { ph = TOP_H; pw = ph * view.camW / view.camH; }
+        float x0 = (400.0f - 2.0f * pw - gap) * 0.5f, y0 = (TOP_H - ph) * 0.5f;
+        useTexture(true);
+        texRect(0, x0 * px, y0, pw * px, ph);
+        texRect(1, (x0 + pw + gap) * px, y0, pw * px, ph);
+        useTexture(false);
+        drawIndicators(s, px);
+        return;
+    }
+
  
     useTexture(true);
     

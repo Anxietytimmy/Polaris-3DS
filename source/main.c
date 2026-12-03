@@ -286,6 +286,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
         break;
     case M_PDITHER: snprintf(out, n, "%s", DITHER_NAMES[s->post.dither]); break;
     case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
+    case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Inset"); break;
 
     }
 }
@@ -370,10 +371,10 @@ static bool changeSetting(Settings *s, int item, int dir)
                   if (s->fineX < -100) s->fineX = -100;
                   if (s->fineX >  100) s->fineX =  100;
                   computeLayout(s); return false;
-    case M_CAL:   s->calMode = wrap(s->calMode + dir, 3); computeLayout(s); return false;
-    case M_SWAP:  s->swapLR = !s->swapLR; return false;
-    case M_FMT:   s->png = !s->png; return false;
-    case M_SHUTTER:   s->shutter = !s->shutter; return false;
+    case M_CAL: s->calMode = wrap(s->calMode + dir, 3); computeLayout(s); return false;
+    case M_SWAP: s->swapLR = !s->swapLR; return false;
+    case M_FMT: s->png = !s->png; return false;
+    case M_SHUTTER: s->shutter = !s->shutter; return false;
     case M_SHOTALIGN: s->alignOnShot = !s->alignOnShot; return false;
     case M_STACK: s->stack = wrap(s->stack + dir, NUM_STACKS); return false;
     case M_LIVEALIGN: if (!liveAlignAvailable()) return false;
@@ -388,9 +389,9 @@ static bool changeSetting(Settings *s, int item, int dir)
         snprintf(alignMsg, sizeof alignMsg, " RAM cleared");
         return false;
 
-    case M_PCOLOR:   s->post.color = (u8)wrap(s->post.color + dir, NUM_COLORS); return false;
+    case M_PCOLOR: s->post.color = (u8)wrap(s->post.color + dir, NUM_COLORS); return false;
     case M_PDENOISE: s->post.denoise = (u8)wrap(s->post.denoise + dir, 4); return false;
-    case M_PSHARP:   s->post.sharpen = (u8)wrap(s->post.sharpen + dir, 4); return false;
+    case M_PSHARP: s->post.sharpen = (u8)wrap(s->post.sharpen + dir, 4); return false;
     case M_PCONTRAST:
         s->post.contrast += dir;
         if (s->post.contrast < -3) s->post.contrast = -3;
@@ -401,16 +402,17 @@ static bool changeSetting(Settings *s, int item, int dir)
         if (s->post.sat < -3) s->post.sat = -3;
         if (s->post.sat >  3) s->post.sat =  3;
         return false;
-    case M_PDITHER:  s->post.dither = (u8)wrap(s->post.dither + dir, NUM_DITHERS); return false;
-    case M_RAW:      s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
+    case M_PDITHER: s->post.dither = (u8)wrap(s->post.dither + dir, NUM_DITHERS); return false;
+    case M_RAW: s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
+    case M_FBVIEW : s->fbSide = !s->fbSide; return false;
 
 
-    case M_AE:    s->autoExp = !s->autoExp; break;
-    case M_EXP:   s->exposure += dir;
+    case M_AE: s->autoExp = !s->autoExp; break;
+    case M_EXP: s->exposure += dir;
                   if (s->exposure < -5) s->exposure = -5;
                   if (s->exposure >  5) s->exposure =  5;
                   break;
-    case M_WB:    s->wb = wrap(s->wb + dir, NUM_WBS); break;
+    case M_WB: s->wb = wrap(s->wb + dir, NUM_WBS); break;
     case M_NOISE: s->noise = !s->noise; break;
     }
     applyImageSettings(s);
