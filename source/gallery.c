@@ -134,7 +134,7 @@ void galleryInfoText(char *out, size_t n)
             if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
             else ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
-            if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\n", recCount());
+            if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\nA: save as animated GIF\n", recCount());
 
         }
     }

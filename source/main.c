@@ -25,6 +25,7 @@
 #include "ramstore.h"
 #include "framerec.h"
 #include "led.h"
+#include "gifsave.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -212,14 +213,18 @@ static int galPending = 0;
 static int recSaveNext = -1;
 static int recSaveFailed = 0;
 static char recSaveMsg[48] = "";
+static int gifKeyShown = -1;
 
 static void refreshGalleryText(void)
 {
     char info[400];
     galleryInfoText(info, sizeof info);
     size_t len = strlen(info);
-    if (recSaveNext >= 0) snprintf(info + len, sizeof info - len, "Saving to SD %d / %d...\n", recSaveNext, recCount());
-    else if (recSaveMsg[0]) snprintf(info + len, sizeof info - len, "%s\n", recSaveMsg);
+    if (recSaveNext >= 0) len += snprintf(info + len, sizeof info - len, "Saving to SD %d / %d...\n", recSaveNext, recCount());
+    else if (recSaveMsg[0]) len += snprintf(info + len, sizeof info - len, "%s\n", recSaveMsg);
+    char gifMsg[64];
+    gifStatusText(gifMsg, sizeof gifMsg);
+    if (gifMsg[0]  && len < sizeof info) snprintf(info + len, sizeof info - len, "%s\n", gifMsg);
     uiSetGallery(info);
 }
 
@@ -287,6 +292,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_PDITHER: snprintf(out, n, "%s", DITHER_NAMES[s->post.dither]); break;
     case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
     case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Inset"); break;
+    case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
 
     }
 }
@@ -405,6 +411,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_PDITHER: s->post.dither = (u8)wrap(s->post.dither + dir, NUM_DITHERS); return false;
     case M_RAW: s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
     case M_FBVIEW : s->fbSide = !s->fbSide; return false;
+    case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
 
 
     case M_AE: s->autoExp = !s->autoExp; break;
@@ -522,6 +529,7 @@ int main(void)
     int frames = 0;
     u64 lastFrameMs = osGetTime();
     bool wasSaving = false;
+    bool wasGif = false;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
@@ -538,9 +546,10 @@ int main(void)
 
         // Notification LED
         {
-            bool saving = photoBusy() || recSaveNext >= 0;
-            if (wasSaving && !saving) ledEvent(photoLastFailed() ? LEDEV_FAILED : LEDEV_SAVED);
+            bool saving = photoBusy() || recSaveNext >= 0 || gifBusy();
+            if (wasSaving && !saving) ledEvent((wasGif ? gifLastFailed() : photoLastFailed()) ? LEDEV_FAILED : LEDEV_SAVED);
             wasSaving = saving;
+            wasGif = gifBusy();
             ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
         }
         if ((kDown & KEY_B) || ua.kind == UI_GALLERY) {
@@ -558,6 +567,7 @@ int main(void)
             } else {
                 if (recSaveNext >= 0) snprintf(recSaveMsg, sizeof recSaveMsg, "Saving stopped at %d / %d", recSaveNext, recCount());
                 recSaveNext = -1;
+                gifCancel();
                 // Restart cameras
                 galPending = 0;
                 renderSetStereo(s.mode == MODE_3D, s.wide);
@@ -571,8 +581,14 @@ int main(void)
             if ((kDown & (KEY_RIGHT | KEY_R)) || ua.kind == UI_GAL_NEXT) step = +1;
             if ((kDown & (KEY_LEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
             if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
-            if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1);   
-            if ((kDown & KEY_Y) && galleryOnRecording() && recSaveNext < 0 && recCount() > 0) {
+            if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
+            if ((kDown & KEY_A) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
+                gifStart(&s);
+                refreshGalleryText();
+            }
+            // Update the GIF progress line when it changes
+            if (gifProgressKey() != gifKeyShown) { gifKeyShown = gifProgressKey(); refreshGalleryText(); }  
+            if ((kDown & KEY_Y) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
                 recSaveNext = 0;
                 recSaveFailed = 0;
                 recSaveMsg[0] = '\0';
@@ -844,6 +860,7 @@ int main(void)
     stackAbort();
     waitPhotoThread();
     liveAlignExit();
+    gifCancel();
     galleryFree();
     ramStoreClear();
     recClear();

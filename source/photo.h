@@ -29,4 +29,13 @@ void photoPrepareRaw(bool on);
 // time spend allocating/writing 
 const char *photoTimingText(void);
 
+// Saving frames from ram as gifs.
+// Compose parts when a photo would be 2 seperate files
+int photoComposeParts(int mode, bool fbSide, bool hasRight);
+u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,
+                 const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix);
+// Next free POL_ number
+int photoTakeNumber(void);
+
+
 #endif

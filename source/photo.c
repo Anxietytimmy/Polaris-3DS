@@ -628,6 +628,7 @@ void startPhotoFrames(const Settings *s, const u16 *left, const u16 *right, int 
     startPhotoFrom(s, left, right, w, h, xf, outX0, outW, false);
 }
 
+// and we go to the farthest reaches
 bool photoLastFailed(void) { return photoState == 3; }
 
 
@@ -716,4 +717,40 @@ void startPhotoRGB(const Settings *s, u8 *rgb, u16 *raw12, int w, int h, float r
     photoState = 1;
     launchWorker();
 
+}
+
+int photoTakeNumber(void) { return takePhotoNumber(); }
+
+int photoComposeParts(int mode, bool fbSide, bool hasRight)
+{
+    return hasRight && (mode == MODE_ALIGN || (mode == MODE_FB && !fbSide)) ? 2 : 1;
+}
+
+u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,
+                 const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix)
+{
+    PhotoJob j;
+    memset(&j, 0, sizeof j);
+    j.mode = mode; j.w = w; j.h = h; j.fbSide = fbSide;
+    j.left = (u16 *)left; j.right = (u16 *)right;
+    j.xf = *xf; j.outX0 = outX0; j.outW = outW; j.feather = 24.0f * w / 640.0f;
+    *picW = w; *picH = h; *suffix = "";
+    if (mode == MODE_3D && right) {
+        *picW = 2 * (outW - outX0); *suffix = "_3D";
+        return sideBySide(&j);
+    }
+    if (mode == MODE_DUAL && right) {
+        *picW = outW;
+        return stitch(&j);
+    }
+    if (mode == MODE_FB && fbSide && right) {
+        *suffix = "_FB";
+        return sideBySideFB(&j, picW);
+    }
+    if ((mode == MODE_ALIGN || mode == MODE_FB) && right) {
+        bool fb = mode == MODE_FB;
+        *suffix = part ? (fb ? "_F" : "_R") : (fb ? "_B" : "_L");
+        return to888(part ? right : left, w, h);
+    }
+    return to888(left, w, h);
 }

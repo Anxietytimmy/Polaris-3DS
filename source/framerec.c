@@ -13,6 +13,7 @@ static int count = 0;
 static bool active = false;
 static RecSetup su;
 static u64 tFirst = 0, tLast = 0;
+static u32 tms[REC_MAX_FRAMES];
 static char why[40] = "";
 
 static void *reserve = NULL;
@@ -94,6 +95,7 @@ bool recAdd(const u16 *left, const u16 *right)
     frames[count++] = f;
     tLast = osGetTime();
     if (count == 1) tFirst = tLast;
+    tms[count - 1] = (u32)(tLast - tFirst);
     return true;
 }
 
@@ -102,6 +104,7 @@ const RecSetup *recSetup(void) { return &su; }
 const u16 *recLeft(int i)  { return (i >= 0 && i < count) ? frames[i] : NULL; }
 const u16 *recRight(int i) { return (i >= 0 && i < count && su.both) ? frames[i] + (size_t)su.w * su.h : NULL; }
 size_t recBytes(void) { return (size_t)count * frameBytes(); }
+u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tms[i] : 0; }
 
 void recStatusText(char *out, size_t n)
 {

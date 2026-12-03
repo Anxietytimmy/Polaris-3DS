@@ -30,6 +30,7 @@ const RecSetup *recSetup(void);
 const u16 *recLeft(int i);
 const u16 *recRight(int i);
 size_t recBytes(void);
+u32 recTimeMs(int i);
 void recStatusText(char *out, size_t n);
 void recClear(void);
 
