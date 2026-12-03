@@ -140,5 +140,5 @@
 - Linear/Heap usage
 - Baseline values for pixel data
 
-
-
+### Notification LED
+- Flashing Blue indicates saving data, Red indicates RAM frames and orange indicates low light stacking.

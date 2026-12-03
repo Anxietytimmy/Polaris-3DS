@@ -402,7 +402,7 @@ static bool changeSetting(Settings *s, int item, int dir)
         if (s->post.sat >  3) s->post.sat =  3;
         return false;
     case M_PDITHER:  s->post.dither = (u8)wrap(s->post.dither + dir, NUM_DITHERS); return false;
-    case M_RAW:      s->raw = !s->raw; return false;
+    case M_RAW:      s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
 
 
     case M_AE:    s->autoExp = !s->autoExp; break;
@@ -775,11 +775,14 @@ int main(void)
                 int added = stackCount(), skippedN = stackSkipped();
                 int w, h;
                 float gain = 1.0f;
-                u8 *rgb = stackFinish(&w, &h, STACKS[s.stack].boost, &gain);
+                u16 *raw12 = NULL;
+                bool wantRaw = s.raw && s.saveRam != SAVE_RAM;
+                u8 *rgb = stackFinish(&w, &h, STACKS[s.stack].boost, &gain, wantRaw ? &raw12 : NULL);
                 stacking = false;
                 applyImageSettings(&s);   
                 if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
-                if (rgb) startPhotoRGB(&s, rgb, w, h);
+                if (rgb) startPhotoRGB(&s, rgb, raw12, w, h, gain);
+                else free(raw12);
                 snprintf(alignMsg, sizeof alignMsg, " Low light: %d stacked %d skip x%.1f", added, skippedN, gain);
             } else {
                 snprintf(alignMsg, sizeof alignMsg, " Stacking %d/%d (skipped %d)...", stackCount(), STACKS[s.stack].frames, stackSkipped());

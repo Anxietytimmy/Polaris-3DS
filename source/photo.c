@@ -12,6 +12,7 @@
 #include "ramstore.h"
 #include "rawdng.h"
 #include "postfx.h"
+#include <math.h>
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -38,6 +39,8 @@ typedef struct {
     PostOpts post;
     bool raw;
     bool rawSaved;
+    u16 *raw12;
+    float rawEv;
 } PhotoJob;
 
 static PhotoJob job;
@@ -74,6 +77,77 @@ static FILE *openSized(const char *path, size_t size, volatile SaveTimes *t)
     return f;
 
 }
+
+// Allocate a spare file at the max size for raw
+#define SPARE_PATH PHOTO_DIR "/POLARIS.SPR"
+#define SPARE_BYTES (2u << 20)
+
+enum { SPARE_NONE, SPARE_FILLING, SPARE_READY };
+static volatile int spareState = SPARE_NONE;
+static LightLock spareLock;
+
+static void spareFillFn(void *arg)
+{
+    (void)arg;
+    struct stat st;
+    bool ok = stat(SPARE_PATH, &st) == 0 && (u64)st.st_size >= SPARE_BYTES;   
+    if (!ok) {
+        mkdir(PHOTO_DIR, 0777);
+        FILE *f = fopen(SPARE_PATH, "wb");
+        if (f) {
+            ok = ftruncate(fileno(f), (off_t)SPARE_BYTES) == 0;
+            if (fclose(f) != 0) ok = false;
+        }
+        if (!ok) remove(SPARE_PATH);
+    }
+    spareState = ok ? SPARE_READY : SPARE_NONE;
+}
+
+// Make a spare file
+static void spareStart(void)
+{
+    LightLock_Lock(&spareLock);
+    bool go = spareState == SPARE_NONE;
+    if (go) spareState = SPARE_FILLING;
+    LightLock_Unlock(&spareLock);
+    if (!go) return;
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    prio = prio + 2 > 0x3F ? 0x3F : prio + 2;
+    // Ensure its detached so it doesn't hang the UI
+    if (!threadCreate(spareFillFn, NULL, 16 * 1024, prio, -2, true)) spareState = SPARE_NONE;
+}
+
+void photoPrepareRaw(bool on)
+{
+    if (on) spareStart();
+}
+
+// You wanted this, welcome to my world
+static bool spareTake(size_t bytes)
+{
+    LightLock_Lock(&spareLock);
+    bool ok = spareState == SPARE_READY && bytes <= SPARE_BYTES;
+    if (ok) spareState = SPARE_NONE;
+    LightLock_Unlock(&spareLock);
+    return ok;
+}
+
+// Open the spare.
+static FILE *openDng(const char *dp, size_t total, bool *fromSpare)
+{
+    *fromSpare = false;
+    if (spareTake(total)) {
+        u64 t0 = svcGetSystemTick();
+        // r+b keeps the space; wb would throw it away
+        FILE *f = rename(SPARE_PATH, dp) == 0 ? fopen(dp, "r+b") : NULL;
+        saveT[0].alloc += msSince(t0);
+        if (f) { *fromSpare = true; return f; }
+        remove(dp);
+    }
+    return openSized(dp, total, &saveT[0]);
+}
+
 
 static bool numbersScanned = false;
 
@@ -123,6 +197,7 @@ void photoInit(void)
     if (prio < 0x3F) prio++;
     scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prio, -2, false);
     if (!scanThread) scanPhotoNumbers();
+    LightLock_Init(&spareLock);
 }
 
 static int takePhotoNumber(void)
@@ -278,7 +353,7 @@ static void memWrite(void *ctx, void *data, int size)
 
 // When this world is no more
 // The moon is all well see
-static bool writeDng(const char *path, int w, int h, const u8 *rgb)
+static bool writeDng(const char *path, int w, int h, const u8 *rgb, const u16 *raw12, float ev)
 {
     char dp[64];
     snprintf(dp, sizeof dp, "%s", path);
@@ -287,22 +362,28 @@ static bool writeDng(const char *path, int w, int h, const u8 *rgb)
     strcpy(dot, ".dng");
 
     progPhase = PROG_RAW; progPct = 0;
+    int bits = raw12 ? 12 : 8;
     u8 *buf = malloc(DNG_CHUNK);
     if (!buf) return false;
-    u32 hdr = dngHeader(buf, w, h);
-    FILE *f = openSized(dp, hdr + (size_t)w * h * 6, &saveT[0]);
+    u32 hdr = dngHeader(buf, w, h, bits, ev);
+    u32 rowBytes = dngRowBytes(w, bits);
+    size_t total = hdr + (size_t)rowBytes * h;
+    bool fromSpare;
+    FILE *f = openDng(dp, total, &fromSpare);
     if (!f) { free(buf); return false; }
     u64 t0 = svcGetSystemTick();
     bool good = fwrite(buf, 1, hdr, f) == hdr;
-    int rowsPer = DNG_CHUNK / (w * 6);
+    int rowsPer = DNG_CHUNK / rowBytes;
     if (rowsPer < 1) rowsPer = 1;  
     for (int y = 0; good && y < h; y += rowsPer) {
         int y1 = y + rowsPer < h ? y + rowsPer : h;
-        dngRows(rgb, w, y, y1, (u16 *)buf);
-        size_t n = (size_t)(y1 - y) * w * 6;
-        if (fwrite(buf, 1, n, f) != n) good = false;
+        size_t n = (size_t)(y1 - y) * rowBytes;
+        const u8 *src = rgb + (size_t)y * rowBytes;
+        if (raw12) { dngPack12(raw12, w, y, y1, buf); src = buf; }
+        if (fwrite(src, 1, n, f) != n) good = false;
         progPct = y1 * 100 / h;
     }
+    if (good && fromSpare && fflush(f) == 0) good = ftruncate(fileno(f), (off_t)total) == 0;
     saveT[0].write += msSince(t0);
     t0 = svcGetSystemTick();
     if (fclose(f) != 0) good = false;
@@ -321,7 +402,7 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     if (!rgb) return false;
     // Raw writing first
     if (j->raw) {
-        if (!writeDng(path, w, h, rgb)) return false;
+        if (!writeDng(path, w, h, rgb, j->raw12, j->rawEv)) return false;
         j->rawSaved = true;
     }
     // Post process 
@@ -391,6 +472,8 @@ static void photoWorker(void *arg)
         ok = writeImage(j, path, j->w, j->h, j->rgb);
         free(j->rgb);
         j->rgb = NULL;
+        free(j->raw12);
+        j->raw12 = NULL;
     } else if (j->mode == MODE_3D) {
         rgb = sideBySide(j);
         snprintf(path, sizeof path, "%s%04d_3D.%s", pre, j->num, ext);
@@ -423,6 +506,8 @@ static void photoWorker(void *arg)
     j->left = j->right = NULL;
     j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
     photoState = ok ? 2 : 3;
+
+    if (j->raw) spareStart();
 
 }
 
@@ -476,6 +561,8 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     job.ram = s->saveRam == SAVE_RAM;
     job.post = s->post;
     job.raw = s->raw && !job.ram;
+    job.raw12 = NULL;
+    job.rawEv = 0.0f;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {
@@ -565,9 +652,9 @@ bool photoBusy(void)
 
 
 // Save already finished image
-void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
+void startPhotoRGB(const Settings *s, u8 *rgb, u16 *raw12, int w, int h, float rawGain)
 {
-    if (photoState == 1) { free(rgb); return; }   
+    if (photoState == 1) { free(rgb);  free(raw12); return; }   
     waitPhotoThread();
     job.mode = MODE_SINGLE; job.w = w; job.h = h; job.png = s->png;
     job.left = job.right = NULL;
@@ -575,6 +662,9 @@ void startPhotoRGB(const Settings *s, u8 *rgb, int w, int h)
     job.ram = s->saveRam == SAVE_RAM;
     job.post = s->post;
     job.raw = s->raw && !job.ram;
+    if (!job.raw) { free(raw12); raw12 = NULL; }
+    job.raw12 = raw12;
+    job.rawEv = rawGain > 1.0f ? log2f(rawGain) : 0.0f;
     if (job.ram) {
         job.num = nextRamNum++;
     } else {

@@ -5,12 +5,15 @@
 
 #include <3ds.h>
 
-#define DNG_HEADER_MAX 512
+#define DNG_HEADER_MAX 9216
 
 // Header before pixel data
-u32 dngHeader(u8 *out, int w, int h);
+u32 dngHeader(u8 *out, int w, int h, int bits, float baselineEv);
 
-// sRGB RGB888 -> L 16Bit RGB
-void dngRows(const u8 *rgb, int w, int y0, int y1, u16 *out);
+u32 dngRowBytes(int w, int bits);
+
+void dngPack12(const u16 *rgb12, int w, int y0, int y1, u8 *out);
+
+
 
 #endif

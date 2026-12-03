@@ -257,7 +257,7 @@ static float buildBoostLut(u8 *lut, size_t n, int frames)
 }
 
 // Row colors
-typedef struct { u8 *rgb; const u8 *lut; } FinishJob;
+typedef struct { u8 *rgb; const u8 *lut; u16 *raw; } FinishJob;
 static void finishRows(int start, int end, int slot, void *arg)
 {
     const FinishJob *f = (const FinishJob *)arg;
@@ -265,20 +265,30 @@ static void finishRows(int start, int end, int slot, void *arg)
     const u8 *lut = f->lut;
     for (size_t i = (size_t)start * sW; i < (size_t)end * sW; i++) {
         int c = accN[i];
-        if (c == 0) { rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0; continue; }
-        rgb[i * 3 + 0] = lut[avg12(ACC_R(i), c)];
-        rgb[i * 3 + 1] = lut[avg12(accG[i], c)];
-        rgb[i * 3 + 2] = lut[avg12(ACC_B(i), c)];
+        if (c == 0) {
+            rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0;
+            if (f->raw) f->raw[i * 3] = f->raw[i * 3 + 1] = f->raw[i * 3 + 2] = 0;
+            continue;
+        }
+        int r = avg12(ACC_R(i), c), g = avg12(accG[i], c), b = avg12(ACC_B(i), c);
+        rgb[i * 3 + 0] = lut[r];
+        rgb[i * 3 + 1] = lut[g];
+        rgb[i * 3 + 2] = lut[b];
+        // keep 12bit data in RAW
+        if (f->raw) { f->raw[i * 3 + 0] = (u16)r; f->raw[i * 3 + 1] = (u16)g; f->raw[i * 3 + 2] = (u16)b; }
+
     }
 }
 
 
 
-u8 *stackFinish(int *w, int *h, bool boost, float *gainOut)
+u8 *stackFinish(int *w, int *h, bool boost, float *gainOut, u16 **rawOut)
 {
     if (!accRB) return NULL;
     size_t n = (size_t)sW * sH;
     u8 *rgb = malloc(n * 3);
+    u16 *raw = (rgb && rawOut) ? malloc(n * 3 * sizeof(u16)) : NULL;
+    if (rawOut) *rawOut = raw;
     float gain = 1.0f;
     for (int c = 1; c < 256; c++) 
     recipN[c] = recip31((u32)c);
@@ -286,7 +296,7 @@ u8 *stackFinish(int *w, int *h, bool boost, float *gainOut)
         static u8 lut[LUT_N];
         if (boost) gain = buildBoostLut(lut, n, added);
         else for (int v = 0; v < LUT_N; v++) lut[v] = (u8)((v + 8) / 16);   // plain average
-        FinishJob f = { rgb, lut };
+        FinishJob f = { rgb, lut, raw };
         parallelFor(sH, 16, finishRows, &f);
         *w = sW;
         *h = sH; 
