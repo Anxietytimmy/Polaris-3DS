@@ -9,6 +9,7 @@
 #include "layout.h"
 #include "render.h"
 #include "vshader_shbin.h"
+#include "previewfx.h"
 
 static bool canWide = true;
 static bool can3D = true;
@@ -259,51 +260,50 @@ static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
     C3D_ImmDrawEnd();
 }
 
-static int liveColor = 0;
+static PostOpts livePost;
 
-static void colorStages(int mode)
+// Previewfx vals
+static const GPU_TEVSRC PF_SRCS[4] = { GPU_PREVIOUS, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR };
+static const GPU_COMBINEFUNC PF_FUNCS[8] = { GPU_REPLACE, GPU_MODULATE, GPU_ADD, GPU_ADD_SIGNED, GPU_INTERPOLATE, GPU_SUBTRACT, GPU_DOT3_RGB, GPU_MULTIPLY_ADD };
+static const u8 PF_OPS_RGB[5] = { GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B };
+static const u8 PF_OPS_A[5] = { GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B };
+
+// Load previews into texture combiner
+static void previewStages(const PostOpts *p)
 {
-    for (int i = 1; i <= 4; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
-    if (mode <= 0 || mode >= NUM_COLORS) return;
-    const ColorOpt *c = &COLORS[mode];
-    int st = 1;
-    C3D_TexEnv *e;
-    if (c->mono) {
-        e = C3D_GetTexEnv(st++);
-        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_CONSTANT);
-        C3D_TexEnvFunc(e, C3D_RGB, GPU_MULTIPLY_ADD);
-        C3D_TexEnvColor(e, 0xFF808080);
-        e = C3D_GetTexEnv(st++);
-        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
-        C3D_TexEnvFunc(e, C3D_RGB, GPU_DOT3_RGB);
-        C3D_TexEnvColor(e, 0xFF000000 | (142 << 16) | (202 << 8) | 166);   
+    PfStage st[PF_MAX_STAGES];
+    int n = previewProgram(p, st);
+    for (int i = 0; i < n; i++) {
+        const PfStage *e = &st[i];
+        C3D_TexEnv *env = C3D_GetTexEnv(i);
+        C3D_TexEnvSrc(env, C3D_RGB, PF_SRCS[e->rgbSrc[0]], PF_SRCS[e->rgbSrc[1]], PF_SRCS[e->rgbSrc[2]]);
+        C3D_TexEnvOpRgb(env, PF_OPS_RGB[e->rgbOp[0]], PF_OPS_RGB[e->rgbOp[1]], PF_OPS_RGB[e->rgbOp[2]]);
+        C3D_TexEnvFunc(env, C3D_RGB, PF_FUNCS[e->rgbFunc]);
+        C3D_TexEnvSrc(env, C3D_Alpha, PF_SRCS[e->aSrc[0]], PF_SRCS[e->aSrc[1]], PF_SRCS[e->aSrc[2]]);
+        C3D_TexEnvOpAlpha(env, PF_OPS_A[e->aOp[0]], PF_OPS_A[e->aOp[1]], PF_OPS_A[e->aOp[2]]);
+        C3D_TexEnvFunc(env, C3D_Alpha, PF_FUNCS[e->aFunc]);
+        C3D_TexEnvScale(env, C3D_RGB, e->scale == 4 ? GPU_TEVSCALE_4 : e->scale == 2 ? GPU_TEVSCALE_2 : GPU_TEVSCALE_1);
+        C3D_TexEnvColor(env, ((u32)e->ca << 24) | ((u32)e->cb << 16) | ((u32)e->cg << 8) | e->cr);
     }
-    e = C3D_GetTexEnv(st++);
-    C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
-    C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
-    C3D_TexEnvColor(e, 0xFF000000 | (c->mul[2] << 16) | (c->mul[1] << 8) | c->mul[0]);
-    e = C3D_GetTexEnv(st++);
-    C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
-    C3D_TexEnvFunc(e, C3D_RGB, GPU_ADD);
-    C3D_TexEnvColor(e, 0xFF000000 | (c->add[2] << 16) | (c->add[1] << 8) | c->add[0]);
 }
+
 
 
 static void useTexture(bool textured)
 {
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
+    // unused stages just send the previous one
+    for (int i = 0; i < PF_MAX_STAGES; i++)
+    C3D_TexEnvInit(C3D_GetTexEnv(i));
     if (textured) {
         // Color comes from the camera data while alpha from vertex
-        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, 0, 0);
-        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
-        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
-        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+        previewStages(&livePost);
     } else {
+        // Quads for displaying excluded
+        C3D_TexEnv *env = C3D_GetTexEnv(0);
         C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
     }
-    colorStages(textured ? liveColor : 0);
+
 }
 
 
@@ -314,7 +314,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
     C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
-    liveColor = s->post.color;
+    livePost = s->post;
  
     useTexture(true);
     
@@ -437,7 +437,7 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     float x = (400.0f * px - w) / 2.0f, y = (TOP_H - h) / 2.0f;
     float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
 
-    liveColor = 0;
+    memset(&livePost, 0, sizeof livePost);
     useTexture(true);
     C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
