@@ -19,7 +19,6 @@
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_NO_THREAD_LOCALS
-#define STBI_ONLY_GIF
 #include "stb_image.h"
 
 #define MAX_PHOTOS 1000
@@ -53,23 +52,56 @@ static int cmpName(const void *a, const void *b)
 
 
 // Gif playback
-typedef struct { u16 *pic[2]; int delay; volatile bool ready; } AnimSlot;
+typedef struct { int x0, y0, x1, y1; } Rect;
+
+typedef struct { u16 *pic[2]; u64 at; Rect dirty; volatile bool ready; } AnimSlot;   // at: when to show it (osGetTime)
 static struct {
     FILE *f;
     char *vbuf;
-    stbi__context ctx;
-    stbi__gif *g;
-    int w, h;              // GIF size
-    int ow, oh, shrink;    // size, per eye
+    long dataStart;            // first block after the header, to loop back to
+    int w, h;                  // GIF size
+    int ow, oh, shrink;        // shown size, per eye
     bool stereo;
-    int frames;            // frames decoded 
+    u16 gpal[256], lpal[256];  // colour tables as 565
+    bool hasGpal;
+    u16 *canvas;               // the picture so far, w x h
+    u16 *saved;                // under a "restore previous" frame
+    u8 *idx;                   // one frame's palette indices
+    u8 *data;                  // one frame's compressed data
+    size_t dataCap;
+    int delay, transp, dispose;     // from the frame's control block
+    Rect fr;                        // last frame's rectangle
+    int frDispose;                  // and what to do with it before the next one
+    int frameDelay;                 // how long it stays, ms
+    int frames;                     // frames this pass
     AnimSlot slot[2];
-    int show;              // slot shown next
-    u64 due;               
+    int show;                  // slot shown next
+    u64 due;                   // when the 2nd frame is due
     Thread thread;
     volatile bool stop;
     bool playing;
+    char err[32];
+    // Stats for framerate vs gif rate, dec time
+    volatile u32 decTicks, decCount, delaySum;
+    u32 shownN;
+    u64 statT0;
+    int statFps, statTarget, statDecMs;
 } anim;
+
+static inline u16 to565(const u8 *c) { return (u16)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)); }
+
+static void rectAdd(Rect *r, Rect a)
+{
+    if (a.x1 <= a.x0 || a.y1 <= a.y0) return;
+    if (r->x1 <= r->x0) { *r = a; return; }
+    if (a.x0 < r->x0) r->x0 = a.x0;
+    if (a.y0 < r->y0) r->y0 = a.y0;
+    if (a.x1 > r->x1) r->x1 = a.x1;
+    if (a.y1 > r->y1) r->y1 = a.y1;
+}
+
+// Canvas changes
+static void markDirty(Rect r) { rectAdd(&anim.slot[0].dirty, r); rectAdd(&anim.slot[1].dirty, r); }
 
 static void animClose(void)
 {
@@ -78,128 +110,362 @@ static void animClose(void)
         threadJoin(anim.thread, U64_MAX);
         threadFree(anim.thread);
     }
-    if (anim.g) { STBI_FREE(anim.g->out); STBI_FREE(anim.g); }
     if (anim.f) fclose(anim.f);
     free(anim.vbuf);
+    free(anim.canvas); free(anim.saved); free(anim.idx); free(anim.data);
     for (int s = 0; s < 2; s++) { free(anim.slot[s].pic[0]); free(anim.slot[s].pic[1]); }
     memset(&anim, 0, sizeof anim);
 }
 
+static bool readPal(u16 *pal, int n)
+{
+    u8 c[3];
+    for (int i = 0; i < n; i++) {
+        if (fread(c, 1, 3, anim.f) != 3) return false;
+        pal[i] = to565(c);
+    }
+    return true;
+}
 
+static void skipBlocks(void)
+{
+    int n;
+    while ((n = fgetc(anim.f)) > 0) fseek(anim.f, n, SEEK_CUR);
+}
+
+// LZW, keep 4B of string so noisy GIFs come out as 4B copy
+// Out needs 4 spare bytes past n
+static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
+{
+    static u16 pre[4096], len[4096];
+    static u8 suf[4096], fst[4096];
+    static u32 head[4096];
+    if (minSize < 2 || minSize > 8) return 0;
+    int clear = 1 << minSize, eoi = clear + 1;
+    for (int i = 0; i < clear; i++) { suf[i] = fst[i] = (u8)i; len[i] = 1; pre[i] = 0; head[i] = (u32)i; }
+    int size = minSize + 1, mask = (1 << size) - 1, next = clear + 2, prev = -1, pos = 0;
+    u32 acc = 0;
+    int nb = 0;
+    size_t p = 0;
+    while (pos < n) {
+        while (nb < size) {
+            if (p >= dn) return pos;
+            acc |= (u32)d[p++] << nb;
+            nb += 8;
+        }
+        int code = (int)(acc & (u32)mask);
+        acc >>= size;
+        nb -= size;
+        if (code == clear) { size = minSize + 1; mask = (1 << size) - 1; next = clear + 2; prev = -1; continue; }
+        if (code == eoi) break;
+        if (prev < 0) {
+            if (code >= clear) break;
+            out[pos++] = (u8)code;
+            prev = code;
+            continue;
+        }
+        if (code > next || (code == next && next >= 4096)) break;   // corrupt
+        // New entrs get the previous string plus the first byte of the current one
+        if (next < 4096) {
+            int first = code < next ? fst[code] : fst[prev], pl = len[prev];
+            pre[next] = (u16)prev; suf[next] = (u8)first; fst[next] = fst[prev]; len[next] = (u16)(pl + 1);
+            head[next] = pl < 4 ? head[prev] | ((u32)first << (8 * pl)) : head[prev];
+            next++;
+            if (next > mask && size < 12) { size++; mask = (1 << size) - 1; }
+        }
+        int L = len[code];
+        if (pos + L <= n) {   // Cover potential 4 byte spills
+            memcpy(out + pos, &head[code], 4);
+            if (L > 4) {
+                int c = code;
+                for (int i = pos + L - 1; i >= pos + 4; i--) { out[i] = suf[c]; c = pre[c]; }
+            }
+        } else {
+            int c = code, i = pos + L - 1;
+            while (i >= n) { c = pre[c]; i--; }   // clip when frames end
+            for (; i >= pos; i--) { out[i] = suf[c]; c = pre[c]; }
+        }
+        pos += L;
+        prev = code;
+    }
+    return pos < n ? pos : n;
+}
+
+// Before the next frame arrives, undo the last one if rewquired.
+
+static void applyDisposal(void)
+{
+    Rect r = anim.fr;
+    if (r.x1 <= r.x0 || (anim.frDispose != 2 && anim.frDispose != 3)) return;
+    int rw = r.x1 - r.x0;
+    for (int y = r.y0; y < r.y1; y++) {
+        u16 *dst = anim.canvas + (size_t)y * anim.w + r.x0;
+        if (anim.frDispose == 3 && anim.saved) memcpy(dst, anim.saved + (size_t)(y - r.y0) * rw, (size_t)rw * 2);
+        else memset(dst, 0, (size_t)rw * 2);   // "background": black
+    }
+    markDirty(r);
+}
+
+// Decode.
 static int animDecode(void)
 {
-    int comp;
-    stbi_uc *p = stbi__gif_load_next(&anim.ctx, anim.g, &comp, 4, NULL);
-    if (p == (stbi_uc *)&anim.ctx) {
-        if (anim.frames <= 1) return -1;
-        if (fseek(anim.f, 0, SEEK_SET) != 0) return 0;
-        STBI_FREE(anim.g->out);
-        memset(anim.g, 0, sizeof *anim.g);
-        stbi__start_file(&anim.ctx, anim.f);
-        anim.frames = 0;
-        p = stbi__gif_load_next(&anim.ctx, anim.g, &comp, 4, NULL);
-        if (p == (stbi_uc *)&anim.ctx) return -1;
-    }
-    if (!p) return 0;
-    anim.frames++;
-    return 1;
-}
-
-// RGBA frame
-static void animConvert(u16 *dst, int x0)
-{
-    const u8 *out = anim.g->out;
-    int f = anim.shrink, W = anim.w;
-    u32 m = recip31((u32)(f * f));
-    for (int y = 0; y < anim.oh; y++)
-        for (int x = 0; x < anim.ow; x++) {
-            u32 r = 0, g = 0, b = 0;
-            for (int j = 0; j < f; j++) {
-                const u8 *src = out + ((size_t)(y * f + j) * W + x0 + x * f) * 4;
-                for (int i = 0; i < f; i++) { r += src[0]; g += src[1]; b += src[2]; src += 4; }
+    FILE *f = anim.f;
+    applyDisposal();
+    anim.fr.x1 = 0;
+    for (;;) {
+        int tag = fgetc(f);
+        if (tag == 0x21) {
+            int label = fgetc(f);
+            if (label == 0xF9) {
+                u8 b[6];
+                if (fread(b, 1, 6, f) != 6 || b[0] != 4) return 0;
+                anim.dispose = (b[1] >> 2) & 7;
+                anim.delay = (b[2] | (b[3] << 8)) * 10;
+                anim.transp = (b[1] & 1) ? b[4] : -1;
+                if (b[5]) { fseek(f, b[5], SEEK_CUR); skipBlocks(); }
+            } else {
+                skipBlocks();
             }
-            if (f > 1) { r = mulDiv(r, m); g = mulDiv(g, m); b = mulDiv(b, m); }
-            dst[y * anim.ow + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            continue;
         }
+        if (tag == 0x2C) {
+            u8 b[9];
+            if (fread(b, 1, 9, f) != 9) return 0;
+            int x = b[0] | (b[1] << 8), y = b[2] | (b[3] << 8), w = b[4] | (b[5] << 8), h = b[6] | (b[7] << 8);
+            const u16 *pal = anim.gpal;
+            if (b[8] & 0x80) {
+                if (!readPal(anim.lpal, 2 << (b[8] & 7))) return 0;
+                pal = anim.lpal;
+            } else if (!anim.hasGpal) {
+                return 0;
+            }
+            bool interlaced = b[8] & 0x40;
+            int minSize = fgetc(f);
+            // Gather the data blocks
+            size_t dn = 0;
+            int n;
+            while ((n = fgetc(f)) > 0) {
+                if (dn + 255 > anim.dataCap) {
+                    size_t cap = anim.dataCap ? anim.dataCap * 2 : 64 * 1024;
+                    u8 *p = realloc(anim.data, cap);
+                    if (!p) return 0;
+                    anim.data = p; anim.dataCap = cap;
+                }
+                if (fread(anim.data + dn, 1, (size_t)n, f) != (size_t)n) return 0;
+                dn += (size_t)n;
+            }
+            // Clip to the picture
+            if (x >= anim.w || y >= anim.h || w <= 0 || h <= 0) { w = h = 0; }
+            int cw = x + w > anim.w ? anim.w - x : w, ch = y + h > anim.h ? anim.h - y : h;
+            int got = w && h ? lzwDecode(anim.data, dn, minSize, anim.idx, w * h) : 0;
+            Rect r = { x, y, x + cw, y + ch };
+            if (anim.dispose == 3 && cw > 0 && ch > 0) {
+                if (!anim.saved) anim.saved = malloc((size_t)anim.w * anim.h * 2);
+                if (anim.saved)
+                    for (int yy = 0; yy < ch; yy++)
+                        memcpy(anim.saved + (size_t)yy * cw, anim.canvas + (size_t)(y + yy) * anim.w + x, (size_t)cw * 2);
+            }
+            // skip unchanged pixels
+            int tr = anim.transp, row = 0, pass = 0, step = interlaced ? 8 : 1, yy = 0;
+            for (; row < h; row++) {
+                if (yy < ch && row * w < got) {
+                    const u8 *src = anim.idx + (size_t)row * w;
+                    u16 *dst = anim.canvas + (size_t)(y + yy) * anim.w + x;
+                    int lim = got - row * w < cw ? got - row * w : cw;
+                    for (int i = 0; i < lim; i++) {
+                        int c = src[i];
+                        if (c != tr) dst[i] = pal[c];
+                    }
+                }
+                yy += step;
+                while (interlaced && yy >= h && pass < 3) {
+                    pass++;
+                    yy = pass == 1 ? 4 : pass == 2 ? 2 : 1;
+                    step = pass == 1 ? 8 : pass == 2 ? 4 : 2;
+                }
+            }
+            markDirty(r);
+            anim.fr = r;
+            anim.frDispose = anim.dispose;
+            anim.frameDelay = anim.delay >= 20 ? anim.delay : 100;   
+            anim.dispose = 0; anim.delay = 0; anim.transp = -1;     
+            anim.frames++;
+            return 1;
+        }
+        if (tag == 0x3B || tag == EOF) {
+            if (anim.frames <= 1) return -1;
+            // Loop
+            if (fseek(f, anim.dataStart, SEEK_SET) != 0) return 0;
+            memset(anim.canvas, 0, (size_t)anim.w * anim.h * 2);
+            markDirty((Rect){ 0, 0, anim.w, anim.h });
+            anim.frDispose = 0;
+            anim.frames = 0;
+            continue;
+        }
+        return 0;
+    }
 }
 
-static int animDelay(void) { return anim.g->delay >= 20 ? anim.g->delay : 100; }   
+// Scale and copy
+static void copyToSlot(AnimSlot *sl)
+{
+    Rect d = sl->dirty;
+    sl->dirty.x1 = 0;
+    if (d.x1 <= d.x0) return;
+    int f = anim.shrink, ew = anim.ow * f;
+    for (int e = 0; e < (anim.stereo ? 2 : 1); e++) {
+        int ex = e ? anim.w / 2 : 0;
+        int sx0 = (d.x0 > ex ? d.x0 : ex) - ex, sx1 = (d.x1 < ex + ew ? d.x1 : ex + ew) - ex;
+        if (sx1 <= sx0) continue;
+        int ox0 = sx0 / f, ox1 = (sx1 + f - 1) / f, oy0 = d.y0 / f, oy1 = (d.y1 + f - 1) / f;
+        if (ox1 > anim.ow) ox1 = anim.ow;
+        if (oy1 > anim.oh) oy1 = anim.oh;
+        u16 *pic = sl->pic[e];
+        if (f == 1) {
+            for (int y = oy0; y < oy1; y++)
+                memcpy(pic + (size_t)y * anim.ow + ox0, anim.canvas + (size_t)y * anim.w + ex + ox0, (size_t)(ox1 - ox0) * 2);
+            continue;
+        }
+        if (f == 2) {   
+            for (int y = oy0; y < oy1; y++) {
+                const u16 *a = anim.canvas + (size_t)(y * 2) * anim.w + ex, *b = a + anim.w;
+                u16 *o = pic + (size_t)y * anim.ow;
+                for (int x = ox0; x < ox1; x++) {
+                    u16 p0 = a[2 * x], p1 = a[2 * x + 1], p2 = b[2 * x], p3 = b[2 * x + 1];
+                    u32 r = (u32)(p0 >> 11) + (p1 >> 11) + (p2 >> 11) + (p3 >> 11);
+                    u32 g = (u32)((p0 >> 5) & 63) + ((p1 >> 5) & 63) + ((p2 >> 5) & 63) + ((p3 >> 5) & 63);
+                    u32 bl = (u32)(p0 & 31) + (p1 & 31) + (p2 & 31) + (p3 & 31);
+                    o[x] = (u16)((((r + 2) >> 2) << 11) | (((g + 2) >> 2) << 5) | ((bl + 2) >> 2));
+                }
+            }
+            continue;
+        }
+        u32 m = recip31((u32)(f * f));
+        for (int y = oy0; y < oy1; y++)
+            for (int x = ox0; x < ox1; x++) {
+                u32 r = 0, g = 0, b = 0;
+                for (int j = 0; j < f; j++) {
+                    const u16 *src = anim.canvas + (size_t)(y * f + j) * anim.w + ex + x * f;
+                    for (int i = 0; i < f; i++) { u16 p = src[i]; r += p >> 11; g += (p >> 5) & 63; b += p & 31; }
+                }
+                pic[(size_t)y * anim.ow + x] = (u16)((mulDiv(r, m) << 11) | (mulDiv(g, m) << 5) | mulDiv(b, m));
+            }
+    }
+}
 
 static void animThreadFn(void *arg)
 {
     (void)arg;
     int k = 0;
+    // when a decoded frame should appear
+    u64 at = anim.due;   
+    u64 lastShown = osGetTime();
     while (!anim.stop) {
         AnimSlot *sl = &anim.slot[k];
-        if (sl->ready) { svcSleepThread(2000000LL); continue; }  
+        // Wait for both frames 
+        if (sl->ready) { svcSleepThread(2000000LL); continue; }   
+        u64 t0 = svcGetSystemTick();
         if (animDecode() <= 0) break;
-        animConvert(sl->pic[0], 0);
-        if (anim.stereo) animConvert(sl->pic[1], anim.w / 2);
-        sl->delay = animDelay();
-        __sync_synchronize();    
+        int dl = anim.frameDelay;
+        anim.decTicks += (u32)(svcGetSystemTick() - t0);
+        anim.decCount++;
+        anim.delaySum += (u32)dl;
+        u64 now = osGetTime();
+        // If we are running slow, then keep showing the previous frame but minimum show a new frame in 200ms
+        // If dec is slower than 200ms, then playback slower to compensate.
+        if (now >= at + (u64)dl && now - lastShown < 200) { at += (u64)dl; continue; }
+        if (now > at + 1000) at = now;
+        lastShown = now;
+        copyToSlot(sl);
+        sl->at = at;
+        at += (u64)dl;
+        // Sync, also ensure that image is in memory.
+        __sync_synchronize();  
         sl->ready = true;
         k ^= 1;
     }
 }
 
-// Open gif and show the first frame
+// Open a gif, display the first frame, then decode the rest
 static bool animOpen(const char *path, bool stereo, bool play)
 {
     animClose();
+    snprintf(anim.err, sizeof anim.err, "not a GIF");
     anim.f = fopen(path, "rb");
-    if (!anim.f) return false;
+    if (!anim.f) { snprintf(anim.err, sizeof anim.err, "can't open file"); return false; }
     anim.vbuf = malloc(64 * 1024);
     if (anim.vbuf) setvbuf(anim.f, anim.vbuf, _IOFBF, 64 * 1024);
-    anim.g = (stbi__gif *)STBI_MALLOC(sizeof(stbi__gif));
-    if (!anim.g) return false;
-    memset(anim.g, 0, sizeof *anim.g);
-    stbi__start_file(&anim.ctx, anim.f);
-    if (animDecode() != 1) return false;
+    u8 hd[13];
+    if (fread(hd, 1, 13, anim.f) != 13 || memcmp(hd, "GIF8", 4)) return false;
+    anim.w = hd[6] | (hd[7] << 8);
+    anim.h = hd[8] | (hd[9] << 8);
+    if (anim.w <= 0 || anim.h <= 0) return false;
+    anim.hasGpal = hd[10] & 0x80;
+    if (anim.hasGpal && !readPal(anim.gpal, 2 << (hd[10] & 7))) return false;
+    anim.dataStart = ftell(anim.f);
+    anim.transp = -1;
 
-    anim.w = anim.g->w; anim.h = anim.g->h;
     anim.stereo = stereo && anim.w >= 2;
     int ew = anim.stereo ? anim.w / 2 : anim.w, f = 1;
     while ((ew / f) > TEX_W || (anim.h / f) > TEX_H) f++;
     anim.shrink = f; anim.ow = ew / f; anim.oh = anim.h / f;
+    snprintf(anim.err, sizeof anim.err, "out of memory");
+    anim.canvas = calloc((size_t)anim.w * anim.h, 2);
+    // Alloc 4 bytes for dec
+    anim.idx = malloc((size_t)anim.w * anim.h + 4);  
+    if (!anim.canvas || !anim.idx) return false;
     size_t bytes = (size_t)anim.ow * anim.oh * 2;
     for (int s = 0; s < 2; s++)
         for (int e = 0; e < (anim.stereo ? 2 : 1); e++)
             if (!(anim.slot[s].pic[e] = malloc(bytes))) return false;
+    markDirty((Rect){ 0, 0, anim.w, anim.h });
 
-    // Display 1st frame
+    // First frame right away, through slot 0
+    snprintf(anim.err, sizeof anim.err, "corrupt GIF");
+    if (animDecode() != 1) return false;
     AnimSlot *sl = &anim.slot[0];
-    animConvert(sl->pic[0], 0);
-    if (anim.stereo) { animConvert(sl->pic[1], anim.w / 2); renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1); }
+    copyToSlot(sl);
+    if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
     renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
-    anim.due = osGetTime() + (u64)animDelay();
+    anim.due = osGetTime() + (u64)anim.frameDelay;
+    anim.statT0 = osGetTime();
     if (!play) return true;
 
-    // Decode next frames
+    // Decode ahead, use C2 on N3DS
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     if (prio < 0x3F) prio++;
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    if (n3ds) anim.thread = threadCreate(animThreadFn, NULL, 64 * 1024, prio, 2, false);
-    if (!anim.thread) anim.thread = threadCreate(animThreadFn, NULL, 64 * 1024, prio, -2, false);
+    if (n3ds) anim.thread = threadCreate(animThreadFn, NULL, 32 * 1024, prio, 2, false);
+    if (!anim.thread) anim.thread = threadCreate(animThreadFn, NULL, 32 * 1024, prio, -2, false);
     anim.playing = anim.thread != NULL;
     return true;
 }
 
-void galleryTick(void)
+bool galleryTick(void)
 {
-    if (!anim.playing) return;
-    AnimSlot *sl = &anim.slot[anim.show];
-    if (!sl->ready) return;
+    if (!anim.playing) return false;
     u64 now = osGetTime();
-    if (now < anim.due) return;
-    __sync_synchronize();
-    if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
-    renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
-    anim.due = (now - anim.due > 100 ? now : anim.due) + (u64)sl->delay;
-    sl->ready = false;
-    anim.show ^= 1;
+    AnimSlot *sl = &anim.slot[anim.show];
+    if (sl->ready && now >= sl->at) {
+        __sync_synchronize();
+        if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
+        renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
+        anim.shownN++;
+        sl->ready = false;
+        anim.show ^= 1;
+    }
+    if (now - anim.statT0 < 1000) return false;
+    u32 el = (u32)(now - anim.statT0), dc = anim.decCount, ds = anim.delaySum;
+    anim.statFps = (int)((anim.shownN * 1000 + el / 2) / el);
+    anim.statTarget = ds ? (int)((dc * 1000 + ds / 2) / ds) : 0;
+    anim.statDecMs = dc ? (int)(anim.decTicks / dc / CPU_TICKS_PER_MSEC) : 0;
+    anim.decTicks = 0; anim.decCount = 0; anim.shownN = 0; anim.delaySum = 0;
+    anim.statT0 = now;
+    return true;
 }
+
 
 void galleryClose(void) { animClose(); }
 
@@ -295,7 +561,11 @@ void galleryInfoText(char *out, size_t n)
             if (galStereo) ADD("%d x %d x2 (3D)   %ld KB\n", galOrigW / 2, galOrigH, (galBytes + 1023) / 1024);
             else ADD("%d x %d   %ld KB\n", galOrigW, galOrigH, (galBytes + 1023) / 1024);
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
-            if (galGif) ADD("%s\n", anim.playing ? "GIF" : "GIF (paused while a GIF saves)");
+            if (galGif) {
+                if (!anim.playing) ADD("GIF (paused while a GIF saves)\n");
+                else if (anim.statFps) ADD("GIF  %d / %d fps  decode %d ms\n", anim.statFps, anim.statTarget, anim.statDecMs);
+                else ADD("GIF\n");
+            }
             if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\nA: save as animated GIF\n", recCount());
 
         }
@@ -338,9 +608,8 @@ static void galleryLoad(int idx)
         bool stereo = strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d");
         // Saving a GIF needs the free RAM, so only show the first frame meanwhile
         if (!animOpen(path, stereo, !gifBusy())) {
+            snprintf(galErr, sizeof galErr, "Can't open: %.26s", anim.err);
             animClose();
-            const char *why = stbi_failure_reason();
-            snprintf(galErr, sizeof galErr, "Can't open: %.26s", why ? why : "file");
             return;
         }
         galGif = true;

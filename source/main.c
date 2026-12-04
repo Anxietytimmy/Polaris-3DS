@@ -610,7 +610,7 @@ int main(void)
                 refreshGalleryText();
             }
 
-            galleryTick();
+            if (galleryTick()) refreshGalleryText();
             renderSetStereo(galleryIsStereo(), s.wide);
             renderBeginFrame();
             int gw = 0, gh = 0;
