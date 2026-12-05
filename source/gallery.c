@@ -53,7 +53,6 @@ static int cmpName(const void *a, const void *b)
 
 
 // Gif playback
-// Three threads share the work:
 
 
 // Look man the 3DS is slow as hell
@@ -240,45 +239,43 @@ static bool skipBlocks(void)
 typedef struct { u32 head, link; } LzwEnt;  
 static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
 {
-    static LzwEnt ent[4096];
+    static LzwEnt ent[4097];   // [4096]: where adds go once the table is full
     if (minSize < 2 || minSize > 8) return 0;
     int clear = 1 << minSize, eoi = clear + 1;
     for (int i = 0; i < clear; i++) { ent[i].head = (u32)i; ent[i].link = ((u32)i << 12) | (1u << 20); }
-    int size = minSize + 1, mask = (1 << size) - 1, next = clear + 2, prev = -1, pos = 0;
-    u32 acc = 0;
-    int nb = 0;
-    size_t p = 0;
+    int size = minSize + 1, bump = 1 << size, next = clear + 2, prev = -1, pos = 0;
+    u32 mask = (u32)bump - 1;
+    size_t bit = 0, bits = dn * 8;
     while (pos < n) {
-        while (nb < size) {
-            if (p >= dn) return pos;
-            acc |= (u32)d[p++] << nb;
-            nb += 8;
-        }
-        int code = (int)(acc & (u32)mask);
-        acc >>= size;
-        nb -= size;
-        if (code == clear) { size = minSize + 1; mask = (1 << size) - 1; next = clear + 2; prev = -1; continue; }
-        if (code == eoi) break;
-        if (prev < 0) {
-            if (code >= clear) break;
-            out[pos++] = (u8)code;
-            prev = code;
+        // A code is at most 12 bits starting anywhere in a byte: 3 bytes always hold it
+        if (bit + (size_t)size > bits) break;
+        const u8 *q = d + (bit >> 3);
+        int code = (int)((((u32)q[0] | ((u32)q[1] << 8) | ((u32)q[2] << 16)) >> (bit & 7)) & mask);
+        bit += (size_t)size;
+        if ((unsigned)(code - clear) <= 1u) {   // clear or end
+            if (code == eoi) break;
+            size = minSize + 1; bump = 1 << size; mask = (u32)bump - 1; next = clear + 2; prev = -1;
             continue;
         }
-        if (code > next || (code == next && next >= 4096)) break;   // corrupt
-        // New entires get previous string plus 1st byte of current.
-        if (next < 4096) {
+        if (__builtin_expect(prev < 0, 0)) {   // first code after a clear: a plain byte, nothing to add
+            if (code >= clear) break;
+        } else {
+            if (code > next) break;   // corrupt
+            // New entry: the previous string plus the first byte of this one (for code == next, that's the string itself)
             LzwEnt pe = ent[prev];
             u32 pl = pe.link >> 20, first = code < next ? (ent[code].head & 0xFF) : (pe.head & 0xFF);
-            ent[next].head = pl < 4 ? pe.head | (first << (8 * pl)) : pe.head;
-            ent[next].link = (u32)prev | (first << 12) | ((pl + 1) << 20);
-            next++;
-            if (next > mask && size < 12) { size++; mask = (1 << size) - 1; }
+            LzwEnt *ne = &ent[next];
+            ne->head = pl < 4 ? pe.head | (first << (8 * pl)) : pe.head;
+            ne->link = (u32)prev | (first << 12) | ((pl + 1) << 20);
+            if (++next >= bump) {
+                if (size < 12) { size++; bump <<= 1; mask = (u32)bump - 1; }
+                else next = 4096;   // full: later adds go to the spare entry and are never used
+            }
         }
+        prev = code;
         LzwEnt e = ent[code];
         int L = (int)(e.link >> 20);
-        // Over spills
-        if (pos + L <= n) {  
+        if (pos + L <= n) {   // the 4 byte copy may spill into the spare bytes, later output covers it
             memcpy(out + pos, &e.head, 4);
             if (L > 4) {
                 u32 lk = e.link;
@@ -291,9 +288,9 @@ static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
             for (; i >= pos; i--) { out[i] = (u8)(lk >> 12); lk = ent[lk & 0xFFF].link; }
         }
         pos += L;
-        prev = code;
     }
     return pos < n ? pos : n;
+
 }
 
 // undo the last frame if needed
@@ -360,6 +357,12 @@ static int animDecode(void)
                 dn += (size_t)n;
             }
             if (n < 0) return 0;
+            if (dn + 3 > anim.dataCap) {
+                u8 *p = realloc(anim.data, dn + 3);
+                if (!p) return 0;
+                anim.data = p; anim.dataCap = dn + 3;
+            }
+            anim.data[dn] = anim.data[dn + 1] = anim.data[dn + 2] = 0;
             // Clip to image
             if (x >= anim.w || y >= anim.h || w <= 0 || h <= 0) { w = h = 0; }
             int cw = x + w > anim.w ? anim.w - x : w, ch = y + h > anim.h ? anim.h - y : h;
@@ -440,19 +443,19 @@ static void copyToSlot(AnimSlot *sl)
             continue;
         }
         if (f == 2) {   // 2x2 average
+            #define SPREAD(p) (((u32)(p) | ((u32)(p) << 16)) & 0x07E0F81Fu)
             for (int y = oy0; y < oy1; y++) {
                 const u16 *a = anim.canvas + (size_t)(y * 2) * anim.w + ex, *b = a + anim.w;
                 u16 *o = pic + (size_t)y * anim.stride;
                 for (int x = ox0; x < ox1; x++) {
-                    u16 p0 = a[2 * x], p1 = a[2 * x + 1], p2 = b[2 * x], p3 = b[2 * x + 1];
-                    u32 r = (u32)(p0 >> 11) + (p1 >> 11) + (p2 >> 11) + (p3 >> 11);
-                    u32 g = (u32)((p0 >> 5) & 63) + ((p1 >> 5) & 63) + ((p2 >> 5) & 63) + ((p3 >> 5) & 63);
-                    u32 bl = (u32)(p0 & 31) + (p1 & 31) + (p2 & 31) + (p3 & 31);
-                    o[x] = (u16)((((r + 2) >> 2) << 11) | (((g + 2) >> 2) << 5) | ((bl + 2) >> 2));
+                    u32 s = SPREAD(a[2 * x]) + SPREAD(a[2 * x + 1]) + SPREAD(b[2 * x]) + SPREAD(b[2 * x + 1]);
+                    s = ((s + 0x00401002u) >> 2) & 0x07E0F81Fu;   // +2 in each channel to round, then / 4
+                    o[x] = (u16)(s | (s >> 16));
                 }
             }
+            #undef SPREAD
             continue;
-        }
+            }
         u32 m = recip31((u32)(f * f));
         for (int y = oy0; y < oy1; y++)
             for (int x = ox0; x < ox1; x++) {
