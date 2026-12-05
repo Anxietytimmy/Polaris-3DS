@@ -453,6 +453,21 @@ void renderFrame(const Settings *s)
     }
 }
 
+// Upload pictures from linear memory.
+void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye)
+{
+    if (h > TEX_H) h = TEX_H;
+    GSPGPU_FlushDataCache(pic, (u32)stride * h * 2);
+    u32 rowUnits = (u32)(stride * 2) / 16;
+    u32 gapUnits = (u32)((TEX_W - stride) * 2) / 16;
+    C3D_SyncTextureCopy((u32 *)pic, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)stride * h * 2, GX_TRANSFER_RAW_COPY(1));
+    int rows = (h + 7) & ~7;
+    if (rows > TEX_H) rows = TEX_H;
+    u16 *out = (u16 *)tex[0][eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+}
+
+
 // upload gallery data
 void renderUploadPicture(const u16 *pic, int w, int h, int eye)
 {
@@ -461,6 +476,7 @@ void renderUploadPicture(const u16 *pic, int w, int h, int eye)
     GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
     C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][eye ? 1 : 0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
 }
+
 
 // Draw image to be viewed
 static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)

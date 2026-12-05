@@ -61,6 +61,8 @@ static struct {
     long dataStart;            // first block after the header, to loop back to
     int w, h;                  // GIF size
     int ow, oh, shrink;        // shown size, per eye
+    int stride;                // slot picture row length
+    bool linear;               // slot in linear memory
     bool stereo;
     u16 gpal[256], lpal[256];  // colour tables as 565
     bool hasGpal;
@@ -82,10 +84,10 @@ static struct {
     bool playing;
     char err[32];
     // Stats for framerate vs gif rate, dec time
-    volatile u32 decTicks, decCount, delaySum;
-    u32 shownN;
+    volatile u32 rdTicks, lzwTicks, drawTicks, decCount, delaySum;
+    u32 upTicks, shownN;
     u64 statT0;
-    int statFps, statTarget, statDecMs;
+    int statFps, statTarget, statRd, statLzw, statDraw, statUp;
 } anim;
 
 static inline u16 to565(const u8 *c) { return (u16)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)); }
@@ -113,7 +115,11 @@ static void animClose(void)
     if (anim.f) fclose(anim.f);
     free(anim.vbuf);
     free(anim.canvas); free(anim.saved); free(anim.idx); free(anim.data);
-    for (int s = 0; s < 2; s++) { free(anim.slot[s].pic[0]); free(anim.slot[s].pic[1]); }
+    for (int s = 0; s < 2; s++) 
+        for (int e = 0; e < 2; e++) {
+        if (anim.linear) linearFree(anim.slot[s].pic[e]);
+        else free(anim.slot[s].pic[e]);
+    }
     memset(&anim, 0, sizeof anim);
 }
 
@@ -133,16 +139,18 @@ static void skipBlocks(void)
     while ((n = fgetc(anim.f)) > 0) fseek(anim.f, n, SEEK_CUR);
 }
 
+// Use 8 byte entries
 // LZW, keep 4B of string so noisy GIFs come out as 4B copy
 // Out needs 4 spare bytes past n
+
+typedef struct { u32 head, link; } LzwEnt; 
+
 static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
 {
-    static u16 pre[4096], len[4096];
-    static u8 suf[4096], fst[4096];
-    static u32 head[4096];
+    static LzwEnt ent[4096];
     if (minSize < 2 || minSize > 8) return 0;
     int clear = 1 << minSize, eoi = clear + 1;
-    for (int i = 0; i < clear; i++) { suf[i] = fst[i] = (u8)i; len[i] = 1; pre[i] = 0; head[i] = (u32)i; }
+    for (int i = 0; i < clear; i++) { ent[i].head = (u32)i; ent[i].link = ((u32)i << 12) | (1u << 20); }
     int size = minSize + 1, mask = (1 << size) - 1, next = clear + 2, prev = -1, pos = 0;
     u32 acc = 0;
     int nb = 0;
@@ -165,31 +173,35 @@ static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
             continue;
         }
         if (code > next || (code == next && next >= 4096)) break;   // corrupt
-        // New entrs get the previous string plus the first byte of the current one
+        // New entry gets last string plus 1st byte of current.
         if (next < 4096) {
-            int first = code < next ? fst[code] : fst[prev], pl = len[prev];
-            pre[next] = (u16)prev; suf[next] = (u8)first; fst[next] = fst[prev]; len[next] = (u16)(pl + 1);
-            head[next] = pl < 4 ? head[prev] | ((u32)first << (8 * pl)) : head[prev];
+            LzwEnt pe = ent[prev];
+            u32 pl = pe.link >> 20, first = code < next ? (ent[code].head & 0xFF) : (pe.head & 0xFF);
+            ent[next].head = pl < 4 ? pe.head | (first << (8 * pl)) : pe.head;
+            ent[next].link = (u32)prev | (first << 12) | ((pl + 1) << 20);
             next++;
             if (next > mask && size < 12) { size++; mask = (1 << size) - 1; }
         }
-        int L = len[code];
-        if (pos + L <= n) {   // Cover potential 4 byte spills
-            memcpy(out + pos, &head[code], 4);
+        LzwEnt e = ent[code];
+        int L = (int)(e.link >> 20);
+        if (pos + L <= n) {   // cover 4 by
+            memcpy(out + pos, &e.head, 4);
             if (L > 4) {
-                int c = code;
-                for (int i = pos + L - 1; i >= pos + 4; i--) { out[i] = suf[c]; c = pre[c]; }
+                u32 lk = e.link;
+                for (int i = pos + L - 1; i >= pos + 4; i--) { out[i] = (u8)(lk >> 12); lk = ent[lk & 0xFFF].link; }
             }
         } else {
-            int c = code, i = pos + L - 1;
-            while (i >= n) { c = pre[c]; i--; }   // clip when frames end
-            for (; i >= pos; i--) { out[i] = suf[c]; c = pre[c]; }
+            u32 lk = e.link;
+            int i = pos + L - 1;
+            while (i >= n) { lk = ent[lk & 0xFFF].link; i--; }   // clip when the frame ends
+            for (; i >= pos; i--) { out[i] = (u8)(lk >> 12); lk = ent[lk & 0xFFF].link; }
         }
         pos += L;
         prev = code;
     }
     return pos < n ? pos : n;
 }
+
 
 // Before the next frame arrives, undo the last one if rewquired.
 
@@ -242,6 +254,7 @@ static int animDecode(void)
             bool interlaced = b[8] & 0x40;
             int minSize = fgetc(f);
             // Gather the data blocks
+            u64 t0 = svcGetSystemTick();
             size_t dn = 0;
             int n;
             while ((n = fgetc(f)) > 0) {
@@ -257,7 +270,11 @@ static int animDecode(void)
             // Clip to the picture
             if (x >= anim.w || y >= anim.h || w <= 0 || h <= 0) { w = h = 0; }
             int cw = x + w > anim.w ? anim.w - x : w, ch = y + h > anim.h ? anim.h - y : h;
+            u64 t1 = svcGetSystemTick();
             int got = w && h ? lzwDecode(anim.data, dn, minSize, anim.idx, w * h) : 0;
+            u64 t2 = svcGetSystemTick();
+            anim.rdTicks += (u32)(t1 - t0);
+            anim.lzwTicks += (u32)(t2 - t1);
             Rect r = { x, y, x + cw, y + ch };
             if (anim.dispose == 3 && cw > 0 && ch > 0) {
                 if (!anim.saved) anim.saved = malloc((size_t)anim.w * anim.h * 2);
@@ -284,6 +301,7 @@ static int animDecode(void)
                     step = pass == 1 ? 8 : pass == 2 ? 4 : 2;
                 }
             }
+            anim.drawTicks += (u32)(svcGetSystemTick() - t2);
             markDirty(r);
             anim.fr = r;
             anim.frDispose = anim.dispose;
@@ -323,13 +341,13 @@ static void copyToSlot(AnimSlot *sl)
         u16 *pic = sl->pic[e];
         if (f == 1) {
             for (int y = oy0; y < oy1; y++)
-                memcpy(pic + (size_t)y * anim.ow + ox0, anim.canvas + (size_t)y * anim.w + ex + ox0, (size_t)(ox1 - ox0) * 2);
+                memcpy(pic + (size_t)y * anim.stride + ox0, anim.canvas + (size_t)y * anim.w + ex + ox0, (size_t)(ox1 - ox0) * 2);
             continue;
         }
         if (f == 2) {   
             for (int y = oy0; y < oy1; y++) {
                 const u16 *a = anim.canvas + (size_t)(y * 2) * anim.w + ex, *b = a + anim.w;
-                u16 *o = pic + (size_t)y * anim.ow;
+                u16 *o = pic + (size_t)y * anim.stride;
                 for (int x = ox0; x < ox1; x++) {
                     u16 p0 = a[2 * x], p1 = a[2 * x + 1], p2 = b[2 * x], p3 = b[2 * x + 1];
                     u32 r = (u32)(p0 >> 11) + (p1 >> 11) + (p2 >> 11) + (p3 >> 11);
@@ -348,10 +366,21 @@ static void copyToSlot(AnimSlot *sl)
                     const u16 *src = anim.canvas + (size_t)(y * f + j) * anim.w + ex + x * f;
                     for (int i = 0; i < f; i++) { u16 p = src[i]; r += p >> 11; g += (p >> 5) & 63; b += p & 31; }
                 }
-                pic[(size_t)y * anim.ow + x] = (u16)((mulDiv(r, m) << 11) | (mulDiv(g, m) << 5) | mulDiv(b, m));
+                pic[(size_t)y * anim.stride + x] = (u16)((mulDiv(r, m) << 11) | (mulDiv(g, m) << 5) | mulDiv(b, m));
             }
     }
+
 }
+
+// Copy decodes to VRAM
+static void animUpload(AnimSlot *sl)
+{
+    for (int e = anim.stereo ? 1 : 0; e >= 0; e--) {
+        if (anim.linear) renderUploadPictureLinear(sl->pic[e], anim.stride, anim.oh, e);
+        else renderUploadPicture(sl->pic[e], anim.stride, anim.oh, e);
+    }
+}
+
 
 static void animThreadFn(void *arg)
 {
@@ -364,10 +393,8 @@ static void animThreadFn(void *arg)
         AnimSlot *sl = &anim.slot[k];
         // Wait for both frames 
         if (sl->ready) { svcSleepThread(2000000LL); continue; }   
-        u64 t0 = svcGetSystemTick();
         if (animDecode() <= 0) break;
         int dl = anim.frameDelay;
-        anim.decTicks += (u32)(svcGetSystemTick() - t0);
         anim.decCount++;
         anim.delaySum += (u32)dl;
         u64 now = osGetTime();
@@ -376,7 +403,9 @@ static void animThreadFn(void *arg)
         if (now >= at + (u64)dl && now - lastShown < 200) { at += (u64)dl; continue; }
         if (now > at + 1000) at = now;
         lastShown = now;
+        u64 t0 = svcGetSystemTick();
         copyToSlot(sl);
+        anim.drawTicks += (u32)(svcGetSystemTick() - t0);
         sl->at = at;
         at += (u64)dl;
         // Sync, also ensure that image is in memory.
@@ -384,6 +413,7 @@ static void animThreadFn(void *arg)
         sl->ready = true;
         k ^= 1;
     }
+
 }
 
 // Open a gif, display the first frame, then decode the rest
@@ -414,10 +444,21 @@ static bool animOpen(const char *path, bool stereo, bool play)
     // Alloc 4 bytes for dec
     anim.idx = malloc((size_t)anim.w * anim.h + 4);  
     if (!anim.canvas || !anim.idx) return false;
-    size_t bytes = (size_t)anim.ow * anim.oh * 2;
-    for (int s = 0; s < 2; s++)
-        for (int e = 0; e < (anim.stereo ? 2 : 1); e++)
-            if (!(anim.slot[s].pic[e] = malloc(bytes))) return false;
+    anim.stride = (anim.ow + 7) & ~7;
+    size_t bytes = (size_t)anim.stride * anim.oh * 2;
+    int eyes = anim.stereo ? 2 : 1;
+    // Linear memory if there's room (the GPU can read it), else the normal heap
+    anim.linear = true;
+    for (int s = 0; s < 2 && anim.linear; s++)
+        for (int e = 0; e < eyes; e++)
+            if (!(anim.slot[s].pic[e] = linearAlloc(bytes))) { anim.linear = false; break; }
+    if (!anim.linear) {
+        for (int s = 0; s < 2; s++)
+            for (int e = 0; e < 2; e++) { linearFree(anim.slot[s].pic[e]); anim.slot[s].pic[e] = NULL; }
+        for (int s = 0; s < 2; s++)
+            for (int e = 0; e < eyes; e++)
+                if (!(anim.slot[s].pic[e] = malloc(bytes))) return false;
+    }
     markDirty((Rect){ 0, 0, anim.w, anim.h });
 
     // First frame right away, through slot 0
@@ -425,8 +466,7 @@ static bool animOpen(const char *path, bool stereo, bool play)
     if (animDecode() != 1) return false;
     AnimSlot *sl = &anim.slot[0];
     copyToSlot(sl);
-    if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
-    renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
+    animUpload(sl);
     anim.due = osGetTime() + (u64)anim.frameDelay;
     anim.statT0 = osGetTime();
     if (!play) return true;
@@ -441,6 +481,7 @@ static bool animOpen(const char *path, bool stereo, bool play)
     if (!anim.thread) anim.thread = threadCreate(animThreadFn, NULL, 32 * 1024, prio, -2, false);
     anim.playing = anim.thread != NULL;
     return true;
+
 }
 
 bool galleryTick(void)
@@ -450,20 +491,26 @@ bool galleryTick(void)
     AnimSlot *sl = &anim.slot[anim.show];
     if (sl->ready && now >= sl->at) {
         __sync_synchronize();
-        if (anim.stereo) renderUploadPicture(sl->pic[1], anim.ow, anim.oh, 1);
-        renderUploadPicture(sl->pic[0], anim.ow, anim.oh, 0);
+        u64 t0 = svcGetSystemTick();
+        animUpload(sl);
+        anim.upTicks += (u32)(svcGetSystemTick() - t0);
         anim.shownN++;
         sl->ready = false;
         anim.show ^= 1;
     }
     if (now - anim.statT0 < 1000) return false;
-    u32 el = (u32)(now - anim.statT0), dc = anim.decCount, ds = anim.delaySum;
-    anim.statFps = (int)((anim.shownN * 1000 + el / 2) / el);
+    u32 el = (u32)(now - anim.statT0), dc = anim.decCount, ds = anim.delaySum, sn = anim.shownN;
+    anim.statFps = (int)((sn * 1000 + el / 2) / el);
     anim.statTarget = ds ? (int)((dc * 1000 + ds / 2) / ds) : 0;
-    anim.statDecMs = dc ? (int)(anim.decTicks / dc / CPU_TICKS_PER_MSEC) : 0;
-    anim.decTicks = 0; anim.decCount = 0; anim.shownN = 0; anim.delaySum = 0;
+    anim.statRd = dc ? (int)(anim.rdTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
+    anim.statLzw = dc ? (int)(anim.lzwTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
+    anim.statDraw = dc ? (int)(anim.drawTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
+    anim.statUp = sn ? (int)(anim.upTicks / sn / CPU_TICKS_PER_MSEC + 0.5) : 0;
+    anim.rdTicks = anim.lzwTicks = anim.drawTicks = anim.upTicks = 0;
+    anim.decCount = 0; anim.shownN = 0; anim.delaySum = 0;
     anim.statT0 = now;
     return true;
+
 }
 
 
@@ -563,7 +610,8 @@ void galleryInfoText(char *out, size_t n)
             if (galShrink > 1) ADD("Shown at 1/%d size\n", galShrink);
             if (galGif) {
                 if (!anim.playing) ADD("GIF (paused while a GIF saves)\n");
-                else if (anim.statFps) ADD("GIF  %d / %d fps  decode %d ms\n", anim.statFps, anim.statTarget, anim.statDecMs);
+                else if (anim.statFps) ADD("GIF %d/%dfps rd %d lzw %d drw %d up %d ms\n", anim.statFps, anim.statTarget,
+                                           anim.statRd, anim.statLzw, anim.statDraw, anim.statUp);
                 else ADD("GIF\n");
             }
             if (isRec(galFiles[galIdx])) ADD("Y: save all %d frames to SD\nA: save as animated GIF\n", recCount());

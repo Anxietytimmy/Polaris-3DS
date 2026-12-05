@@ -23,6 +23,7 @@ void renderFrame(const Settings *s);
 
 // Upload images plus a 3D component if needed
 void renderUploadPicture(const u16 *pic, int w, int h, int eye);
+void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye);
 void renderGallery(int w, int h);
 
 #endif 
