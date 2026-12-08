@@ -113,6 +113,7 @@ static struct {
     // Live playback
     AnimSlot slot[2];
     int show;                       // slot shown next
+    AnimSlot *fuse;
     // Showing
     Thread thread;
     volatile bool stop;
@@ -145,6 +146,8 @@ static void rectAdd(Rect *r, Rect a)
 
 // Give slots corresponding changes
 static void markDirty(Rect r) { rectAdd(&anim.slot[0].dirty, r); rectAdd(&anim.slot[1].dirty, r); }
+
+static void shrinkPair(AnimSlot *sl, int oy, int x0, int x1);
 
 static void freePic(u16 *p, bool linear) { if (linear) linearFree(p); else free(p); }
 
@@ -231,8 +234,6 @@ static bool skipBlocks(void)
     while ((n = gByte()) > 0) if (!gRead(NULL, (u32)n)) return false;
     return n == 0;
 }
-
-\
 
 // 8 Byte code entries, mainly to accomodate O3DS. Header holds 4 bytes to keep noisy gifs full.
 // link = prefix code, where last byte << 12 and length << 20
@@ -378,6 +379,9 @@ static int animDecode(void)
                     for (int yy = 0; yy < ch; yy++)
                         memcpy(anim.saved + (size_t)yy * cw, anim.canvas + (size_t)(y + yy) * anim.w + x, (size_t)cw * 2);
             }
+            // Shrink rows on writebacks
+            AnimSlot *fs = anim.fuse;
+            bool fuse = fs && anim.shrink == 2 && !interlaced && cw > 0 && ch > 0 && fs->dirty.x1 <= fs->dirty.x0;
             // skip unchanged pixels
             int tr = anim.transp, row = 0, pass = 0, step = interlaced ? 8 : 1, yy = 0;
             for (; row < h; row++) {
@@ -390,6 +394,7 @@ static int animDecode(void)
                         if (c != tr) dst[i] = pal[c];
                     }
                 }
+                if (fuse && yy < ch && (((y + yy) & 1) || yy == ch - 1)) shrinkPair(fs, (y + yy) >> 1, x, x + cw);
                 yy += step;
                 while (interlaced && yy >= h && pass < 3) {
                     pass++;
@@ -399,6 +404,7 @@ static int animDecode(void)
             }
             anim.drawTicks += (u32)(svcGetSystemTick() - t2);
             markDirty(r);
+            if (fuse) fs->dirty.x1 = 0;
             anim.fr = r;
             anim.frDispose = anim.dispose;
             anim.frameDelay = anim.delay >= 20 ? anim.delay : 100;   // 10ms
@@ -422,6 +428,30 @@ static int animDecode(void)
     }
 }
 
+//2x2 avg of canvas rows 2*oy and 2*oy_1. for colums x0...x1-1 into oy
+static void shrinkPair(AnimSlot *sl, int oy, int x0, int x1)
+{
+    if (oy >= anim.oh) return;
+    int ew = anim.ow * 2;
+    /// 3 channels, green at top 1/2
+    #define SPREAD(p) (((u32)(p) | ((u32)(p) << 16)) & 0x07E0F81Fu)
+    for (int e = 0; e < (anim.stereo ? 2 : 1); e++) {
+        int ex = e ? anim.w / 2 : 0;
+        int sx0 = (x0 > ex ? x0 : ex) - ex, sx1 = (x1 < ex + ew ? x1 : ex + ew) - ex;
+        if (sx1 <= sx0) continue;
+        int ox0 = sx0 / 2, ox1 = (sx1 + 1) / 2;
+        if (ox1 > anim.ow) ox1 = anim.ow;
+        const u16 *a = anim.canvas + (size_t)(oy * 2) * anim.w + ex, *b = a + anim.w;
+        u16 *o = sl->pic[e] + (size_t)oy * anim.stride;
+        for (int x = ox0; x < ox1; x++) {
+            u32 s = SPREAD(a[2 * x]) + SPREAD(a[2 * x + 1]) + SPREAD(b[2 * x]) + SPREAD(b[2 * x + 1]);
+            s = ((s + 0x00401002u) >> 2) & 0x07E0F81Fu;
+            o[x] = (u16)(s | (s >> 16));
+        }
+    }
+    #undef SPREAD
+}
+
 // Set canvas to slot size
 static void copyToSlot(AnimSlot *sl)
 {
@@ -443,17 +473,10 @@ static void copyToSlot(AnimSlot *sl)
             continue;
         }
         if (f == 2) {   // 2x2 average
-            #define SPREAD(p) (((u32)(p) | ((u32)(p) << 16)) & 0x07E0F81Fu)
             for (int y = oy0; y < oy1; y++) {
-                const u16 *a = anim.canvas + (size_t)(y * 2) * anim.w + ex, *b = a + anim.w;
-                u16 *o = pic + (size_t)y * anim.stride;
-                for (int x = ox0; x < ox1; x++) {
-                    u32 s = SPREAD(a[2 * x]) + SPREAD(a[2 * x + 1]) + SPREAD(b[2 * x]) + SPREAD(b[2 * x + 1]);
-                    s = ((s + 0x00401002u) >> 2) & 0x07E0F81Fu;   // +2 in each channel to round, then / 4
-                    o[x] = (u16)(s | (s >> 16));
+                    shrinkPair(sl, y, ex + 2 * ox0, ex + 2 * ox1);
+                    continue;
                 }
-            }
-            #undef SPREAD
             continue;
             }
         u32 m = recip31((u32)(f * f));
@@ -521,6 +544,7 @@ static void animThreadFn(void *arg)
         // Cache both frames
         if (!caching && sl->ready) { svcSleepThread(2000000LL); continue; }   
         u64 t0 = svcGetSystemTick();
+        anim.fuse = caching ? &anim.slot[0] : NULL;
         int r = animDecode();
         // One frame
         if (r < 0 && caching) { anim.cacheDone = true; break; }  

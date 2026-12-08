@@ -127,9 +127,11 @@ static void armReceive(const Settings *s, int p, int idx)
 // Call whenever any RES/FPS change occurs to reconfigure cameras
 static void restartStream(const Settings *s)
 {
+
     const SizeOpt *z = &SIZES[s->size];
     u32 sel = activeSelect(s), ports = activePorts(s);
 
+    liveAlignCancel();
     finishReceives();
     CAMU_StopCapture(PORT_BOTH);
     waitCaptureIdle();
