@@ -21,6 +21,7 @@
 #define GPU_SAFE_WIDTHS 0
 
 #if LIVE_DEBUG_LOG
+static void dbg(const char *fmt, int a, int b, int c)
 {
     FILE *f = fopen("sdmc:/Polaris/livealign.txt", "a");
     if (!f) return;
