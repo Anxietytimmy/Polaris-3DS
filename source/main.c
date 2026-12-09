@@ -29,6 +29,10 @@
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
+// Buffer errors in a row before a restart
+#define CAM_ERRORS_RESTART 4
+// log stages of live alignment
+#define STEP(fmt, a, b) do { if (liveDbgFrames > 0) liveAlignLog(fmt, a, b); } while (0)
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -83,6 +87,10 @@ static void applyImageSettings(const Settings *s)
     CAMU_SetNoiseFilter(sel, s->noise);
 }
 
+// Buffer and stream restarts since the last good frame
+static int camErrors;     
+static int camRestarts;   
+
 static void cancelReceive(void)
 {
     for (int p = 0; p < 2; p++)
@@ -131,11 +139,15 @@ static void restartStream(const Settings *s)
     const SizeOpt *z = &SIZES[s->size];
     u32 sel = activeSelect(s), ports = activePorts(s);
 
+    STEP("restart stream", 0, 0);
     liveAlignCancel();
+    STEP("restart: live align cancelled", 0, 0);
     finishReceives();
+    STEP("restart: receives finished", 0, 0);
     CAMU_StopCapture(PORT_BOTH);
     waitCaptureIdle();
     CAMU_Activate(SELECT_NONE);
+    STEP("restart: cameras stopped", 0, 0);
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
     CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
@@ -150,6 +162,9 @@ static void restartStream(const Settings *s)
     if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
     else if (isDual(s)) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
+    // Drop errors which occur when cameras are stopped
+    svcClearEvent(errEvent[0]);
+    svcClearEvent(errEvent[1]);
     CAMU_ClearBuffer(ports);
     CAMU_StartCapture(ports);
 
@@ -158,6 +173,7 @@ static void restartStream(const Settings *s)
     if (isDual(s)) { armReceive(s, 0, 0); armReceive(s, 1, 0); }
     else 
     armReceive(s, singlePort(s), 0);
+    STEP("restart done", 0, 0);
 
 
 }
@@ -172,6 +188,25 @@ static void recoverPort(const Settings *s, int p)
     CAMU_ClearBuffer(portMask(p));
     CAMU_StartCapture(portMask(p));
     armReceive(s, p, readyIdx[p] ^ 1); // dont overwrite currently drawn frame
+}
+
+
+// Because dual locks cameras with vsync, restarting one port will lead to an eventual overflow
+// Intsead, restart both at the same time
+static void recoverBoth(const Settings *s)
+{
+    u32 ports = activePorts(s);
+    CAMU_StopCapture(ports);
+    cancelReceive();
+    waitCaptureIdle();
+    svcClearEvent(errEvent[0]);
+    svcClearEvent(errEvent[1]);
+    CAMU_ClearBuffer(ports);
+    CAMU_StartCapture(ports);
+    for (int p = 0; p < 2; p++) {
+        fresh[p] = false;
+        armReceive(s, p, readyIdx[p] ^ 1);
+    }
 }
 
 
@@ -661,17 +696,19 @@ int main(void)
         Handle wait[4];
         int kind[4], port[4], n = 0;   // 0 if error, 1 otherwise
         if (isDual(&s)) {
-            for (int p = 0; p < 2; p++) { wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++; }
             for (int p = 0; p < 2; p++) { wait[n] = camRecv[p]; kind[n] = 1; port[n] = p; n++; }
+            for (int p = 0; p < 2; p++) { wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++; }
         } else {
             int p = singlePort(&s);
-            wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++;
             wait[n] = camRecv[p]; kind[n] = 1; port[n] = p; n++;
+            wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++;
         }
         s32 which = -1;
         u64 w0 = svcGetSystemTick();
+        STEP("wait for cameras, %d handles", n, 0);
         Result r = svcWaitSynchronizationN(&which, wait, n, false, UI_WAIT_NS);
         idleTicks += svcGetSystemTick() - w0;
+        STEP("wait done, r %d which %d", (int)r, (int)which);
 
         // If a camera event doesn't appear, keep the UI independent of it.
         if (r != 0 || which < 0 || which >= n) {
@@ -683,10 +720,12 @@ int main(void)
             }
             uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
             if (uiNeedsDraw()) {
+                STEP("no frame: UI only draw", 0, 0);
                 renderBeginFrame();
                 renderBeginUi();
                 uiDrawCamera(&s);
                 renderEndFrame();
+                STEP("no frame: UI only drawn", 0, 0);
             }
             continue;
         }
@@ -694,15 +733,27 @@ int main(void)
  
         // buffer errors force a restart/recalibration
         if (kind[which] == 0) {                
+            STEP("buffer error, port %d", port[which], 0);
             svcClearEvent(errEvent[port[which]]);
-            recoverPort(&s, port[which]);
+            // Restart if enough errors are reached.
+            if (++camErrors >= CAM_ERRORS_RESTART) {
+                liveAlignLog("camera: %d buffer errors in a row, restart %d", camErrors, camRestarts + 1);
+                if (camRestarts > 0) svcSleepThread((s64)(camRestarts < 10 ? camRestarts : 10) * 20000000LL);
+                camRestarts++;
+                camErrors = 0;
+                restartStream(&s);
+            } else if (isDual(&s)) recoverBoth(&s);
+            else recoverPort(&s, port[which]);
 
             continue;
         }
    
         // Once a frame gets here, load into another buffer
         int p = port[which];
+        STEP("frame from port %d", p, 0);
         lastFrameMs = osGetTime();
+        if (camRestarts) liveAlignLog("camera: frames back after %d restarts", camRestarts, 0);
+        camErrors = camRestarts = 0;
         svcCloseHandle(camRecv[p]);
         camRecv[p] = 0;
         if (skipFrames[p] > 0){
@@ -736,6 +787,7 @@ int main(void)
             const u16 *R = liveOn ? bufs[l ^ 1][readyIdx[l ^ 1]] : NULL;
             if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
         }
+        STEP("live update done", 0, 0);
 
         // Frame recording test (Video rec/playback later)
         if (recPending) {
@@ -816,20 +868,28 @@ int main(void)
 
  
         u64 f0 = svcGetSystemTick();
+        STEP("frame begin", 0, 0);
         renderBeginFrame();
         u64 f1 = svcGetSystemTick();
+        STEP("frame begun", 0, 0);
         renderNextTextureSet();
         if (isDual(&s)) {
             int l = firstPort(&s);
             renderUploadFrame(bufs[l][readyIdx[l]], 0);
+            STEP("uploaded left", 0, 0);
             renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
         }   else {
             renderUploadFrame(bufs[p][readyIdx[p]], 0);
         }
+        STEP("uploaded", 0, 0);
         liveAlignFrame();
+        STEP("live frame done", 0, 0);
         renderFrame(&s);
+        STEP("drawn", 0, 0);
         if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); }
         renderEndFrame();
+        STEP("frame end", 0, 0);
+        if (liveDbgFrames > 0) liveDbgFrames--;
         u64 t1 = svcGetSystemTick();
  
         idleTicks += f1 - f0;

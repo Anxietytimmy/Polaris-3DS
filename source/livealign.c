@@ -14,11 +14,23 @@
 #define GPU_HALF_BYTES (320 * 240 * 2)
 #define GPU_OUT_BYTES (200 * 144 * 2)
 
-// Weird ass bug. 
-// For some reason, starting live align in 400x240 on O3DS specifically causes a full lock up
-// It doesn't happen on N3DS, and emulation cries about cache
-#define LIVE_DEBUG_LOG  1
-#define GPU_SAFE_WIDTHS 0
+
+// Weird ass bug
+// For some reason, starting live align with 400x240 on O3DS in particular with 3D active causes the entire system to lock up
+// N3DS doesn't have this problem, but on emulation it cries about cache.
+// Log writes to a file, while safe widths falls back to shrinking on the CPU instead. Slower, but functional.
+#define LIVE_DEBUG_LOG  0
+#define GPU_SAFE_WIDTHS 1
+
+int liveDbgFrames = 0;      
+static bool dbgArm = false; 
+
+#if LIVE_DEBUG_LOG
+// Guard for checking if the GPU wrote beyond its allocated buffer.
+#define GPU_GUARD (64 * 1024)   
+#else
+#define GPU_GUARD 0
+#endif
 
 #if LIVE_DEBUG_LOG
 static void dbg(const char *fmt, int a, int b, int c)
@@ -34,7 +46,32 @@ static void dbg(const char *fmt, int a, int b, int c)
 #define dbg(fmt, a, b, c) do { } while (0)
 #endif
 
+void liveAlignLog(const char *fmt, int a, int b)
+{
+#if LIVE_DEBUG_LOG
+    dbg(fmt, a, b, 0);
+#else
+    (void)fmt; (void)a; (void)b;
+#endif
+}
 
+#if LIVE_DEBUG_LOG
+// To catch overwrites, fill the oversize with a pattern
+static void guardFill(void *buf, u32 used, u32 total)
+{
+    if (used < total) memset((u8 *)buf + used, 0xA5, total - used);
+    GSPGPU_FlushDataCache(buf, total);
+}
+// Report how much farther the GPU wrote
+static void guardCheck(const char *name, void *buf, u32 used, u32 total)
+{
+    GSPGPU_InvalidateDataCache(buf, total);
+    const u8 *p = (const u8 *)buf;
+    u32 end = total;
+    while (end > used && p[end - 1] == 0xA5) end--;
+    dbg("guard %c: expected %d bytes, GPU wrote %d past that", name[0], (int)used, (int)(end - used));
+}
+#endif
 
 typedef struct {
     bool gpu;
@@ -92,8 +129,8 @@ static bool gpuSize(int w, int h, int *ds)
     int d = alignDownsampleFactor(w, h);
     *ds = d;
     if (d != 2 && d != 4) return false;
-    #if GPU_SAFE_WIDTHS
-    // Dirty mitigation for 400x240 crashes.
+#if GPU_SAFE_WIDTHS
+    // For some reason, tiled transfers need to be multiples of 32 
     if (w % 32 || (d == 4 && (w / 2) % 32)) return false;
 #endif
     if ((w / 2) % 8 || (h / 2) % 8 || (w / d) % 8 || (h / d) % 8) return false;
@@ -107,7 +144,7 @@ static bool gpuBuffers(void)
     if (!gpuTmp) gpuTmp = linearAlloc(GPU_TMP_BYTES);
     if (!gpuHalf) gpuHalf = linearAlloc(GPU_HALF_BYTES);
     for (int e = 0; e < 2; e++)
-        if (!gpuOut[e]) gpuOut[e] = linearAlloc(GPU_OUT_BYTES);
+        if (!gpuOut[e]) gpuOut[e] = linearAlloc(GPU_OUT_BYTES + GPU_GUARD);
     return gpuTmp && gpuHalf && gpuOut[0] && gpuOut[1];
 }
 
@@ -128,13 +165,22 @@ static void rgbToLuma(const u16 *src, int ow, int oh, bool flip, bool bgr, u8 *d
 // Check per resolution once so CPU/GPU agree
 static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t msgSize)
 {
-    dbg("check %dx%d ds %d: GPU shrink...", w, h, ds);
-    renderDownscale(frame, w, h, ds, gpuTmp, gpuHalf, gpuOut[0]);
-    dbg("check %dx%d ds %d: GPU shrink done", w, h, ds);
     int ow = w / ds, oh = h / ds, n = ow * oh;
     check.lastTry = osGetTime();
     // Waits outside a frame
+#if LIVE_DEBUG_LOG
+    guardFill(gpuTmp, (u32)w * h * 2, GPU_TMP_BYTES);
+    guardFill(gpuOut[0], (u32)n * 2, GPU_OUT_BYTES + GPU_GUARD);
+    if (ds == 4) guardFill(gpuHalf, (u32)(w / 2) * (h / 2) * 2, GPU_HALF_BYTES);
+#endif
+    dbg("check %dx%d ds %d: GPU shrink...", w, h, ds);
     renderDownscale(frame, w, h, ds, gpuTmp, gpuHalf, gpuOut[0]);  
+    dbg("check %dx%d ds %d: GPU shrink done", w, h, ds);
+#if LIVE_DEBUG_LOG
+    guardCheck("T", gpuTmp, (u32)w * h * 2, GPU_TMP_BYTES);
+    guardCheck("O", gpuOut[0], (u32)n * 2, GPU_OUT_BYTES + GPU_GUARD);
+    if (ds == 4) guardCheck("H", gpuHalf, (u32)(w / 2) * (h / 2) * 2, GPU_HALF_BYTES);
+#endif
     GSPGPU_InvalidateDataCache(gpuOut[0], (u32)n * 2);
     GSPGPU_InvalidateDataCache(frame, (u32)w * h * 2);
     alignDownsample(frame, w, h, lumaL);
@@ -148,9 +194,6 @@ static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t m
     }
     int best = 0;
     for (int v = 1; v < 4; v++) if (sad[v] < sad[best]) best = v;
-    dbg("check SAD best %d of %d pixels, variant %d", (int)sad[best], n, best);
-
-
 
     check.w = w; check.h = h;
     // More than 3 levels off
@@ -165,6 +208,8 @@ static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t m
         check.bgr = (best & 2) != 0;
         snprintf(msg, msgSize, " Live align: GPU shrink on");
     }
+    dbgArm = true;
+    dbg("check SAD %d per pixel x100, variant %d, verdict %d", (int)((u64)sad[best] * 100 / (u32)n), best, check.verdict);
 }
 
 
@@ -204,7 +249,6 @@ void liveAlignFrame(void)
         renderDownscale(reqFrame[1], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[1]);
         dbg("frame %dx%d ds %d: GPU shrink done", reqW, reqH, reqDs);
         gpuState = GPU_QUEUED;
-
     }
 }
 
@@ -269,7 +313,9 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     lastStart = now;
     int w = (int)view.camW, h = (int)view.camH, ds;
 
-    if (gpuSize(w, h, &ds) && gpuBuffers()) {
+    bool gpuOk = gpuSize(w, h, &ds), bufOk = gpuOk && gpuBuffers();
+    if (gpuOk && !bufOk) dbg("%dx%d: GPU buffers failed, %d KB linear free", w, h, (int)(linearSpaceFree() / 1024));
+    if (bufOk) {
         if (check.w != w || check.h != h || (check.verdict == 0 && now - check.lastTry > 2000)) {
             runCheck(left, w, h, ds, msg, msgSize);
             // Measure next frame on
@@ -278,6 +324,10 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
         if (check.verdict == 1) {
             reqFrame[0] = left; reqFrame[1] = right;
             reqW = w; reqH = h; reqDs = ds;
+            dbg("request GPU shrink %dx%d", w, h, 0);
+#if LIVE_DEBUG_LOG
+            if (dbgArm) { dbgArm = false; liveDbgFrames = 12; }
+#endif
             gpuState = GPU_REQUESTED;   
             return changed;
         }
@@ -299,8 +349,6 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     GSPGPU_InvalidateDataCache(right, bytes);
     memcpy(job.left, left, bytes);
     memcpy(job.right, right, bytes);
-    GSPGPU_FlushDataCache(job.left, bytes);
-    GSPGPU_FlushDataCache(job.right, bytes);
     job.gpu = false;
     setJobCommon(s, w, h);
     dbg("measure (CPU) on core %d, %dx%d", core, w, h);

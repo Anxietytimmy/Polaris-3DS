@@ -93,6 +93,9 @@ void layoutApplyAlign(Settings *s, const AlignResult *r, float measuredW, bool l
 // Measure the shift between the cameras; msg gets the result line for the bottom screen
 void layoutAutoAlign(Settings *s, const u16 *left, const u16 *right, char *msg, size_t msgSize)
 {
+    // Cam writes without the CPU catching, invalidate
+    GSPGPU_InvalidateDataCache(left, (u32)view.camW * (u32)view.camH * 2);
+    GSPGPU_InvalidateDataCache(right, (u32)view.camW * (u32)view.camH * 2);
     AlignResult r = runAutoAlign(left, right, (int)view.camW, (int)view.camH, focalPx(), baselineMm);
     snprintf(msg, msgSize, "%s", r.msg);
     layoutApplyAlign(s, &r, view.camW, false);

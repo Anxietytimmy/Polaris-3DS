@@ -18,4 +18,7 @@ void liveAlignCancel(void);
 
 void liveAlignExit(void); 
 
+// Write debug logs when active
+void liveAlignLog(const char *fmt, int a, int b);
+extern int liveDbgFrames;  
 #endif

@@ -144,9 +144,6 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
     int ds = alignDownsampleFactor(w, h);
     int sw = w / ds, sh = h / ds;
 
-    // Invalidate GPU caches as the CPU cares about them now
-    GSPGPU_InvalidateDataCache(left,  (u32)w * h * 2);
-    GSPGPU_InvalidateDataCache(right, (u32)w * h * 2);
     downsampleLuma(left,  w, ds, sw, sh, aaL);
     downsampleLuma(right, w, ds, sw, sh, aaR);
     return alignMeasureLuma(aaL, aaR, sw, sh, ds, w, focalPx, baselineMm, t0);
