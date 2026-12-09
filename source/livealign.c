@@ -14,6 +14,27 @@
 #define GPU_HALF_BYTES (320 * 240 * 2)
 #define GPU_OUT_BYTES (200 * 144 * 2)
 
+// Weird ass bug. 
+// For some reason, starting live align in 400x240 on O3DS specifically causes a full lock up
+// It doesn't happen on N3DS, and emulation cries about cache
+#define LIVE_DEBUG_LOG  1
+#define GPU_SAFE_WIDTHS 0
+
+#if LIVE_DEBUG_LOG
+{
+    FILE *f = fopen("sdmc:/Polaris/livealign.txt", "a");
+    if (!f) return;
+    fprintf(f, "%llu ", (unsigned long long)osGetTime());
+    fprintf(f, fmt, a, b, c);
+    fputc('\n', f);
+    fclose(f);
+}
+#else
+#define dbg(fmt, a, b, c) do { } while (0)
+#endif
+
+
+
 typedef struct {
     bool gpu;
     // Frame copies, CPU
@@ -70,6 +91,10 @@ static bool gpuSize(int w, int h, int *ds)
     int d = alignDownsampleFactor(w, h);
     *ds = d;
     if (d != 2 && d != 4) return false;
+    #if GPU_SAFE_WIDTHS
+    // Dirty mitigation for 400x240 crashes.
+    if (w % 32 || (d == 4 && (w / 2) % 32)) return false;
+#endif
     if ((w / 2) % 8 || (h / 2) % 8 || (w / d) % 8 || (h / d) % 8) return false;
     // Tiled -> linear output must be at least 64 wide
     if (w / d < 64) return false;
@@ -102,6 +127,9 @@ static void rgbToLuma(const u16 *src, int ow, int oh, bool flip, bool bgr, u8 *d
 // Check per resolution once so CPU/GPU agree
 static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t msgSize)
 {
+    dbg("check %dx%d ds %d: GPU shrink...", w, h, ds);
+    renderDownscale(frame, w, h, ds, gpuTmp, gpuHalf, gpuOut[0]);
+    dbg("check %dx%d ds %d: GPU shrink done", w, h, ds);
     int ow = w / ds, oh = h / ds, n = ow * oh;
     check.lastTry = osGetTime();
     // Waits outside a frame
@@ -119,6 +147,9 @@ static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t m
     }
     int best = 0;
     for (int v = 1; v < 4; v++) if (sad[v] < sad[best]) best = v;
+    dbg("check SAD best %d of %d pixels, variant %d", (int)sad[best], n, best);
+
+
 
     check.w = w; check.h = h;
     // More than 3 levels off
@@ -167,9 +198,12 @@ void liveAlignFrame(void)
 {
     if (gpuState == GPU_QUEUED) gpuState = GPU_READY;   
     if (gpuState == GPU_REQUESTED) {
+        dbg("frame %dx%d ds %d: GPU shrink...", reqW, reqH, reqDs);
         renderDownscale(reqFrame[0], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[0]);
         renderDownscale(reqFrame[1], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[1]);
+        dbg("frame %dx%d ds %d: GPU shrink done", reqW, reqH, reqDs);
         gpuState = GPU_QUEUED;
+
     }
 }
 
@@ -190,6 +224,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     if (jobCore >= 0 && !workersBusy(jobCore)) {
         workersWait(jobCore);   
         jobCore = -1;
+        dbg("measure done in %d ms, ok %d", (int)job.ms, job.res.ok, 0);
         if (active && job.swapLR == s->swapLR) {
             if (job.res.ok) {
                 layoutApplyAlign(s, &job.res, (float)job.w, true);
@@ -221,6 +256,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
             job.ds = reqDs; job.ow = reqW / reqDs; job.oh = reqH / reqDs;
             job.flip = check.flip; job.bgr = check.bgr;
             setJobCommon(s, reqW, reqH);
+            dbg("measure (GPU) on core %d, %dx%d", core, reqW, reqH);
             jobCore = workersStart(core, measureGpu, &job);
         }
         return changed;
@@ -266,6 +302,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     GSPGPU_FlushDataCache(job.right, bytes);
     job.gpu = false;
     setJobCommon(s, w, h);
+    dbg("measure (CPU) on core %d, %dx%d", core, w, h);
     jobCore = workersStart(core, measureCpu, &job);
     return changed;
 }
