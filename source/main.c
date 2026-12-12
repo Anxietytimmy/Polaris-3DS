@@ -303,12 +303,12 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
     case M_CAL: snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
     case M_SWAP: snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
-    case M_FMT: snprintf(out, n, "%s", s->png ? "PNG (lossless, slow)" : "JPG"); break;
+    case M_FMT: snprintf(out, n, "%s", s->png ? "PNG (slow)" : "JPG"); break;
     case M_SHUTTER: snprintf(out, n, "%s", s->shutter ? "On" : "Off"); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
-    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_FRAMES ? "RAM frames (test)" : s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
+    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_FRAMES ? "RAM frames (GIF)" : s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
     case M_CLEARRAM: { size_t kb = (ramStoreBytes() + recBytes()) / 1024;
         if (!ramStoreCount() && !recCount()) snprintf(out, n, "Nothing stored");
         else snprintf(out, n, "%d pics %d frm %lu.%luMB", ramStoreCount(), recCount(), (unsigned long)(kb / 1024), (unsigned long)(kb % 1024 * 10 / 1024));
@@ -328,7 +328,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
         break;
     case M_PDITHER: snprintf(out, n, "%s", DITHER_NAMES[s->post.dither]); break;
     case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
-    case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Inset"); break;
+    case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Insert"); break;
     case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
     case M_GIFCLEAR: snprintf(out, n, "%s", s->gifClear ? "On" : "Off"); break;
 
