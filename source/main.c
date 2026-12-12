@@ -330,6 +330,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
     case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Inset"); break;
     case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
+    case M_GIFCLEAR: snprintf(out, n, "%s", s->gifClear ? "On" : "Off"); break;
 
     }
 }
@@ -449,6 +450,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_RAW: s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
     case M_FBVIEW : s->fbSide = !s->fbSide; return false;
     case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
+    case M_GIFCLEAR: s->gifClear = !s->gifClear; return false;
 
 
     case M_AE: s->autoExp = !s->autoExp; break;
@@ -567,6 +569,7 @@ int main(void)
     u64 lastFrameMs = osGetTime();
     bool wasSaving = false;
     bool wasGif = false;
+    bool gifRunning = false;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
@@ -621,8 +624,17 @@ int main(void)
             if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
             if ((kDown & KEY_A) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
-                gifStart(&s);
+                if (gifStart(&s)) gifRunning = true;
                 refreshGalleryText();
+            }
+            if (gifRunning && !gifBusy()) {
+                gifRunning = false;
+                if (s.gifClear && !gifLastFailed() && recCount() > 0) {
+                    recClear();
+                    snprintf(recSaveMsg, sizeof recSaveMsg, "Recorded frames deleted");
+                    galleryRescan(gifLastNumber());
+                    refreshGalleryText();
+                }    
             }
             // Update the GIF progress line when it changes
             if (gifProgressKey() != gifKeyShown) { gifKeyShown = gifProgressKey(); refreshGalleryText(); }  

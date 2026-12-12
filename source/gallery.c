@@ -761,13 +761,18 @@ bool galleryTick(void)
 void galleryClose(void) { animClose(); }
 
 // Free slots
-void galleryFree(void)
+static void freeNames(void)
 {
-    animClose();
     for (int i = 0; i < galCount; i++) free(galFiles[i]);
     free(galFiles);
     galFiles = NULL;
     galCount = 0;
+}
+
+void galleryFree(void)
+{
+    animClose();
+    freeNames();
 }
 
 #define RAM_PREFIX "ram:"
@@ -780,7 +785,7 @@ static bool isRec(const char *n) { return !strncmp(n, REC_PREFIX, 4); }
 
 static void galleryScan(void)
 {
-    galleryFree();
+    freeNames();
     galFiles = malloc(MAX_PHOTOS * sizeof(char *));
     if (!galFiles) return;
     DIR *d = opendir(PHOTO_DIR);
@@ -949,6 +954,35 @@ void galleryOpen(void)
 {
     galleryScan();
     galIdx = galCount > 0 ? galCount - 1 : 0;
+    galleryLoad(galIdx);
+}
+
+// List to keep track of the correct number after frames are deleted
+// If a gif is playing then it stays on picture displaying, otherwise shows GIF saved, photo # and gifnum
+// Otherwise just gets the newest data
+void galleryRescan(int gifNum)
+{
+    char *cur = galCount > 0 && !isRec(galFiles[galIdx]) ? strdup(galFiles[galIdx]) : NULL;
+    galleryScan();
+    int pick = -1;
+    for (int i = 0; cur && i < galCount; i++)
+        if (!strcmp(galFiles[i], cur)) {
+            pick = i;
+            break;
+        }
+    free(cur);
+    if (pick >= 0) {
+        galIdx = pick;
+        return;
+    }
+    char pre[12];
+    snprintf(pre, sizeof pre, "POL_%04d", gifNum);
+    for (int i = 0; i < galCount; i++)
+        if (!strncmp(galFiles[i], pre, 8) && isGifName(galFiles[i])) {
+            pick = i;
+            break;
+        }
+    galIdx = pick >= 0 ? pick : (galCount > 0 ? galCount - 1 : 0);
     galleryLoad(galIdx);
 }
 

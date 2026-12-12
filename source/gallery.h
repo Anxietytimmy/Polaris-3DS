@@ -9,6 +9,7 @@ void galleryInfoText(char *out, size_t n);
 bool galleryPictureSize(int *w, int *h);
 bool galleryIsStereo(void);
 bool galleryOnRecording(void);
+void galleryRescan(int gifNum);
 void galleryFree(void);
 bool galleryTick(void);
 void galleryClose(void);
