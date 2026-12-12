@@ -31,7 +31,7 @@
 static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Post",  "Dual/3D", "Info" };
 static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
     { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, M_FBVIEW },
-    { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, -1 },
+    { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, M_GIFCLEAR },
     { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM },
     { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER },
     { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN },

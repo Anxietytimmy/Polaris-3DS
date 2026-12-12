@@ -134,18 +134,20 @@ typedef struct {
     bool raw;
     bool fbSide;
     bool gifHalf;
+    bool gifClear;
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
-    M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_COUNT };
+    M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
-    "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size"
+    "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
+    "Delete after GIF"
 };
 
 // Small helper functions

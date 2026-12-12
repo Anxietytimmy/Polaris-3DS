@@ -418,6 +418,7 @@ bool gifStart(const Settings *s)
 }
 
 bool gifBusy(void) { return gifState == GIF_BUSY; }
+int gifLastNumber(void) { return gifNum; }
 bool gifLastFailed(void) { return gifState == GIF_FAILED || gifState == GIF_STOPPED; }
 
 void gifCancel(void)

@@ -12,5 +12,6 @@ void gifCancel(void);
 
 void gifStatusText(char *out, size_t n);
 int gifProgressKey(void);
+int gifLastNumber(void);
 
 #endif
