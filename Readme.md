@@ -12,6 +12,7 @@
 - Extension depends on distance to subject and 3DS model.
 - Take pictures from both an outer and the inner camera simultaniously.
 - Save images as JPG, PNG or RAW (.DNG).
+- Save GIFs from frames dumped into memory.
 - Apply various effects to images, simple ones like color filters to denoising and dithering effects
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
@@ -47,9 +48,11 @@
 
 ### Front + Back
 - Uses the front and Outer2 (usually left) camera at the same time.
-- The inner camera is shown in a smaller window at the bottom right of the image
-- Pictures will be taken at the same time at both cameras and saved as seperate files
+- The view can be configured to either the outer camera as a background with the front camera as an insert.
+- Saving with the side by side view will save both images as one large image.
+- Insert will instead save them seperately.
 - Low light stacking is disabled in this mode. 
+- Gif saving in this mode will not stitch both together, only saving one camera.
 
 ## Image settings
 ### Auto Exposure/Exposure
@@ -64,10 +67,17 @@
 - Toggles the camera's default Noise Filter on or off
 - Off can reduce the time taken when writing images and is recommend to be off for stacking
 
+### Gif Size
+- Save GIFS as full size or half size
+- Relative to the saved resolution
+
+### Delete after GIF
+- Delete frames in memory after the GIF is done saving
+
 ## Photo settings
 ### Low Light
 - Controls the amount of frames stacked for low light conditons
-- At 32frames, there is an option to instead stack images for denoising only
+- At 16frames, there is an option to instead stack images for denoising only
 - Dependiong on the mode, it will also use both cameras to increase its effect.
 
 ### Photo format
@@ -83,6 +93,7 @@
 - Sets save location, either the SD card or RAM
 - RAM has 16MB for saving images, only really inteded for testing.
 - RAM Frames will take as many frames as possible until the memory is full, the images can then be dumped into the SD card if desired.
+- Recording frames into memory will allow the user to then save them as a GIF.
 - The amount of frames is entirely dependent on the chosen photo mode, resolution and memory mode
 - O3DS supports 64 or 80MB modes, while N3DS supports 124 or 178MB modes.
 
@@ -126,6 +137,8 @@
 ### Live Align
 - Controls realtime alignment of the camera view for Dual/3D Mode
 - On all models, it samples 30 times per second and adjusts accordingly.
+- On O3DS, for some reason 400x240 in 3D crashes live align entirely.
+- To get around this, 400x240 scaling falls back on the CPU, which is much slower.
 
 ## Info
 ### Calibration
