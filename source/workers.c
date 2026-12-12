@@ -18,6 +18,7 @@ typedef struct {
     void (*task)(void *);
     void *taskArg;
     volatile u32 busyTicks;   
+    volatile u32 taskSeq, doneSeq;
 } Worker;
 
 static Worker workers[WORKERS_MAX];
@@ -26,6 +27,16 @@ static int numWorkers = 0;
 static inline bool isBusy(Worker *w) { return __atomic_load_n(&w->busy, __ATOMIC_ACQUIRE); }
 static inline void setFree(Worker *w) { __atomic_store_n(&w->busy, false, __ATOMIC_RELEASE); }
 
+// Try to get a free worker, both main/photo can look for one
+static inline bool tryClaim(Worker *w)
+{
+    bool expect = false;
+    return __atomic_compare_exchange_n(&w->busy, &expect, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+// To prevent more multicore insanity, jobs are locked and only one can be handed out at a time
+// Whatever second caller runs in range alone
+static volatile int jobLock = 0;
 
 // Current parallelFor, helpers get chunks from next until n gets passed
 // Slow cores do ferwer chunks by default
@@ -37,7 +48,8 @@ static struct {
     volatile int next;
 } job;
 
-
+// You've got
+// The most beautiful diamond eyes
 static void runChunks(int slot)
 {
     for (;;) {
@@ -63,6 +75,7 @@ static void workerMain(void *arg)
         if (mode == 1) runChunks(slot);
         else if (mode == 2 && w->task) w->task(w->taskArg);
         __atomic_fetch_add(&w->busyTicks, (u32)(svcGetSystemTick() - t0), __ATOMIC_RELAXED);
+        if (mode == 2) __atomic_store_n(&w->doneSeq, w->taskSeq, __ATOMIC_RELEASE);
         w->mode = 0;
         // Sync results, then signal completion
         __sync_synchronize();            
@@ -129,7 +142,6 @@ bool workersHasCore(int core) { return findCore(core) != NULL; }
 // Hey look its that one game
 static void dispatch(Worker *w, int mode)
 {
-    w->busy = true;
     w->mode = mode;
     LightEvent_Clear(&w->done);
     __sync_synchronize();
@@ -141,11 +153,21 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
     if (n <= 0) return;
     if (minChunk < 1) minChunk = 1;
 
+    if (n <= minChunk || __atomic_exchange_n(&jobLock, 1, __ATOMIC_ACQUIRE))
+    {
+        fn(0, n, 0, arg);
+        return;
+    }
+
     Worker *help[WORKERS_MAX];
     int nh = 0;
     for (int i = 0; i < numWorkers; i++)
-        if (!isBusy(&workers[i])) help[nh++] = &workers[i];
-    if (nh == 0 || n <= minChunk) { fn(0, n, 0, arg); return; }
+        if (tryClaim(&workers[i])) help[nh++] = &workers[i];
+    if (nh == 0) {
+        __atomic_store_n(&jobLock, 0, __ATOMIC_RELEASE);
+        fn(0, n, 0, arg);
+        return;
+    }
 
     // 4 Chunks per thread as a minimum
     int chunk = n / ((nh + 1) * 4);
@@ -160,7 +182,8 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
         setFree(help[i]);                    
     }
     // Sync helper writes
-    __sync_synchronize();                         
+    __sync_synchronize();     
+    __atomic_store_n(&jobLock, 0, __ATOMIC_RELEASE);                    
 }
 
 int workersStart(int core, void (*fn)(void *), void *arg)
@@ -168,31 +191,38 @@ int workersStart(int core, void (*fn)(void *), void *arg)
     Worker *w = NULL;
     if (core >= 0) {
         w = findCore(core);
-        if (w && isBusy(w)) w = NULL;
+        for (int k = 0; w && !tryClaim(w); k++){
+            if (k == 20 || __atomic_load_n(&w->doneSeq, __ATOMIC_ACQUIRE) != w->taskSeq) {
+                w = NULL;
+                break;
+            }
+            svcSleepThread(50 * 1000);
+        }
     } else {
-        for (int i = 0; i < numWorkers && !w; i++)   
-            if (!isBusy(&workers[i])) w = &workers[i];
+        for (int i = 0; i < numWorkers && !w; i++)
+            if (tryClaim(&workers[i])) w = &workers[i];
     }
     if (!w) return -1;
     w->task = fn;
     w->taskArg = arg;
+    w->taskSeq++;
     dispatch(w, 2);
     return w->core;
 }
 
+// Catch if the last task on core X is still running
 bool workersBusy(int core)
 {
     Worker *w = findCore(core);
-    return w && isBusy(w);
+    return w && __atomic_load_n(&w->doneSeq, __ATOMIC_ACQUIRE) != w->taskSeq;
 }
+
 
 void workersWait(int core)
 {
     Worker *w = findCore(core);
-    if (w && isBusy(w)) {
+    while (w && __atomic_load_n(&w->doneSeq, __ATOMIC_ACQUIRE) != w->taskSeq)
         LightEvent_Wait(&w->done);
-        setFree(w);
-    }
     __sync_synchronize();
 }
 
