@@ -149,6 +149,13 @@ static bool reassert(void)
     return start();
 }
 
+void irledRefresh(void)
+{
+    if (!wanted || !supported) return;
+    reassert();
+    refreshIn = 15;
+}
+
 
 void irledUpdate(bool stereo)
 {
