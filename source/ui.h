@@ -21,6 +21,8 @@ typedef enum {
     UI_GAL_NEXT,
     UI_GAL_TAB,
     UI_GAL_PICK,   
+    UI_GAL_SAVE,
+    UI_PROMPT,
 } UiKind;
 
 typedef struct { UiKind kind; int item, dir; } UiAction;
@@ -48,6 +50,11 @@ void uiSetGallery(const char *text);
 void uiSetGalleryStatus(const char *line);
 int uiGalleryTab(void);
 void uiSetGalleryTab(int tab);
+void uiSetGallerySave(int state);
+
+void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int focus);
+void uiPromptClose(void);
+int  uiPromptId(void); 
 
 void uiInvalidate(void);            // redraw on the next frame
 bool uiNeedsDraw(void);

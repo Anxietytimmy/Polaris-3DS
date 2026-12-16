@@ -64,6 +64,22 @@ static char infoText[640], galText[320];
 static char galStatus[64];
 static int galTab = GTAB_PHOTOS;
 static const char *const GTAB_NAMES[NUM_GTABS] = { "Photos", "RAM", "Info" };
+static int galSave = 0;
+
+static const int GBTN3_X[3] = { 6, 102, 224 }, GBTN3_W[3] = { 90, 116, 90 };
+static const int GBTN4_X[4] = { 6, 60, 174, 266 }, GBTN4_W[4] = { 48, 108, 86, 48 };
+
+
+// Save prompt
+#define PROMPT_X 16
+#define PROMPT_Y 52
+#define PROMPT_W (SCR_W - 32)
+#define PROMPT_H 128
+#define PROMPT_BTN_H 28
+static int promptId = 0, promptN = 0, promptFocus = 0;
+static char promptMsg[160];
+static char promptOpt[3][24];
+
 
 
 // Only show DUAL settings if we are actually in DUAL, insane concept
@@ -200,6 +216,29 @@ void uiSetGallery(const char *t) { setText(galText, sizeof galText, t); }
 void uiSetGalleryStatus(const char *t) { setText(galStatus, sizeof galStatus, t); }
 int  uiGalleryTab(void) { return galTab; }
 void uiSetGalleryTab(int t) { if (t >= 0 && t < NUM_GTABS && t != galTab) { galTab = t; dirty = true; } }
+void uiSetGallerySave(int st) { if (st != galSave) { galSave = st; dirty = true; } }
+
+void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int focus)
+{
+    if (n > 3) n = 3;
+    promptId = id;
+    promptN = n;
+    promptFocus = focus >= 0 && focus < n ? focus : 0;
+    snprintf(promptMsg, sizeof promptMsg, "%s", msg);
+    for (int i = 0; i < n; i++) snprintf(promptOpt[i], sizeof promptOpt[i], "%s", choices[i]);
+    dirty = true;
+}
+void uiPromptClose(void) { if (promptId) { promptId = 0; dirty = true; } }
+int  uiPromptId(void) { return promptId; }
+
+// Choices along prompt 
+static void promptBtn(int i, int *x, int *w)
+{
+    int inner = PROMPT_W - 16, gap = 8;
+    *w = (inner - gap * (promptN - 1)) / promptN;
+    *x = PROMPT_X + 8 + i * (*w + gap);
+}
+
 
 // Top left of thumbnail
 static void cellPos(int i, float *x, float *y)
@@ -271,6 +310,23 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
 UiAction uiGalleryInput(u32 kDown)
 {
     UiAction a = { UI_NONE, 0, 0 };
+    if (promptId) {
+        if (kDown & KEY_LEFT)  { promptFocus = promptFocus > 0 ? promptFocus - 1 : promptN - 1; dirty = true; }
+        if (kDown & KEY_RIGHT) { promptFocus = promptFocus + 1 < promptN ? promptFocus + 1 : 0; dirty = true; }
+        if (kDown & KEY_A) { a.kind = UI_PROMPT; a.item = promptFocus; return a; }
+        if (kDown & KEY_B) { a.kind = UI_PROMPT; a.item = -1; return a; }
+        if (kDown & KEY_TOUCH) {
+            touchPosition tp;
+            hidTouchRead(&tp);
+            int by = PROMPT_Y + PROMPT_H - PROMPT_BTN_H - 8;
+            for (int i = 0; i < promptN; i++) {
+                int x, w;
+                promptBtn(i, &x, &w);
+                if (inRect(tp.px, tp.py, x, by, w, PROMPT_BTN_H)) { a.kind = UI_PROMPT; a.item = i; return a; }
+            }
+        }
+        return a;
+    }
     if (!(kDown & KEY_TOUCH)) return a;
     touchPosition tp;
     hidTouchRead(&tp);
@@ -279,11 +335,21 @@ UiAction uiGalleryInput(u32 kDown)
         if (i >= 0 && i < NUM_GTABS) { a.kind = UI_GAL_TAB; a.item = i; }
         return a;
     }
-    for (int i = 0; i < 3; i++)
-        if (inRect(tp.px, tp.py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H)) {
-            a.kind = i == 0 ? UI_GAL_PREV : i == 1 ? UI_GALLERY : UI_GAL_NEXT;
-            return a;
-        }
+    if (galSave) {
+        static const UiKind KIND4[4] = { UI_GAL_PREV, UI_GALLERY, UI_GAL_SAVE, UI_GAL_NEXT };
+        for (int i = 0; i < 4; i++)
+            if (inRect(tp.px, tp.py, GBTN4_X[i], BTN_Y, GBTN4_W[i], BTN_H)) {
+                if (KIND4[i] == UI_GAL_SAVE && galSave != 1) return a;   // greyed out
+                a.kind = KIND4[i];
+                return a;
+            }
+    } else {
+        for (int i = 0; i < 3; i++)
+            if (inRect(tp.px, tp.py, GBTN3_X[i], BTN_Y, GBTN3_W[i], BTN_H)) {
+                a.kind = i == 0 ? UI_GAL_PREV : i == 1 ? UI_GALLERY : UI_GAL_NEXT;
+                return a;
+            }
+    }
     // Tap a thumbnail
     if (galTab != GTAB_INFO)
         for (int i = 0; i < THUMB_PAGE; i++) {
@@ -441,7 +507,30 @@ void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages)
         }
     }
 
-    button(BTN_X[0], BTN_W[0], "< Page", COL_BTN, COL_TEXT);
-    button(BTN_X[1], BTN_W[1], "Back to camera", COL_PRIMARY, COL_TEXT);
-    button(BTN_X[2], BTN_W[2], "Page >", COL_BTN, COL_TEXT);
+    if (galSave) {
+        button(GBTN4_X[0], GBTN4_W[0], "<", COL_BTN, COL_TEXT);
+        button(GBTN4_X[1], GBTN4_W[1], "Back to camera", COL_PRIMARY, COL_TEXT);
+        button(GBTN4_X[2], GBTN4_W[2], galSave == 1 ? "Save..." : "Saving", COL_BTN, galSave == 1 ? COL_TEXT : COL_DIM);
+        button(GBTN4_X[3], GBTN4_W[3], ">", COL_BTN, COL_TEXT);
+    } else {
+        button(GBTN3_X[0], GBTN3_W[0], "< Page", COL_BTN, COL_TEXT);
+        button(GBTN3_X[1], GBTN3_W[1], "Back to camera", COL_PRIMARY, COL_TEXT);
+        button(GBTN3_X[2], GBTN3_W[2], "Page >", COL_BTN, COL_TEXT);
+    }
+
+    // Prompt on top of everything: dim the screen, then the box and its choices
+    if (promptId) {
+        C2D_DrawRectSolid(0, 0, 0.5f, SCR_W, SCR_H, C2D_Color32(0, 0, 0, 0xB0));
+        roundRect(PROMPT_X, PROMPT_Y, PROMPT_W, PROMPT_H, 6, COL_ROW);
+        outline(PROMPT_X, PROMPT_Y, PROMPT_W, PROMPT_H, COL_BTN);
+        drawLines(promptMsg, PROMPT_X + 10, PROMPT_Y + 10, 15, 0.48f, COL_TEXT, 5, PROMPT_W - 20);
+        int by = PROMPT_Y + PROMPT_H - PROMPT_BTN_H - 8;
+        for (int i = 0; i < promptN; i++) {
+            int x, w;
+            promptBtn(i, &x, &w);
+            roundRect(x, by, w, PROMPT_BTN_H, 5, i == promptFocus ? COL_ON_BG : COL_BTN);
+            if (i == promptFocus) outline(x, by, w, PROMPT_BTN_H, COL_FOCUS);
+            text(promptOpt[i], x + w * 0.5f, by + 7, 0.5f, i == promptFocus ? COL_ON_TEXT : COL_TEXT, 1, w - 8);
+        }
+    }
 }

@@ -289,6 +289,55 @@ static void galleryPick(int i)
     uiInvalidate();
 }
 
+enum { PROMPT_NONE, PROMPT_SAVE, PROMPT_CLEAR };
+static bool gifRunning = false;
+static int clearGifNum = -1;
+
+static void startGifSave(const Settings *s)
+{
+    if (recSaveNext >= 0 || gifBusy() || recCount() == 0) return;
+    if (gifStart(s)) gifRunning = true;
+    refreshGalleryText();
+}
+
+static void startFramesSave(void)
+{
+    if (recSaveNext >= 0 || gifBusy() || recCount() == 0) return;
+    recSaveNext = 0;
+    recSaveFailed = 0;
+    recSaveMsg[0] = '\0';
+    refreshGalleryText();
+}
+
+// Drop recorded frames, then display saved contents
+static void clearFrames(int gifNum)
+{
+    thumbsIdle();   
+    recClear();
+    snprintf(recSaveMsg, sizeof recSaveMsg, "Recorded frames deleted");
+    galleryRescan(gifNum);
+    if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
+    refreshGalleryText();
+}
+
+// Saved frames, clear or keep
+static void afterSave(const Settings *s, int gifNum, int failed)
+{
+    if (recCount() == 0 || s->gifClear == CLEAR_NEVER) return;
+    if (s->gifClear == CLEAR_ALWAYS) {
+        // If some frames failed, retry
+        if (!failed) clearFrames(gifNum);  
+        return;
+    }
+    char msg[120];
+    snprintf(msg, sizeof msg, "%s\n\nClear the %d frames from RAM?",
+             gifNum >= 0 ? "GIF saved." : failed ? "Frames saved, but some failed." : "Frames saved to the SD card.", recCount());
+    static const char *const opts[2] = { "Clear", "Keep" };
+    clearGifNum = gifNum;
+    uiPromptOpen(PROMPT_CLEAR, msg, opts, 2, 1);   // Keep is default
+}
+
+
 static void enterGallery(void)
 {
     // Wait in case a picture is still being saved
@@ -355,7 +404,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_RAW: snprintf(out, n, "%s", s->raw ? "On" : "Off"); break;
     case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Insert"); break;
     case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
-    case M_GIFCLEAR: snprintf(out, n, "%s", s->gifClear ? "On" : "Off"); break;
+    case M_GIFCLEAR: snprintf(out, n, "%s", CLEAR_NAMES[s->gifClear < NUM_CLEARS ? s->gifClear : 0]); break;
 
     }
 }
@@ -475,8 +524,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_RAW: s->raw = !s->raw; photoPrepareRaw(s->raw); return false;
     case M_FBVIEW : s->fbSide = !s->fbSide; return false;
     case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
-    case M_GIFCLEAR: s->gifClear = !s->gifClear; return false;
-
+    case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
 
     case M_AE: s->autoExp = !s->autoExp; break;
     case M_EXP: s->exposure += dir;
@@ -596,7 +644,6 @@ int main(void)
     u64 lastFrameMs = osGetTime();
     bool wasSaving = false;
     bool wasGif = false;
-    bool gifRunning = false;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
@@ -619,7 +666,7 @@ int main(void)
             wasGif = gifBusy();
             ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
         }
-        if ((kDown & KEY_B) || ua.kind == UI_GALLERY) {
+        if (((kDown & KEY_B) && !uiPromptId()) || ua.kind == UI_GALLERY) {
             if (recActive()) { recStop("gallery"); recStatusText(alignMsg, sizeof alignMsg); }
             recPending = false;
             if (stacking) {
@@ -635,6 +682,7 @@ int main(void)
                 if (recSaveNext >= 0) snprintf(recSaveMsg, sizeof recSaveMsg, "Saving stopped at %d / %d", recSaveNext, recCount());
                 recSaveNext = -1;
                 gifCancel();
+                uiPromptClose();
                 galleryClose();
                 // Restart cameras
                 galPending = 0;
@@ -645,7 +693,19 @@ int main(void)
             uiInvalidate();
         }
         if (gallery) {
-            // 
+            //  If a prompt is open, give inputs priority
+            if (uiPromptId()) {
+                if (ua.kind == UI_PROMPT) {
+                    int id = uiPromptId(), pick = ua.item;
+                    uiPromptClose();
+                    if (id == PROMPT_SAVE) {
+                        if (pick == 0) startGifSave(&s);
+                        else if (pick == 1) startFramesSave();
+                    } else if (id == PROMPT_CLEAR && pick == 0) {
+                        clearFrames(clearGifNum);
+                    }
+                }
+            } else {
             {
                 int count = galleryCount(), cur = gallerySel();
                 int col = cur % THUMB_PAGE, lastFirst = count > 0 ? (count - 1) / THUMB_PAGE * THUMB_PAGE : 0;
@@ -674,31 +734,24 @@ int main(void)
                     uiInvalidate();
                 }
             }
-            if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
-            if ((kDown & KEY_A) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
-                if (gifStart(&s)) gifRunning = true;
-                refreshGalleryText();
+            if (ua.kind == UI_GAL_SAVE && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
+                char msg[64];
+                snprintf(msg, sizeof msg, "Save the %d recorded frames", recCount());
+                static const char *const opts[3] = { "As GIF", "Frames to SD", "Cancel" };
+                uiPromptOpen(PROMPT_SAVE, msg, opts, 3, 0);
             }
+            if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
+            if ((kDown & KEY_A) && galleryOnRecording()) startGifSave(&s);
+            if ((kDown & KEY_Y) && galleryOnRecording()) startFramesSave();
+            }   // no prompt open
             if (gifRunning && !gifBusy()) {
                 gifRunning = false;
-                if (s.gifClear && !gifLastFailed() && recCount() > 0) {
-                    thumbsIdle();   // the thumbnail thread may be reading a frame
-                    recClear();
-                    snprintf(recSaveMsg, sizeof recSaveMsg, "Recorded frames deleted");
-                    galleryRescan(gifLastNumber());
-                    if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
-                    refreshGalleryText();
-                }    
+                if (!gifLastFailed()) afterSave(&s, gifLastNumber(), 0);
             }
+
 
             // Update the GIF progress line when it changes
             if (gifProgressKey() != gifKeyShown) { gifKeyShown = gifProgressKey(); refreshGalleryText(); }  
-            if ((kDown & KEY_Y) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
-                recSaveNext = 0;
-                recSaveFailed = 0;
-                recSaveMsg[0] = '\0';
-                refreshGalleryText();
-            }
             if (recSaveNext >= 0 && !photoBusy()) {
                 if (recSaveNext > 0 && photoLastFailed()) recSaveFailed++;
                 if (recSaveNext < recCount()) {
@@ -710,9 +763,11 @@ int main(void)
                 } else {
                     snprintf(recSaveMsg, sizeof recSaveMsg, "Saved %d frames to SD%s", recCount() - recSaveFailed, recSaveFailed ? " (some failed)" : "");
                     recSaveNext = -1;
+                    afterSave(&s, -1, recSaveFailed);
                 }
                 refreshGalleryText();
             }
+
 
             if (galleryTick()) refreshGalleryText();
             renderSetStereo(galleryIsStereo(), s.wide);
@@ -720,6 +775,7 @@ int main(void)
             int gw = 0, gh = 0;
             galleryPictureSize(&gw, &gh);
             renderGallery(gw, gh);
+            uiSetGallerySave(galleryTab() == 1 && galPending != GAL_TAB && recCount() > 0 ? (gifBusy() || recSaveNext >= 0 ? 2 : 1) : 0);
             // Thumbnails for the page selected
             {
                 const char *keys[THUMB_PAGE];

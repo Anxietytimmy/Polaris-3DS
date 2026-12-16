@@ -96,6 +96,10 @@ static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
 enum { SAVE_SD, SAVE_RAM, SAVE_FRAMES };
 
+// Handling of recorded frames once saved
+enum { CLEAR_ASK, CLEAR_ALWAYS, CLEAR_NEVER, NUM_CLEARS };
+static const char *const CLEAR_NAMES[NUM_CLEARS] = { "Ask", "Always", "Never" };
+
 // Post process
 typedef struct { const char *name; bool mono; u8 mul[3], add[3]; } ColorOpt;
 static const ColorOpt COLORS[] = {
@@ -134,7 +138,7 @@ typedef struct {
     bool raw;
     bool fbSide;
     bool gifHalf;
-    bool gifClear;
+    u8 gifClear;
 } Settings;
 
 // Menu items
@@ -147,7 +151,7 @@ static const char  *const MENU_LABELS[M_COUNT] = {
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Delete after GIF"
+    "Clear after save"
 };
 
 // Small helper functions
