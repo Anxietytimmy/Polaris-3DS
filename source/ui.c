@@ -5,6 +5,7 @@
 #include "settings.h"
 #include "ui.h"
 #include "thumbs.h"
+#include "irled.h"
 
 // Element sizes
 #define SCR_W 320
@@ -13,7 +14,7 @@
 #define ROW_Y0 30
 #define ROW_STEP 30
 #define ROW_H 26
-#define MAX_ROWS 6
+#define MAX_ROWS 7
 #define BTN_Y 206
 #define BTN_H 28
 #define GRID_X0 8
@@ -39,17 +40,17 @@
 // Settings per tab
 static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Post",  "Dual/3D", "Info" };
 static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
-    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, M_FBVIEW },
-    { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, M_GIFCLEAR },
-    { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM },
-    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER },
-    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN },
-    { -1, -1, -1, -1, -1, -1 },  
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, M_FBVIEW, M_IRLED },
+    { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, M_GIFCLEAR, -1 },
+    { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM, -1 },
+    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
+    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1 },
+    { -1, -1, -1, -1, -1, -1, -1 },  
 };
 
 // Row spacing
-static int rowStep(int rows) { return rows > 5 ? 25 : ROW_STEP; }
-static int rowH(int rows)    { return rows > 5 ? 22 : ROW_H; }
+static int rowStep(int rows) { return rows > 6 ? 24 : rows > 5 ? 25 : ROW_STEP; }
+static int rowH(int rows) { return rows > 6 ? 21 : rows > 5 ? 22 : ROW_H; }
 
 
 static UiValueFn valueFn;
@@ -100,6 +101,7 @@ static int rowCount(int t)
     if (t == TAB_INFO) return 1;
     int n = 0;
     while (n < MAX_ROWS && TAB_ITEMS[t][n] >= 0) n++;
+    if (n > 0 && TAB_ITEMS[t][n - 1] == M_IRLED && !irledSupported()) n--;
     return n;
 }
 

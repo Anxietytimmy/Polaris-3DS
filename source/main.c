@@ -27,6 +27,7 @@
 #include "led.h"
 #include "gifsave.h"
 #include "thumbs.h"
+#include "irled.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -405,6 +406,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_FBVIEW : snprintf(out, n, "%s", s->fbSide ? "Side by side" : "Insert"); break;
     case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
     case M_GIFCLEAR: snprintf(out, n, "%s", CLEAR_NAMES[s->gifClear < NUM_CLEARS ? s->gifClear : 0]); break;
+    case M_IRLED: snprintf(out, n, "%s", s->irLed ? "On" : "Off"); break;
 
     }
 }
@@ -525,6 +527,15 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_FBVIEW : s->fbSide = !s->fbSide; return false;
     case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
     case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
+    case M_IRLED:
+        if (!irledSupported()) return false;
+        s->irLed = !s->irLed;
+        if (!irledSet(s->irLed)) {
+            s->irLed = false;
+            snprintf(alignMsg, sizeof alignMsg, " IR LED unavailable");
+        }
+        return false;
+
 
     case M_AE: s->autoExp = !s->autoExp; break;
     case M_EXP: s->exposure += dir;
@@ -602,6 +613,7 @@ int main(void)
     workersInit();
     uiInit(valueText);
     ledInit();
+    irledInit(model != CFG_MODEL_N2DSXL);
     photoInit();
     thumbsInit();
 
@@ -614,6 +626,7 @@ int main(void)
             gspWaitForVBlank();
         }
         ledExit();
+        irledExit();
         thumbsExit();
         workersExit();
         uiExit();
@@ -655,6 +668,8 @@ int main(void)
         hidScanInput();
         u32 kDown = hidKeysDown();
         if (kDown & KEY_START) break;
+        irledUpdate(renderStereoOn() && osGet3DSliderState() > 0.0f);
+
 
         UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
 
@@ -1072,6 +1087,7 @@ int main(void)
     ramStoreClear();
     recClear();
     ledExit();
+    irledExit();
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     CAMU_Activate(SELECT_NONE);
