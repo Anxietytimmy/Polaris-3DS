@@ -23,6 +23,7 @@
 #define PIX_PATH THUMB_DIR "/pixels.bin"
 // Amount of thumbnails loaded in memory, will test later with varying sizes
 #define KEEP 48
+#define KEY_MAX 80
 #define NAME_MAX_SD 40
 #define TEX_SIZE 256
 
@@ -89,12 +90,12 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
     spans(sh, oh, ys);
     int ox = (THUMB_W - ow) / 2, oy = (THUMB_H - oh) / 2;
     memset(out, 0, THUMB_BYTES);
-    for (int y = 0; < oh; y++)
+    for (int y = 0; y < oh; y++)
         for (int x = 0; x < ow; x++) {
             u32 r = 0, g = 0, b = 0;
             for (int yy = ys[y]; yy < ys[y + 1]; yy ++) {
                 const u8 *p = src + ((size_t)yy * stride + xs[x]) * 3;
-                for (int xx = xs[x]; xx < xs[x + 1]; x++) *3; {
+                for (int xx = xs[x]; xx < xs[x + 1]; x++, p += 3); {
                     r += p[0];
                     g += p[1];
                     b += p[2];
@@ -109,7 +110,7 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
 }
 
 // Same but for usual 565 frames
-static void shrink565(const u8 *src, int stride, int sw, int sh, u16 *out)
+static void shrink565(const u16 *src, int stride, int sw, int sh, u16 *out)
 {
     int ow, oh, xs[THUMB_W + 1], ys[THUMB_H + 1];
     fitSize(sw, sh, &ow, &oh);
@@ -154,4 +155,225 @@ static void cacheOpen(void)
     mkdir(THUMB_DIR, 0777);
     pixF = openRW(PIX_PATH);
     idxF = openRW(IDX_PATH);
+    if(!pixF || !idxF) {
+        if (pixF) fclose(pixF);
+        if (idxF) fclose(idxF);
+        pixF = idxF = NULL;
+        return;
+    }
+    fseek(pixF, 0, SEEK_END);
+    pixSlots = (u32)(ftell(pixF) / THUMB_BYTES);
+    fseek(idxF, 0, SEEK_END);
+    long n = ftell(idxF) / (long)sizeof(IdxEnt);
+    idxCap = (int)n + 64;
+    idx = malloc((size_t)idxCap * sizeof(IdxEnt));
+    if (!idx) {
+        // If an index is not present, drop cache, we would overwrite otherwise
+        fclose(pixF);
+        fclose(idxF);
+        pixF = idxF = NULL;
+        idxCap = 0;
+        return;
+    }
+    fseek(idxF, 0, SEEK_SET);
+    n = (long)fread(idx, sizeof(IdxEnt), (size_t)n, idxF);
+    // Keep entries until a corrupt one is reached
+    // by then, overwrite
+    int i = 0;
+    while (i < n && idx[i].slot < pixSlots && memchr(idx[i].name, 0, NAME_MAX_SD)) i++;
+    idxN = i;
 }
+
+static int idxFind(const char *name)
+{
+    for (int i = idxN - 1; i >= 0; i--)
+        if (!strncmp(idx[i].name, name, NAME_MAX_SD)) return i;
+    return -1;
+}
+
+// Read cache, lock and unlock access
+static bool cacheRead(const char *name, u16 *out)
+{
+    bool ok = false;
+    LightLock_Lock(&fileLock);
+    int i = pixF ? idxFind(name) : -1;
+    if (i >= 0 && fseek(pixF, (long)idx[i].slot * THUMB_BYTES, SEEK_SET) == 0)
+        ok = fread(out, 1, THUMB_BYTES, pixF) == THUMB_BYTES;
+    LightLock_Unlock(&fileLock);
+    return ok;
+}
+
+// Write caches
+static void cacheWrite(const char *name, const u16 *pix)
+{
+    if (strlen(name) >= NAME_MAX_SD) return;
+    LightLock_Lock(&fileLock);
+    if (pixF && idxF && idxN >= idxCap) {
+        IdxEnt *p = realloc(idx, (size_t)(idxCap + 256) * sizeof *p);
+        if (p) {
+            idx = p;
+            idxCap += 256;
+        }
+    }
+    if (pixF && idxF && idxN < idxCap) {
+        IdxEnt e;
+        memset(&e, 0, sizeof e);
+        strcpy(e.name, name);
+        e.slot = pixSlots;
+        // write image data first
+        bool ok = fseek(pixF, (long)pixSlots * THUMB_BYTES, SEEK_SET) == 0 && fwrite(pix, 1, THUMB_BYTES, pixF) == THUMB_BYTES && fflush(pixF) == 0;
+        if (ok) ok = fseek(idxF, (long)idxN * (long)sizeof e, SEEK_SET) == 0 && fwrite(&e, sizeof e, 1, idxF) == 1 && fflush(idxF) == 0;
+        if (ok) {
+            idx[idxN++] = e;
+            pixSlots++;
+        }
+        LightLock_Unlock(&fileLock);
+    }
+}
+
+void thumbsAddRGB(const char *name, const u8 *rgb, int w, int h)
+{
+    if (!rgb || w <= 0 || h <= 0) return;
+    u16 *pix = malloc(THUMB_BYTES);
+    if (!pix) return;
+    fromRGB(name, rgb, w, h, pix);
+    cacheWrite(name, pix);
+    free(pix);
+}
+
+// Thumbnail creation
+
+static bool makeThumb(const char *key, u16 *out)
+{
+    if (!strncmp(key, "rec:", 4)) {
+        const RecSetup *su = recSetup();
+        const u16 *L = recLeft(atoi(key + 4));
+        if ( !L || su->w <=0 || su->h <+ 0) return false;
+        shrink565(L, su->w, su->w, su->h, out);
+        return true;
+    }
+    int w, h, comp;
+    u8 *rgb;
+    if (!strncmp(key, "ram:", 4)) {
+        const RamPhoto *rp = ramStoreFind(key + 4);
+        if (!rp) return false;
+        rgb = stbi_load_from_memory(rp->data, (int)rp->size, &w, &h, &comp, 3);
+        if (!rgb) return false;
+        stbi_image_free(rgb);
+        return true;
+    }
+    if (cacheRead(key, out)) return true;
+    char path[96];
+    snprintf(path, sizeof path, PHOTO_DIR "/%s", key);
+    rgb = stbi_load(path, &w, &h, &comp, 3);
+    if (!rgb) return false;
+    fromRGB(key, rgb, w, h, out);
+    stbi_image_free(rgb);
+    cacheWrite(key, out);
+    return true;
+}
+
+static void workerFn(void *arg)
+{
+    (void)arg;
+    while (!quit) {
+        // if a gif is being saved then give it extra time and memory
+        if (gifBusy()) {
+            svcSleepThread(50 * 1000000LL);
+            continue;
+        }
+        LightLock_Lock(&memLock);
+        Ent *job = NULL;
+        for (int i = 0; i < KEEP; i++) {
+            Ent *e = &ent[i];
+            if (e->state != T_QUEUED) continue;
+            if (!job || e->want > job->want || (e->want == job->want && e->pri < job->pri)) job = e;
+        }
+        if (!job) {
+            LightLock_Unlock(&memLock);
+            LightEvent_WaitTimeout(&wake, 200 * 1000000LL);
+            continue;
+        }
+        char key[KEY_MAX];
+        memcpy(key, job->key, KEY_MAX);
+        job->state = T_WORKING;
+        workerBusy = true;
+        LightLock_Unlock(&memLock);
+
+        u16 *pix = malloc(THUMB_BYTES);
+        bool ok = pix && makeThumb(key, pix);
+
+        LightLock_Lock(&memLock);
+        // Make sure to keep currently working entries
+        if (ok) {
+            job->pix = pix;
+            job->state = T_READY;
+        }
+        else {
+            free(pix);
+            job->state = T_FAILED;
+        }
+        workerBusy = false;
+        LightLock_Unlock(&memLock);
+    }
+}
+
+void thumbsInt(void)
+{
+    LightLock_Init(&fileLock);
+    LightLock_Init(&memLock);
+    LightLock_Init(&make, RESET_ONESHOT);
+    cacheOpen();
+    texOk = C3D_TexInit(&tex, TEX_SIZE, TEX_SIZE, GPU_RGB565);
+    if (texOk) {
+        C3D_TexSetFilter(&tex, GPU_LINEAR, GPU_LINEAR);
+        memset(tex.data, 0, tex.size);
+        C3D_TexFlush(&tex);
+    }
+    for (int i = 0; i < THUMB_PAGE; i++) {
+        int cx = i % THUMB_COLS, cy = i / THUMB_COLS;
+        sub[i].width = THUMB_W;
+        sub[i].height = THUMB_H;
+        sub[i].left = (float)(cx * THUMB_W) / TEX_SIZE;
+        sub[i].right = (float)((cx + 1) * THUMB_W) / TEX_SIZE;
+        sub[i].top = 1.0f - (float)(cy * THUMB_H) / TEX_SIZE;
+        sub[i].bottom = 1.0f - (float)((cy + 1) * THUMB_H) / TEX_SIZE;
+    }
+    // C1 on O3DS, C3 on N3DS
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    prio = prio + 2 > 0x3F ? 0x3F : prio + 2;
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    // 64KB
+    worker = threadCreate(workerFn, NULL, 64 * 1024, prio n3ds ? 3 : 1, false);
+    if (!worker) worker = threadCreate(workerFn, NULL, 64 * 1024, prio, -2, false);
+}
+
+void thumbsExit(void)
+{
+    quit = true;
+    LightEvent_Signal(&wake);
+    if (worker) {
+        threadJoin(worker, U64_MAX);
+        threadFree(worker);
+        worker = NULL;
+    }
+    for (int i = 0; i < KEEP; i++) {
+        free(ent[i].pix);
+        memset(&ent[i], 0, sizeof ent[i]);
+    }
+    if (pixF) fclose(pixF);
+    if (idxF) fclose(idxF);
+    pixF = idxF = NULL;
+    free(idx);
+    idx = NULL;
+    idxN = idxCap = 0;
+    if (texOk) C3D_TexDelete(&tex);
+    texOk = false;
+}
+
+// page
+
+
+
