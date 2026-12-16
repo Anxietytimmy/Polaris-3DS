@@ -4,6 +4,7 @@
 #include <string.h>
 #include "settings.h"
 #include "ui.h"
+#include "thumbs.h"
 
 // Element sizes
 #define SCR_W 320
@@ -15,6 +16,14 @@
 #define MAX_ROWS 6
 #define BTN_Y 206
 #define BTN_H 28
+#define GRID_X0 8
+#define GRID_Y0 28
+#define CELL_W 76
+#define CELL_H 54
+#define CELL_PAD_X 6
+#define CELL_PAD_Y 3
+#define STATUS_Y 190
+
 
 // UI colors
 #define COL_BG C2D_Color32(0x00, 0x00, 0x00, 0xFF)
@@ -52,6 +61,10 @@ static int tabBeforeCal = TAB_CAMERA;
 static bool dirty = true;
 static char status1[48], status2[48];
 static char infoText[640], galText[320];
+static char galStatus[64];
+static int galTab = GTAB_PHOTOS;
+static const char *const GTAB_NAMES[NUM_GTABS] = { "Photos", "RAM", "Info" };
+
 
 // Only show DUAL settings if we are actually in DUAL, insane concept
 static bool tabVisible(const Settings *s, int t)
@@ -184,6 +197,17 @@ void uiSetInfo(const char *t)
 }
 
 void uiSetGallery(const char *t) { setText(galText, sizeof galText, t); }
+void uiSetGalleryStatus(const char *t) { setText(galStatus, sizeof galStatus, t); }
+int  uiGalleryTab(void) { return galTab; }
+void uiSetGalleryTab(int t) { if (t >= 0 && t < NUM_GTABS && t != galTab) { galTab = t; dirty = true; } }
+
+// Top left of thumbnail
+static void cellPos(int i, float *x, float *y)
+{
+    *x = GRID_X0 + (i % THUMB_COLS) * CELL_W + CELL_PAD_X;
+    *y = GRID_Y0 + (i / THUMB_COLS) * CELL_H + CELL_PAD_Y;
+}
+
 
 UiAction uiCameraInput(const Settings *s, u32 kDown)
 {
@@ -348,15 +372,62 @@ void uiDrawCamera(const Settings *s)
     button(BTN_X[2], BTN_W[2], "Align", COL_BTN, isStereo(s) ? COL_TEXT : COL_DIM);
 }
 
-void uiDrawGallery(void)
+// Get appropriate badge for thumbnail
+static const char *badgeFor(const char *key)
+{
+    if (!strncmp(key, "rec:", 4)) return "REC";
+    const char *dot = strrchr(key, '.');
+    if (dot && (!strcmp(dot, ".gif") || !strcmp(dot, ".GIF"))) return "GIF";
+    if (strstr(key, "_3D") || strstr(key, "_3d")) return "3D";
+    return NULL;
+}
+
+
+void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages)
 {
     dirty = false;
     C2D_TextBufClear(textBuf);
-    text("Gallery", 10, 6, 0.6f, COL_TEXT, 0, 200);
-    C2D_DrawRectSolid(10, 28, 0.5f, SCR_W - 20, 1, COL_ROW);
-    drawLines(galText, 10, 38, 16, 0.5f, COL_TEXT, 8, SCR_W - 20);
-    text("L/R or D-pad: browse   X: 400/800px", SCR_W * 0.5f, 186, 0.4f, COL_DIM, 1, SCR_W - 20);
-    button(BTN_X[0], BTN_W[0], "Previous", COL_BTN, COL_TEXT);
+
+    // Tab bar, same look as the camera menu
+    float tw = (float)SCR_W / NUM_GTABS;
+    for (int i = 0; i < NUM_GTABS; i++) {
+        bool on = i == galTab;
+        text(GTAB_NAMES[i], tw * i + tw * 0.5f, 5, 0.45f, on ? COL_TEXT : COL_DIM, 1, tw - 4);
+        if (on) C2D_DrawRectSolid(tw * i + 6, TAB_H - 3, 0.5f, tw - 12, 2, COL_FOCUS);
+    }
+
+    if (galTab == GTAB_INFO) {
+        drawLines(galText, 10, 32, 15, 0.45f, COL_TEXT, 10, SCR_W - 20);
+        text("D-pad: select   L/R: page   X: 400/800px", SCR_W * 0.5f, STATUS_Y, 0.4f, COL_DIM, 1, SCR_W - 20);
+    } else {
+        for (int i = 0; i < n && i < THUMB_PAGE; i++) {
+            float x, y;
+            cellPos(i, &x, &y);
+            C2D_Image img;
+            if (thumbsCellImage(i, &img)) {
+                C2D_DrawImageAt(img, x, y, 0.5f, NULL, 1.0f, 1.0f);
+            } else {
+                C2D_DrawRectSolid(x, y, 0.5f, THUMB_W, THUMB_H, COL_ROW);
+                text(thumbsCellState(i) == 2 ? "?" : "...", x + THUMB_W * 0.5f, y + 16, 0.5f, COL_DIM, 1, THUMB_W);
+            }
+            const char *badge = badgeFor(keys[i]);
+            if (badge) {
+                float bw = (float)strlen(badge) * 6.0f + 4.0f;
+                C2D_DrawRectSolid(x, y + THUMB_H - 10, 0.5f, bw, 10, C2D_Color32(0, 0, 0, 0xB0));
+                text(badge, x + 2, y + THUMB_H - 10, 0.33f, COL_TEXT, 0, bw);
+            }
+            if (i == sel) outline(x - 3, y - 3, THUMB_W + 6, THUMB_H + 6, COL_FOCUS);
+        }
+        if (n == 0) text(galStatus, SCR_W * 0.5f, 100, 0.5f, COL_DIM, 1, SCR_W - 20);
+        else {
+            char pg[16] = "";
+            if (pages > 1) snprintf(pg, sizeof pg, "%d/%d", page + 1, pages);
+            text(galStatus, 10, STATUS_Y, 0.42f, COL_DIM, 0, SCR_W - 70);
+            text(pg, SCR_W - 10, STATUS_Y, 0.42f, COL_DIM, 2, 56);
+        }
+    }
+
+    button(BTN_X[0], BTN_W[0], "< Page", COL_BTN, COL_TEXT);
     button(BTN_X[1], BTN_W[1], "Back to camera", COL_PRIMARY, COL_TEXT);
-    button(BTN_X[2], BTN_W[2], "Next", COL_BTN, COL_TEXT);
+    button(BTN_X[2], BTN_W[2], "Page >", COL_BTN, COL_TEXT);
 }

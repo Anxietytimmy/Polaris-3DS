@@ -26,6 +26,7 @@
 #include "framerec.h"
 #include "led.h"
 #include "gifsave.h"
+#include "thumbs.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -244,8 +245,10 @@ static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
     layoutAutoAlign(s, left, right, alignMsg, sizeof alignMsg);
 }
 
-#define GAL_OPEN 2
-static int galPending = 0;
+// Gallery loads wait a frame, show loading...
+enum { GAL_NONE, GAL_OPEN, GAL_SELECT, GAL_TAB };
+static int galPending = GAL_NONE;
+static int galPendArg = 0;
 
 static int recSaveNext = -1;
 static int recSaveFailed = 0;
@@ -263,12 +266,32 @@ static void refreshGalleryText(void)
     gifStatusText(gifMsg, sizeof gifMsg);
     if (gifMsg[0]  && len < sizeof info) snprintf(info + len, sizeof info - len, "%s\n", gifMsg);
     uiSetGallery(info);
+    // Saving progress
+    char st[64];
+    if (recSaveNext >= 0) snprintf(st, sizeof st, "Saving to SD %d / %d...", recSaveNext, recCount());
+    else if (gifBusy()) snprintf(st, sizeof st, "%s", gifMsg);
+    else galleryStatusLine(st, sizeof st);
+    uiSetGalleryStatus(st);
 }
 
+// Selected picture
+static int gallerySel(void) { return galPending == GAL_SELECT ? galPendArg : galleryIndex(); }
+
+// Ask for picture i next frame
+static void galleryPick(int i)
+{
+    int count = galleryCount();
+    if (count <= 0 || i < 0 || i >= count || i == gallerySel()) return;
+    if (galPending == GAL_OPEN || galPending == GAL_TAB) return;   
+    galPending = GAL_SELECT;
+    galPendArg = i;
+    uiSetGalleryStatus("Loading...");
+    uiInvalidate();
+}
 
 static void enterGallery(void)
 {
-    // Wait in case a picture is still being saved as we are entering.
+    // Wait in case a picture is still being saved
     waitPhotoThread();   
     finishReceives();
     CAMU_StopCapture(PORT_BOTH);
@@ -276,7 +299,9 @@ static void enterGallery(void)
     CAMU_Activate(SELECT_NONE);
     galPending = GAL_OPEN;
     uiSetGallery("Loading...");
+    uiSetGalleryStatus("Loading...");
 }
+
 
 
 //Repeat the word
@@ -530,6 +555,7 @@ int main(void)
     uiInit(valueText);
     ledInit();
     photoInit();
+    thumbsInit();
 
     if (R_FAILED(camInit())) {
         consoleInit(GFX_BOTTOM, NULL);   // the UI isn't running yet: plain text
@@ -540,6 +566,7 @@ int main(void)
             gspWaitForVBlank();
         }
         ledExit();
+        thumbsExit();
         workersExit();
         uiExit();
         renderExit();
@@ -618,10 +645,35 @@ int main(void)
             uiInvalidate();
         }
         if (gallery) {
-            int step = 0;
-            if ((kDown & (KEY_RIGHT | KEY_R)) || ua.kind == UI_GAL_NEXT) step = +1;
-            if ((kDown & (KEY_LEFT  | KEY_L)) || ua.kind == UI_GAL_PREV) step = -1;
-            if (step && !galPending) { galPending = step; uiSetGallery("Loading..."); }
+            // 
+            {
+                int count = galleryCount(), cur = gallerySel();
+                int col = cur % THUMB_PAGE, lastFirst = count > 0 ? (count - 1) / THUMB_PAGE * THUMB_PAGE : 0;
+                if (kDown & KEY_RIGHT) galleryPick(cur + 1 < count ? cur + 1 : 0);
+                if (kDown & KEY_LEFT)  galleryPick(cur > 0 ? cur - 1 : count - 1);
+                if (kDown & KEY_DOWN)  galleryPick(cur + THUMB_COLS < count ? cur + THUMB_COLS : count - 1);
+                if (kDown & KEY_UP)    galleryPick(cur >= THUMB_COLS ? cur - THUMB_COLS : 0);
+                if ((kDown & KEY_R) || ua.kind == UI_GAL_NEXT) {
+                    int first = cur - col + THUMB_PAGE;
+                    if (first >= count) first = 0;   // wrap to the first page
+                    galleryPick(first + col < count ? first + col : count - 1);
+                }
+                if ((kDown & KEY_L) || ua.kind == UI_GAL_PREV) {
+                    int first = cur - col - THUMB_PAGE;
+                    if (first < 0) first = lastFirst;
+                    galleryPick(first + col < count ? first + col : count - 1);
+                }
+                if (ua.kind == UI_GAL_PICK) galleryPick(cur - col + ua.item);
+                if (ua.kind == UI_GAL_TAB) {
+                    uiSetGalleryTab(ua.item);
+                    if (ua.item != GTAB_INFO && ua.item != galleryTab() && galPending != GAL_OPEN) {
+                        galPending = GAL_TAB;
+                        galPendArg = ua.item;
+                        uiSetGalleryStatus("Loading...");
+                    }
+                    uiInvalidate();
+                }
+            }
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
             if ((kDown & KEY_A) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
                 if (gifStart(&s)) gifRunning = true;
@@ -630,12 +682,15 @@ int main(void)
             if (gifRunning && !gifBusy()) {
                 gifRunning = false;
                 if (s.gifClear && !gifLastFailed() && recCount() > 0) {
+                    thumbsIdle();   // the thumbnail thread may be reading a frame
                     recClear();
                     snprintf(recSaveMsg, sizeof recSaveMsg, "Recorded frames deleted");
                     galleryRescan(gifLastNumber());
+                    if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
                     refreshGalleryText();
                 }    
             }
+
             // Update the GIF progress line when it changes
             if (gifProgressKey() != gifKeyShown) { gifKeyShown = gifProgressKey(); refreshGalleryText(); }  
             if ((kDown & KEY_Y) && galleryOnRecording() && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
@@ -665,17 +720,36 @@ int main(void)
             int gw = 0, gh = 0;
             galleryPictureSize(&gw, &gh);
             renderGallery(gw, gh);
-            if (uiNeedsDraw()) { renderBeginUi(); uiDrawGallery(); }
+            // Thumbnails for the page selected
+            {
+                const char *keys[THUMB_PAGE];
+                int count = galleryCount(), sel = gallerySel(), first = sel - sel % THUMB_PAGE, n = 0;
+                if (galPending != GAL_OPEN && galPending != GAL_TAB)
+                    for (; n < THUMB_PAGE && first + n < count; n++) keys[n] = galleryKey(first + n);
+                if (thumbsPage(keys, n)) uiInvalidate();
+                if (uiNeedsDraw()) {
+                    renderBeginUi();
+                    uiDrawGallery(keys, n, n ? sel - first : -1, first / THUMB_PAGE, (count + THUMB_PAGE - 1) / THUMB_PAGE);
+                }
+            }
             renderEndFrame();
+
             // Load after "Loading..." is on screen
             if (galPending) {
-                if (galPending == GAL_OPEN) galleryOpen();
-                else galleryStep(galPending);
-                galPending = 0;
+                if (galPending == GAL_OPEN) {
+                    // Open to RAM tab if frames are saved in it
+                    galleryOpen(s.saveRam != SAVE_SD && (ramStoreCount() > 0 || recCount() > 0));
+                    if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
+                }
+                else if (galPending == GAL_TAB) gallerySetTab(galPendArg);
+                else gallerySelect(galPendArg);
+                galPending = GAL_NONE;
                 refreshGalleryText();
+                uiInvalidate();
             }
             continue;
         }
+
 
         bool restart = false;
         if (kDown & KEY_SELECT) uiToggleCalibration();
@@ -938,6 +1012,7 @@ int main(void)
     liveAlignExit();
     gifCancel();
     galleryFree();
+    thumbsExit();
     ramStoreClear();
     recClear();
     ledExit();

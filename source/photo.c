@@ -14,6 +14,7 @@
 #include "postfx.h"
 #include <math.h>
 #include "workers.h"
+#include "thumbs.h"
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -544,6 +545,12 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     if (postActive(&j->post)) {
         progPhase = PROG_POST; progPct = 0;
         postProcess(rgb, w, h, &j->post, &progPct);
+    }
+
+    // floating in between
+    if (!j->ram) {
+        const char *slash = strrchr(path, '/');
+        thumbsAddRGB(slash ? slash + 1 : path, rgb, w, h);
     }
 
     // Encode into RAM first before writing into SD

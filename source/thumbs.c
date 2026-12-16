@@ -318,11 +318,11 @@ static void workerFn(void *arg)
     }
 }
 
-void thumbsInt(void)
+void thumbsInit(void)
 {
     LightLock_Init(&fileLock);
     LightLock_Init(&memLock);
-    LightLock_Init(&make, RESET_ONESHOT);
+    LightEvent_Init(&wake, RESET_ONESHOT);
     cacheOpen();
     texOk = C3D_TexInit(&tex, TEX_SIZE, TEX_SIZE, GPU_RGB565);
     if (texOk) {
@@ -346,7 +346,7 @@ void thumbsInt(void)
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     // 64KB
-    worker = threadCreate(workerFn, NULL, 64 * 1024, prio n3ds ? 3 : 1, false);
+    worker = threadCreate(workerFn, NULL, 64 * 1024, prio, n3ds ? 3 : 1, false);
     if (!worker) worker = threadCreate(workerFn, NULL, 64 * 1024, prio, -2, false);
 }
 
@@ -375,5 +375,133 @@ void thumbsExit(void)
 
 // page
 
+static Ent *findEnt(const char *key)
+{
+    for (int i = 0; i < KEEP; i++)
+        if (ent[i].state != T_EMPTY && !strcmp(ent[i].key, key)) return &ent[i];
+    return NULL;
+}
 
+// Free entry or oldest shown not on page/being made
+static Ent *takeEnt(void)
+{
+    Ent *best = NULL;
+    for (int i = 0; i < KEEP; i++) {
+        Ent *e = &ent[i];
+        if (e->state == T_EMPTY) return e;
+        if (e->state == T_WORKING || e->used == useClock) continue;
+        if (!best || e->used < best->used) best = e;
+    }
+    if (best) {
+        free(best->pix); 
+        best->pix = NULL;
+        best->state = T_EMPTY;
+    }
+    return best;
+}
 
+// 8x8 tiles in Z order
+static void swizzle(const u16 *pix, int cell)
+{
+    u16 *dst = (u16 *)tex.data;
+    int x0 = (cell % THUMB_COLS) * THUMB_W, y0 = (cell / THUMB_COLS) * THUMB_H;
+    for (int y = 0; y < THUMB_H; y++) {
+        int Y = y0 + y;
+        for (int x = 0; x < THUMB_W; x++) {
+            int X = x0 + x;
+            u32 tile = (u32)((Y >> 3) * (TEX_SIZE >> 3) + (X >> 3));
+            u32 m = (X & 1) | ((Y & 1) << 1) | ((X & 2) << 1) | ((Y & 2) << 2) | ((X & 4) << 2) | ((Y & 4) << 3);
+            dst[(tile << 6) + m] = pix[y * THUMB_W + x];
+        }
+    }
+}
+
+bool thumbsPage(const char *const *keys, int n)
+{
+    if (n > THUMB_PAGE) n = THUMB_PAGE;
+    if (n < 0) n = 0;
+    bool redraw = false, queued = false, flush = false;
+    LightLock_Lock(&memLock);
+    bool same = n == pageN;
+    for (int i = 0; same && i < n; i++) same = !strncmp(cellKey[i], keys[i], KEY_MAX -1);
+    if (!same) {
+        gen++;
+        for (int i = 0; i < THUMB_PAGE; i++) {
+            cellState[i] = 0;
+            if (i < n) snprintf(cellKey[i], KEY_MAX, "&s", keys[i]);
+            else cellKey[i][0] = '\0';
+        }
+        pageN = n;
+        redraw = true;
+    }
+    useClock++;
+    // Mark what we've finished so we dont drop current or past ones
+    Ent *have[THUMB_PAGE];
+    for (int i = 0; i < n; i++) 
+        if ((have[i] = findEnt(cellKey[i])) != NULL) have[i]->used = useClock;
+    for (int i = 0; i < n; i++) {
+        Ent *e = have[i];
+        if (!e && (e = takeEnt()) != NULL) {
+            memcpy(e->key, cellKey[i], KEY_MAX);
+            e->state = T_QUEUED;
+        }
+        if (!e) continue;
+        e->used = useClock;
+        if (e->state == T_QUEUED) {
+            e->want = gen;
+            e->pri = i;
+            queued = true;
+        }
+        int st = e->state == T_READY ? 1 : e->state == T_FAILED ? 2 : 0;
+        if (st != cellState[i]) {
+            if (st == 1 && texOk) {
+                swizzle(e->pix, i);
+                flush = true;
+            }
+            cellState[i] = st;
+            redraw = true;
+        }
+    }
+    LightLock_Unlock(&memLock);
+    if (flush) C3D_TexFlush(&tex);
+    if (queued) LightEvent_Signal(&wake);
+    return redraw;
+}
+
+int thumbsCellState(int cell)
+{
+    return cell >= 0 && cell < pageN ? cellState[cell] : 0;
+}
+
+bool thumbsCellImage(int cell, C2D_Image *img)
+{
+    if (!texOk || thumbsCellState(cell) != 1) return false;
+    img->tex = &tex;
+    img->subtex = &sub[cell];
+    return true;
+}
+
+void thumbsDropRam(void)
+{
+    LightLock_Lock(&memLock);
+    for (int i = 0; i < KEEP; i++) {
+        Ent *e = &ent[i];
+        if (e->state == T_EMPTY || e->state == T_WORKING) continue;
+        if (strncmp(e->key, "ram:", 4) && strncmp(e->key, "rec:", 4)) continue;
+        free(e->pix);
+        memset(e, 0, sizeof *e);
+    }
+    // Clear textures when switching
+    pageN = 1;
+    LightLock_Unlock(&memLock);
+}
+
+void thumbsIdle(void)
+{
+    LightLock_Lock(&memLock);
+    for (int i = 0; i < KEEP; i++)
+        if (ent[i].state == T_QUEUED) ent[i].state = T_EMPTY;
+    LightLock_Unlock(&memLock);
+    while (workerBusy) svcSleepThread(1000000LL);
+
+}

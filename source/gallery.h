@@ -3,7 +3,14 @@
 
 #include <3ds.h>
 
-void galleryOpen(void);
+void galleryOpen(bool preferRam);
+void gallerySetTab(int tab);         
+int galleryTab(void);
+int galleryCount(void);
+int galleryIndex(void);
+const char *galleryKey(int i);      
+void gallerySelect(int i);
+void galleryStatusLine(char *out, size_t n);
 void galleryStep(int dir);
 void galleryInfoText(char *out, size_t n);
 bool galleryPictureSize(int *w, int *h);

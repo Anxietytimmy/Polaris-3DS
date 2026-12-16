@@ -15,10 +15,12 @@
 #include "ramstore.h"
 #include "framerec.h"
 #include "gifsave.h"
+#include "thumbs.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
+#define STBI_ONLY_GIF
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
 
@@ -32,6 +34,8 @@ static long galBytes = 0;
 static char galErr[40] = "";
 static bool galStereo = false;
 static bool galGif = false;
+static int galTab = 0;
+static int tabPos[2] = { -1, -1 };
 
 // Get filename
 static bool isImageName(const char *n)
@@ -786,6 +790,7 @@ static bool isRec(const char *n) { return !strncmp(n, REC_PREFIX, 4); }
 static void galleryScan(void)
 {
     freeNames();
+    thumbsDropRam();
     galFiles = malloc(MAX_PHOTOS * sizeof(char *));
     if (!galFiles) return;
     DIR *d = opendir(PHOTO_DIR);
@@ -950,12 +955,56 @@ static void galleryLoad(int idx)
 
 
 // List the photos and show the newest one (the cameras must already be off)
-void galleryOpen(void)
+// Prefer ram sets default to images in memory
+void galleryOpen(bool preferRam)
 {
+    if (preferRam) galTab = 1;
+    tabPos[0] = tabPos[1] = -1;
     galleryScan();
     galIdx = galCount > 0 ? galCount - 1 : 0;
     galleryLoad(galIdx);
 }
+
+// switch between photos/ram lists
+void gallerySetTab(int tab)
+{
+    if (tab < 0 || tab > 1 || tab == galTab) return;
+    tabPos[galTab] = galIdx;
+    galTab = tab;
+    galleryScan();
+    int at = tabPos[galTab];
+    galIdx = at >= 0 && at < galCount ? at : (galCount > 0 ? galCount - 1 : 0);
+    galleryLoad(galIdx);
+}
+
+int galleryTab(void) { return galTab; }
+int galleryCount(void) { return galCount; }
+int galleryIndex(void) { return galIdx; }
+const char *galleryKey(int i) { return i >= 0 && i < galCount ? galFiles[i] : ""; }
+
+// Show picture i 
+void gallerySelect(int i)
+{
+    if (i < 0 || i >= galCount) return;
+    galIdx = i;
+    galleryLoad(galIdx);
+}
+
+// Stats one line under grid
+void galleryStatusLine(char *out, size_t n)
+{
+    if (galCount == 0) { snprintf(out, n, "%s", galTab ? "Nothing in RAM" : "No photos"); return; }
+    const char *name = galFiles[galIdx];
+    if (isRam(name)) name += 4;
+    char what[48];
+    if (isRec(name)) snprintf(what, sizeof what, "Frame %d of %d", atoi(name + 4) + 1, recCount());
+    else snprintf(what, sizeof what, "%.30s", name);
+    if (galErr[0]) snprintf(out, n, "%d/%d  %s  %s", galIdx + 1, galCount, what, galErr);
+    else if (galStereo) snprintf(out, n, "%d/%d  %s  %dx%d 3D", galIdx + 1, galCount, what, galOrigW / 2, galOrigH);
+    else snprintf(out, n, "%d/%d  %s  %dx%d", galIdx + 1, galCount, what, galOrigW, galOrigH);
+}
+
+
 
 // List to keep track of the correct number after frames are deleted
 // If a gif is playing then it stays on picture displaying, otherwise shows GIF saved, photo # and gifnum
@@ -963,6 +1012,7 @@ void galleryOpen(void)
 void galleryRescan(int gifNum)
 {
     char *cur = galCount > 0 && !isRec(galFiles[galIdx]) ? strdup(galFiles[galIdx]) : NULL;
+    if (!cur && galTab == 1) { tabPos[1] = -1; galTab = 0;}
     galleryScan();
     int pick = -1;
     for (int i = 0; cur && i < galCount; i++)

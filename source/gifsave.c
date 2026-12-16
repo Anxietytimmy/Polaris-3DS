@@ -6,6 +6,7 @@
 #include "photo.h"
 #include "framerec.h"
 #include "gifsave.h"
+#include "thumbs.h"
 
 // Save frames written into RAM as a GIF
 
@@ -308,6 +309,7 @@ static bool writeGif(int part, const u16 *delays, int n)
     snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d%s.gif", gifNum, suffix);
     if (part == 0) snprintf(gifName, sizeof gifName, "POL_%04d%s.gif", gifNum, suffix);
     else snprintf(gifName, sizeof gifName, "POL_%04d_%c/%s.gif", gifNum, gifName[9], suffix + 1);   // POL_0001_B/F.gif
+    thumbsAddRGB(path + sizeof(PHOTO_DIR "/") - 1, rgb, w, h);
     u8 *shown = malloc((size_t)w * h * 3), *idx = malloc((size_t)w * h);
     char *vbuf = malloc(GIF_BUF);
     FILE *f = (shown && idx) ? fopen(path, "wb") : NULL;

@@ -6,6 +6,7 @@
 #include "settings.h"
 
 enum { TAB_CAMERA, TAB_IMAGE, TAB_PHOTO, TAB_POST, TAB_DUAL, TAB_INFO, NUM_TABS };
+enum { GTAB_PHOTOS, GTAB_RAM, GTAB_INFO, NUM_GTABS };
 
 typedef enum {
     UI_NONE,
@@ -17,7 +18,9 @@ typedef enum {
     UI_GALLERY,     
     UI_ALIGN,       
     UI_GAL_PREV,   
-    UI_GAL_NEXT,   
+    UI_GAL_NEXT,
+    UI_GAL_TAB,
+    UI_GAL_PICK,   
 } UiKind;
 
 typedef struct { UiKind kind; int item, dir; } UiAction;
@@ -42,12 +45,16 @@ void uiToggleCalibration(void);
 void uiSetStatus(const char *line1, const char *line2);  
 void uiSetInfo(const char *text);  
 void uiSetGallery(const char *text); 
+void uiSetGalleryStatus(const char *line);
+int uiGalleryTab(void);
+void uiSetGalleryTab(int tab);
 
 void uiInvalidate(void);            // redraw on the next frame
 bool uiNeedsDraw(void);
 
 
 void uiDrawCamera(const Settings *s);
-void uiDrawGallery(void);
+void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages);
+
 
 #endif
