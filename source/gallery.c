@@ -894,6 +894,23 @@ static void galleryLoad(int idx)
         const RecSetup *su = recSetup();
         const u16 *L = recLeft(i), *R = recRight(i);
         if (!L) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
+        // Recorded with 2 cameras properly shows both now
+        // Side by side or in 3D
+        // Every time we lie awake
+        if (R && su->mode != MODE_3D) {
+            int pw, ph;
+            const char *suffix;
+            u8 *pic = photoCompose(0, su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+            if (pic) {
+                galOrigW = pw; galOrigH = ph;
+                galBytes = (long)su->w * su->h * 4;
+                uploadPicture(pic, pw, 0, pw, ph, 0);
+                free(pic);
+                return;
+            }
+            // If we run out of memory, then only show one camera
+        }
+
         if (su->w > TEX_W || su->h > TEX_H) { snprintf(galErr, sizeof galErr, "Frame too big to show"); return; }
         galOrigW = su->w; galOrigH = su->h;
         galBytes = (long)su->w * su->h * 2 * (R ? 2 : 1);
