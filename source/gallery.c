@@ -762,7 +762,7 @@ bool galleryTick(void)
     return true;
 }
 
-void galleryClose(void) { animClose(); }
+void galleryClose(void) { thumbsIdle(); animClose(); }
 
 // Free slots
 static void freeNames(void)
@@ -793,7 +793,7 @@ static void galleryScan(void)
     thumbsDropRam();
     galFiles = malloc(MAX_PHOTOS * sizeof(char *));
     if (!galFiles) return;
-    DIR *d = opendir(PHOTO_DIR);
+    DIR *d = galTab == 0 ?  opendir(PHOTO_DIR) : NULL;
     if (d) {
         struct dirent *e;
         while (galCount < MAX_PHOTOS && (e = readdir(d)) != NULL)
@@ -801,12 +801,12 @@ static void galleryScan(void)
         closedir(d);
         if (galCount > 1) qsort(galFiles, galCount, sizeof(char *), cmpName);
     }
-    for (int i = 0; i < ramStoreCount() && galCount < MAX_PHOTOS; i++) {
+    for (int i = 0; galTab == 1 && i < ramStoreCount() && galCount < MAX_PHOTOS; i++) {
         char n[40];
         snprintf(n, sizeof n, RAM_PREFIX "%s", ramStoreGet(i)->name);
         galFiles[galCount++] = strdup(n);
     }
-    for (int i = 0; i < recCount() && galCount < MAX_PHOTOS; i++) {
+    for (int i = 0; galTab == 1 && i < recCount() && galCount < MAX_PHOTOS; i++) {
         char n[16];
         snprintf(n, sizeof n, REC_PREFIX "%04d", i);
         galFiles[galCount++] = strdup(n);
@@ -850,9 +850,10 @@ void galleryInfoText(char *out, size_t n)
     out[0] = '\0';
     #define ADD(...) do { if (len < n) len += snprintf(out + len, n - len, __VA_ARGS__); } while (0)
     if (galCount == 0) {
-        ADD("No photos in %s yet.\n", PHOTO_DIR);
+        if (galTab == 0) ADD("No photos in %s yet.\n", PHOTO_DIR);
+        else ADD("Nothing in RAM.\nSave to: RAM/GIF saves here.\n");
     } else {
-        ADD("Photo %d / %d\n", galIdx + 1, galCount);
+        ADD("%s %d / %d\n", galTab ? "RAM" : "Photo", galIdx + 1, galCount);
         if (isRec(galFiles[galIdx]))      ADD("Recorded frame %d / %d  (in RAM)\n", atoi(galFiles[galIdx] + 4) + 1, recCount());
         else if (isRam(galFiles[galIdx])) ADD("%.30s  (in RAM)\n", galFiles[galIdx] + 4);
         else ADD("%.38s\n", galFiles[galIdx]);

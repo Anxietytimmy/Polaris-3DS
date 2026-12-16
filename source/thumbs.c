@@ -95,7 +95,7 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
             u32 r = 0, g = 0, b = 0;
             for (int yy = ys[y]; yy < ys[y + 1]; yy ++) {
                 const u8 *p = src + ((size_t)yy * stride + xs[x]) * 3;
-                for (int xx = xs[x]; xx < xs[x + 1]; x++, p += 3); {
+                for (int xx = xs[x]; xx < xs[x + 1]; xx++, p += 3) {
                     r += p[0];
                     g += p[1];
                     b += p[2];
@@ -227,8 +227,8 @@ static void cacheWrite(const char *name, const u16 *pix)
             idx[idxN++] = e;
             pixSlots++;
         }
-        LightLock_Unlock(&fileLock);
     }
+    LightLock_Unlock(&fileLock);
 }
 
 void thumbsAddRGB(const char *name, const u8 *rgb, int w, int h)
@@ -248,7 +248,7 @@ static bool makeThumb(const char *key, u16 *out)
     if (!strncmp(key, "rec:", 4)) {
         const RecSetup *su = recSetup();
         const u16 *L = recLeft(atoi(key + 4));
-        if ( !L || su->w <=0 || su->h <+ 0) return false;
+        if ( !L || su->w <=0 || su->h <= 0) return false;
         shrink565(L, su->w, su->w, su->h, out);
         return true;
     }
@@ -259,6 +259,7 @@ static bool makeThumb(const char *key, u16 *out)
         if (!rp) return false;
         rgb = stbi_load_from_memory(rp->data, (int)rp->size, &w, &h, &comp, 3);
         if (!rgb) return false;
+        fromRGB(key + 4, rgb, w, h, out);
         stbi_image_free(rgb);
         return true;
     }
@@ -428,7 +429,7 @@ bool thumbsPage(const char *const *keys, int n)
         gen++;
         for (int i = 0; i < THUMB_PAGE; i++) {
             cellState[i] = 0;
-            if (i < n) snprintf(cellKey[i], KEY_MAX, "&s", keys[i]);
+            if (i < n) snprintf(cellKey[i], KEY_MAX, "%s", keys[i]);
             else cellKey[i][0] = '\0';
         }
         pageN = n;
@@ -492,7 +493,7 @@ void thumbsDropRam(void)
         memset(e, 0, sizeof *e);
     }
     // Clear textures when switching
-    pageN = 1;
+    pageN = -1;
     LightLock_Unlock(&memLock);
 }
 

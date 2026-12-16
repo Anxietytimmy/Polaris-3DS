@@ -274,9 +274,23 @@ UiAction uiGalleryInput(u32 kDown)
     if (!(kDown & KEY_TOUCH)) return a;
     touchPosition tp;
     hidTouchRead(&tp);
+    if (tp.py < TAB_H) {
+        int i = tp.px * NUM_GTABS / SCR_W;
+        if (i >= 0 && i < NUM_GTABS) { a.kind = UI_GAL_TAB; a.item = i; }
+        return a;
+    }
     for (int i = 0; i < 3; i++)
-        if (inRect(tp.px, tp.py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H))
+        if (inRect(tp.px, tp.py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H)) {
             a.kind = i == 0 ? UI_GAL_PREV : i == 1 ? UI_GALLERY : UI_GAL_NEXT;
+            return a;
+        }
+    // Tap a thumbnail
+    if (galTab != GTAB_INFO)
+        for (int i = 0; i < THUMB_PAGE; i++) {
+            float x, y;
+            cellPos(i, &x, &y);
+            if (inRect(tp.px, tp.py, (int)x - 4, (int)y - 3, THUMB_W + 8, THUMB_H + 6)) { a.kind = UI_GAL_PICK; a.item = i; return a; }
+        }
     return a;
 }
 
