@@ -175,6 +175,7 @@ static void restartStream(const Settings *s)
     if (isDual(s)) { armReceive(s, 0, 0); armReceive(s, 1, 0); }
     else 
     armReceive(s, singlePort(s), 0);
+    irledRefresh();
     STEP("restart done", 0, 0);
 
 

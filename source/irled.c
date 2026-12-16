@@ -29,6 +29,7 @@ static bool wanted = false;
 static bool active = false;    
 static bool curStereo = false;
 static int  shownStereo = -1;
+static int refreshIn = 0;
 static u32  pattern3D = BARRIER_FIXED;
 static aptHookCookie hook;
 static bool hooked = false;
@@ -121,6 +122,7 @@ void irledInit(bool allowed)
 void irledExit(void)
 {
     wanted = false;
+    refreshIn = 0;
     stop();
     if (hooked) { aptUnhook(&hook); hooked = false; }
 }
@@ -135,6 +137,18 @@ bool irledSet(bool on)
     if (!start()) wanted = false;
     return wanted;
 }
+
+// Reactivate the LED when a camera activates if toggled
+// Also restart if HW check is dropped
+static bool reassert(void)
+{
+    if (!active) return start();
+    QTMC_SetIrLedStatusOverride(false);
+    if (R_SUCCEEDED(QTMC_SetIrLedStatusOverride(true))) return true;
+    stop();
+    return start();
+}
+
 
 void irledUpdate(bool stereo)
 {

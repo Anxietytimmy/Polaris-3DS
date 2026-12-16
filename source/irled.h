@@ -18,5 +18,7 @@ bool irledOn(void);
 bool irledSet(bool on);   
 // update 3D when LED is enabled      
 void irledUpdate(bool stereo);  
+// Call when cameras reactivate 
+void irledRefresh(void);
 #endif
  
