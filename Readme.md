@@ -16,6 +16,7 @@
 - Apply various effects to images, simple ones like color filters to denoising and dithering effects
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
+- Use the IR LED on N3DS Models for surpringly good night vision.
 
 ## Modes
 ### Single Camera
@@ -52,7 +53,39 @@
 - Saving with the side by side view will save both images as one large image.
 - Insert will instead save them seperately.
 - Low light stacking is disabled in this mode. 
-- Gif saving in this mode will not stitch both together, only saving one camera.
+
+## Camera settings
+### Camera
+- Choses which camera is currently active. 
+- Outer 1 + 2 is shown when Dual/3D is active, and Inner + Outer 2 when Front + Back.
+
+### Resolution/Frame rate
+- Controls the resolution at which cameras are sampled, as well as maximum exposure time
+- 640x480-160x120 are supported. 
+- Frame rate sets the maximum exposure time, lower values will allow for more light to reach the sensor
+- This results in less noise or more light in a scene.
+
+### Top screen
+- Controls the display mode. 
+- Every 3DS model except the 2DS has an unused 800x240 mode for the top screen.
+- Presumably this was for previewing 3D during development
+- The 2DS cannot use this due to lacking the pixels, as it is simply one large screen split in half.
+- 800px will double the horizontal resolution. allowing for sharper and clearer previews and image viewing for an almost nonexistant performance penalty.
+- 3D will force 400px as the paralax barrier despite using 800 lines, splits into 400 per eye.
+
+### Front + Back view
+- Chooses how Front + Back displays the camera and saves the image
+- Insert has the outer camera as much larger than the inner.
+- The inner is then shown in a small window on the lower right frame.
+- Side by side shows them as the name implies.
+- Choosing side by side will also stitch together the cameras when saving them.
+
+### IR LED
+- Only avalible on N3DS/N3DSXL
+- Face tracking on N3DS is facilitated in low light conditions by an Infrared LED on the side of the front camera.
+- This also results in the front camera on these models being extremely sensitive to infrared light
+- Not only does this result in some very intersting captures outdoors, but it also meanas that a surpringly good night vision experience.
+- 
 
 ## Image settings
 ### Auto Exposure/Exposure
@@ -71,8 +104,9 @@
 - Save GIFS as full size or half size
 - Relative to the saved resolution
 
-### Delete after GIF
-- Delete frames in memory after the GIF is done saving
+### Clear after save
+- Controls how the user is prompted after saving a series of frames.
+- Ask prompts the user, Always will clear, and never is self explainitory.
 
 ## Photo settings
 ### Low Light
@@ -152,6 +186,23 @@
 - VRAM usage
 - Linear/Heap usage
 - Baseline values for pixel data
+
+### Gallery
+### Photos
+- View saved photos and replay gifs. The top screen displays the current image, while the bottom screen shows a thumbnail view of 12 total images per page.
+- Gifs and 3D pictures are indicated with a small badge on the thumbnail.
+- Text near the bottom shows the file name as well as the resolution of the image.
+
+### RAM 
+- Shows the currently saved images in memory
+- A save button is displayed if frames are in memory.
+- When chosen, the option is given to save as a GIF or save each frame as an individual image.
+
+### Info
+- Shows the total photo and number, filename, resolution, and size.
+- Gifs will display their frame rate and rendering stats.
+- Due to decoding not being fast enough for real time rendering, GIFs will buffer for a maximum of 5 seconds before playback begins.
+- This is much more prevalent on O3DS, however once all frames are decoded, they will stay in memory to ensure smooth playback
 
 ### Notification LED
 - Flashing Blue indicates saving data, Red indicates RAM frames and orange indicates low light stacking.
