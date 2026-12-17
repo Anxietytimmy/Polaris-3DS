@@ -205,7 +205,6 @@ void previewThresholds(u8 *rgba, int size, bool noise)
         }
 }
 
-
 // Draw dither pass, clamp(4 * (v - t)) x4 x4 x4 = 1 for any v above t, else 0
 // TEV cant round, so scale 0/1 to one level and apply mono tints there
 int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES])
@@ -246,4 +245,41 @@ int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES])
         e->cb = col->add[2];
     }
     return n;
+}
+
+
+int previewBlurProgram(PfStage out[PF_MAX_STAGES])
+{
+    PfStage *e = &out[0];
+    passStage(e);
+    // 128 / 255 and 127 / 255 = 1
+    rgb3(e, PF_INTERPOLATE, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_COLOR, PF_CONST, PF_OP_ALPHA);
+    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    e->ca = 128;
+    return 1;
+}
+
+// O = PX + d * amt / 4, where d = luma(px) - luma(3x3)
+// S0 makes 0.5 + (a-b) per ch, -> DOT3 gives 4 * sum ((x - 0.5) * (w - 0.5))
+// w = 0.5 + k * luma(weight) / 4. Leaving k * luma(a - b), with negatives clamped to 0
+int previewSharpenProgram(const PostOpts *p, bool neg, PfStage out[PF_MAX_STAGES])
+{
+    static const u8 AMT[4] = { 0, 2, 4, 7 };
+    static const u8 LUMA_W[3] = { 77, 150, 29 };   // postfx.c luma(), / 256
+    int amt = AMT[p->sharpen < 4 ? p->sharpen : 3];
+    if (!amt) return 0;
+
+    PfStage *e = &out[0];
+    passStage(e);
+    if (!neg) rgb3(e, PF_ADD_SIGNED, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_INV, PF_PREV, PF_OP_COLOR);
+    else      rgb3(e, PF_ADD_SIGNED, PF_TEX1, PF_OP_COLOR, PF_TEX, PF_OP_INV, PF_PREV, PF_OP_COLOR);
+    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+
+    e = &out[1];
+    passStage(e);
+    rgb3(e, PF_DOT3, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    // w - 0.5 = (amt / 4) * (LUMA_W / 256) / 4, in 255ths: amt * LUMA_W * 255 / 4096
+    u8 *c[3] = { &e->cr, &e->cg, &e->cb };
+    for (int i = 0; i < 3; i++) *c[i] = (u8)(128 + (amt * LUMA_W[i] * 255 + 2048) / 4096);
+    return 2;
 }

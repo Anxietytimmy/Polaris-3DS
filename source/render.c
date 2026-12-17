@@ -51,17 +51,18 @@ static u32 *cmdStart = NULL;
 static C3D_RenderTarget *bottom = NULL;
 static bool uiDrawn = false;
 
-
-// realtime dither.
-#define DITHER_TW 256
-#define DITHER_TH 1024
-static C3D_Tex ditherTex;
-static C3D_RenderTarget *ditherTarget = NULL;
+// Live sharpen and dither
+// Made when needed, eats about 1MB of VRAM (We peak at 4.2MB/6, so its "fine")
+#define FX_TW 256
+#define FX_TH 1024
+enum { FX_A, FX_BLUR, FX_SHARP, NUM_FX };
+static C3D_Tex fxTex[NUM_FX];
+static C3D_RenderTarget *fxTarget[NUM_FX] = { NULL, NULL, NULL };
+static bool fxTried[NUM_FX] = { false, false, false };
 #define THR_SIZE 64            // both threshold textures
 static C3D_Tex thrTex[2];      // [0] Bayer (4x4 repeated), [1] blue noise
 static bool thrOk[2] = { false, false };
-static bool ditherTried = false, ditherOk = false;
-static int uLocTcScale;
+static bool thrTried = false;
 
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
@@ -118,6 +119,7 @@ static void restoreState(void)
     AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(ai, 3, GPU_FLOAT, 2);   // texcoord for texture unit 1
 
     // Disable depth/culling
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -146,7 +148,6 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     C3D_BindProgram(&program);
     // Give shader projection values
     uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
-    uLocTcScale = shaderInstanceGetUniformLocation(program.vertexShader, "tcscale");
 
     // Get and set attributes (position texcoord color)
     C3D_AttrInfo *ai = C3D_GetAttrInfo();
@@ -154,6 +155,7 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(ai, 3, GPU_FLOAT, 2);   // texcoord for texture unit 1
 
     // Disable depth/culling
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -187,7 +189,8 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
 
 void renderExit(void)
 {
-    if (ditherTarget) { C3D_RenderTargetDelete(ditherTarget); C3D_TexDelete(&ditherTex); ditherTarget = NULL; }
+    for (int i = 0; i < NUM_FX; i++)
+        if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
     linearFree(staging);
     for (int i = 0; i < 2; i++)
@@ -238,11 +241,18 @@ void renderUploadFrame(const u16 *cam, int eye)
 
 static float texV(float py) { return py / TEX_H; }
 
-static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
+// Vertex with a second texcoord for texture unit 1
+static void vtx2(float x, float y, float u, float v, float u1, float v1, u32 rgb, float alpha)
 {
     C3D_ImmSendAttrib(x, y, 0.5f, 1.0f);
     C3D_ImmSendAttrib(u, v, 0.0f, 0.0f);
     C3D_ImmSendAttrib(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, alpha);
+    C3D_ImmSendAttrib(u1, v1, 0.0f, 0.0f);
+}
+
+static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
+{
+    vtx2(x, y, u, v, 0.0f, 0.0f, rgb, alpha);
 }
 
 
@@ -277,14 +287,14 @@ static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
 }
 
 static PostOpts livePost;
-// Realtime filter comes first out of two passes
-static bool liveDither = false;   
+static bool liveDither = false;   // live filter is the first of the two dither passes
+static bool liveRaw = false;      // camera pictures unfiltered, sharpening comes first
 
 // Previewfx vals
 static const GPU_TEVSRC PF_SRCS[5] = { GPU_PREVIOUS, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR, GPU_TEXTURE1 };
 static const GPU_COMBINEFUNC PF_FUNCS[8] = { GPU_REPLACE, GPU_MODULATE, GPU_ADD, GPU_ADD_SIGNED, GPU_INTERPOLATE, GPU_SUBTRACT, GPU_DOT3_RGB, GPU_MULTIPLY_ADD };
-static const u8 PF_OPS_RGB[5] = { GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B };
-static const u8 PF_OPS_A[5] = { GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B };
+static const u8 PF_OPS_RGB[6] = { GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B, GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR };
+static const u8 PF_OPS_A[6] = { GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA };
 
 // Load stages into texture combiner
 static void loadStages(const PfStage *st, int n)
@@ -309,6 +319,13 @@ static void previewStages(const PostOpts *p)
     loadStages(st, previewProgram(p, liveDither, st));
 }
 
+// Only new stages for combiner
+static void runStages(const PfStage *st, int n)
+{
+    for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    loadStages(st, n);
+}
+
 
 
 static void useTexture(bool textured)
@@ -316,7 +333,13 @@ static void useTexture(bool textured)
     // unused stages just send the previous one
     for (int i = 0; i < PF_MAX_STAGES; i++)
     C3D_TexEnvInit(C3D_GetTexEnv(i));
-    if (textured) {
+    if (textured && liveRaw) {
+        // Camera color, alpha from vertex
+        C3D_TexEnv *env = C3D_GetTexEnv(0);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    } else if (textured) {
         // Color comes from the camera data while alpha from vertex
         previewStages(&livePost);
     } else {
@@ -378,7 +401,7 @@ static void fbInsetRect(float *ix, float *iy, float *iw, float *ih)
     *iy = view.originY + view.dispH - *ih - 6.0f;
 }
 
-//markers go on top afterwards
+// Markers go afterwards
 static void drawCameraImages(const Settings *s, int eye)
 {
     useTexture(true);
@@ -465,55 +488,132 @@ static bool thrInit(C3D_Tex *t, int size, bool noise)
     return true;
 }
 
-// Made the first time dithering is switched on, eats 1 MB of VRAM
-static bool ditherReady(void)
+static bool fxReady(int i)
 {
-    if (ditherTried) return ditherOk;
-    ditherTried = true;
-    if (!C3D_TexInitVRAM(&ditherTex, DITHER_TW, DITHER_TH, GPU_RGBA8)) return false;
-    ditherTarget = C3D_RenderTargetCreateFromTex(&ditherTex, GPU_TEXFACE_2D, 0, -1);
-    if (!ditherTarget) { C3D_TexDelete(&ditherTex); return false; }
-    C3D_TexSetFilter(&ditherTex, GPU_NEAREST, GPU_NEAREST);
-    C3D_TexSetWrap(&ditherTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    thrOk[0] = thrInit(&thrTex[0], THR_SIZE, false);
-    thrOk[1] = thrInit(&thrTex[1], THR_SIZE, true);
-    ditherOk = thrOk[0] && thrOk[1];
-    return ditherOk;
+    if (fxTried[i]) return fxTarget[i] != NULL;
+    fxTried[i] = true;
+    if (!C3D_TexInitVRAM(&fxTex[i], FX_TW, FX_TH, GPU_RGBA8)) return false;
+    fxTarget[i] = C3D_RenderTargetCreateFromTex(&fxTex[i], GPU_TEXFACE_2D, 0, -1);
+    if (!fxTarget[i]) { C3D_TexDelete(&fxTex[i]); return false; }
+    C3D_TexSetFilter(&fxTex[i], GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&fxTex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    return true;
 }
 
-// X, Y coord on FB, written in dithertex, which is then turned into threshold texels
-static void ditherQuad(float x, float y, float w, float h)
+static bool thrReady(void)
 {
+    if (!thrTried) {
+        thrTried = true;
+        thrOk[0] = thrInit(&thrTex[0], THR_SIZE, false);
+        thrOk[1] = thrInit(&thrTex[1], THR_SIZE, true);
+    }
+    return thrOk[0] && thrOk[1];
+}
+
+// Draw into an offscreen image with the screen's projection
+static void drawOnFx(int i)
+{
+    C3D_FrameDrawOn(fxTarget[i]);
+    C3D_SetViewport(0, 0, TOP_H, (u32)screenW);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+}
+
+static void drawOnScreen(C3D_RenderTarget *t)
+{
+    C3D_FrameDrawOn(t);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+}
+
+// Texcoords from the framebuffer position: tc = ((fx + ox) * sx, (fy + oy) * sy)
+typedef struct { float ox, oy, sx, sy; } TcMap;
+static TcMap fxMap(float ox, float oy) { TcMap m = { ox, oy, 1.0f / FX_TW, 1.0f / FX_TH }; return m; }
+static const TcMap THR_MAP = { 0.0f, 0.0f, 1.0f / THR_SIZE, 1.0f / THR_SIZE };
+
+// Quad over { x, y, w, h}, where (x , y) are FB Pixels (240 - y, screenW - x)
+static void fbQuad(const float r[4], TcMap m0, TcMap m1)
+{
+    float x = r[0], y = r[1], w = r[2], h = r[3];
     if (x < 0.0f) { w += x; x = 0.0f; }
     if (y < 0.0f) { h += y; y = 0.0f; }
     if (x + w > screenW) w = screenW - x;
     if (y + h > TOP_H) h = TOP_H - y;
     if (w <= 0.0f || h <= 0.0f) return;
+    float fx0 = TOP_H - y, fx1 = TOP_H - y - h, fy0 = screenW - x, fy1 = screenW - x - w;
+    #define TC(m, fx, fy) ((fx) + (m).ox) * (m).sx, ((fy) + (m).oy) * (m).sy
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, (TOP_H - y) / DITHER_TW, (screenW - x) / DITHER_TH, 0xFFFFFF, 1.0f);
-    vtx(x, y + h, (TOP_H - y - h) / DITHER_TW, (screenW - x) / DITHER_TH, 0xFFFFFF, 1.0f);
-    vtx(x + w, y, (TOP_H - y) / DITHER_TW, (screenW - x - w) / DITHER_TH, 0xFFFFFF, 1.0f);
-    vtx(x + w, y + h, (TOP_H - y - h) / DITHER_TW, (screenW - x - w) / DITHER_TH, 0xFFFFFF, 1.0f);
+    vtx2(x, y, TC(m0, fx0, fy0), TC(m1, fx0, fy0), 0xFFFFFF, 1.0f);
+    vtx2(x, y + h, TC(m0, fx1, fy0), TC(m1, fx1, fy0), 0xFFFFFF, 1.0f);
+    vtx2(x + w, y, TC(m0, fx0, fy1), TC(m1, fx0, fy1), 0xFFFFFF, 1.0f);
+    vtx2(x + w, y + h, TC(m0, fx1, fy1), TC(m1, fx1, fy1), 0xFFFFFF, 1.0f);
     C3D_ImmDrawEnd();
+    #undef TC
 }
 
-// Pass 2: one additive draw per level step
+static void blendNormal(void)
+{
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+}
+
+// FX_A -> FX_SHARP
+static void sharpenPasses(float r[][4], int nr)
+{
+    PfStage st[PF_MAX_STAGES];
+
+    // Bilinear read of 1/2 pixel to average 2x2
+    static C3D_Tex lin;   
+    lin = fxTex[FX_A];
+    C3D_TexSetFilter(&lin, GPU_LINEAR, GPU_LINEAR);
+    drawOnFx(FX_BLUR);
+    C3D_TexBind(0, &lin);
+    C3D_TexBind(1, &lin);
+    runStages(st, previewBlurProgram(st));
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(-0.5f, -0.5f), fxMap(0.5f, 0.5f));
+    // second half averaged in with 127 / 255 and 128 / 255 = 1
+    C3D_BlendingColor(0x80000000);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE_MINUS_CONSTANT_ALPHA, GPU_CONSTANT_ALPHA, GPU_ONE, GPU_ZERO);
+    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(-0.5f, 0.5f), fxMap(0.5f, -0.5f));
+
+    // Sharpen: copy, add the brightening half, subtract the darkening half
+    drawOnFx(FX_SHARP);
+    C3D_TexBind(0, &fxTex[FX_A]);
+    C3D_TexBind(1, &fxTex[FX_BLUR]);
+    for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
+    for (int half = 0; half < 2; half++) {
+        runStages(st, previewSharpenProgram(&livePost, half == 1, st));
+        C3D_AlphaBlend(half ? GPU_BLEND_REVERSE_SUBTRACT : GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
+        for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
+    }
+    blendNormal();
+}
+
+// FX_SHARP -> current target with the colour filters
+static void tonePass(float r[][4], int nr)
+{
+    C3D_TexBind(0, &fxTex[FX_SHARP]);
+    useTexture(true);
+    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
+}
+
+// FX_A additive draw per level step
 static void ditherPass(float r[][4], int nr)
 {
     bool noise = previewDitherNoise(&livePost);
-    C3D_TexBind(0, &ditherTex);
+    C3D_TexBind(0, &fxTex[FX_A]);
     C3D_TexBind(1, &thrTex[noise ? 1 : 0]);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLocTcScale, (float)DITHER_TW / THR_SIZE, (float)DITHER_TH / THR_SIZE, 0.0f, 0.0f);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
     int draws = previewDitherDraws(&livePost);
     for (int k = 0; k < draws; k++) {
         PfStage st[PF_MAX_STAGES];
-        int n = previewDitherProgram(&livePost, k, st);
-        for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
-        loadStages(st, n);
-        for (int i = 0; i < nr; i++) ditherQuad(r[i][0], r[i][1], r[i][2], r[i][3]);
+        runStages(st, previewDitherProgram(&livePost, k, st));
+        for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), THR_MAP);
     }
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    blendNormal();
 }
 
 //The Word that describes this is redacted
@@ -524,29 +624,39 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     livePost = s->post;
     float px = renderIsWide() ? 2.0f : 1.0f;
     bool fbSide = eye < 0 && s->mode == MODE_FB && s->fbSide;
-    liveDither = previewDitherDraws(&livePost) > 0 && ditherReady();
+    bool sharp = livePost.sharpen > 0 && fxReady(FX_A) && fxReady(FX_BLUR) && fxReady(FX_SHARP);
+    bool dither = previewDitherDraws(&livePost) > 0 && fxReady(FX_A) && thrReady();
 
-    if (liveDither) {
-        // Pass 1: toned camera pictures into ditherTex
-        C3D_FrameDrawOn(ditherTarget);
-        C3D_SetViewport(0, 0, TOP_H, (u32)screenW);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
-        useTexture(false);
-        quad(0, 0, screenW, TOP_H, 0x000000);   // clear in draw order, both eyes share the texture
-        drawCameraImages(s, eye);
-
-        // Pass 2: dither it onto the screen
-        C3D_FrameDrawOn(t);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+    if (sharp || dither) {
+        // Where picture data is
         float r[2][4];
         int nr = 2;
         if (fbSide) fbSideRects(r);
         else { r[0][0] = view.originX; r[0][1] = view.originY; r[0][2] = view.dispW; r[0][3] = view.dispH; nr = 1; }
-        ditherPass(r, nr);
+
+        // Camera pictures into FX_A: raw when sharpening
+        drawOnFx(FX_A);
+        liveRaw = sharp;
+        liveDither = dither;
+        useTexture(false);
+        quad(0, 0, screenW, TOP_H, 0x000000);   // clear in draw order, both eyes share the images
+        drawCameraImages(s, eye);
+        liveRaw = false;
+
+        if (sharp) {
+            sharpenPasses(r, nr);
+            // back into FX_A for dithering or straight into display otherwise
+            if (dither) drawOnFx(FX_A);
+            else drawOnScreen(t);
+            tonePass(r, nr);
+        }
+        if (dither) {
+            drawOnScreen(t);
+            ditherPass(r, nr);
+        }
         liveDither = false;
     } else {
-        C3D_FrameDrawOn(t);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+        drawOnScreen(t);
         drawCameraImages(s, eye);
     }
     useTexture(false);

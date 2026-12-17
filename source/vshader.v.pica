@@ -1,6 +1,5 @@
 ; Vtx for cameras
 .fvec projection[4]
-.fvec tcscale         ; texcoord1 = texcoord0 * tcscale (dither pattern)
 
 .out outpos position
 .out outtc0 texcoord0
@@ -10,6 +9,7 @@
 .alias inpos v0     ; x, y, z, w (w = 1)
 .alias intex v1     ; u, v
 .alias inclr v2     ; r, g, b, a
+.alias intex1 v3    ; u, v for texture unit 1 (dither pattern, sharpen taps)
 
 .proc main
     dp4 outpos.x, projection[0], inpos
@@ -18,7 +18,7 @@
     dp4 outpos.w, projection[3], inpos
 
     mov outtc0, intex
-    mul outtc1, tcscale, intex
+    mov outtc1, intex1
     mov outclr, inclr
     end
 .end
