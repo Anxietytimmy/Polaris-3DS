@@ -37,7 +37,11 @@ int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES]);
 void previewThresholds(u8 *rgba, int size, bool noise);
 
 // Live sharpening uses the same mask on brightness, while drawing blur averages textures 1/0 
-int previewBlurProgram(PfStage out[PF_MAX_STAGES]);
+int previewLerpProgram(u8 w, PfStage out[PF_MAX_STAGES]);
+
+// Denoise in real time, average 3x3 or 5x5
+int previewDenoiseRadius(const PostOpts *p);
+int previewDenoiseProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES]);
 
 // Sharpened draw = k * luma(T0 - T1), clamped at 0
 // where t0 contains picture data, and t1 contains blur.

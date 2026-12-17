@@ -247,16 +247,66 @@ int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES])
     return n;
 }
 
-
-int previewBlurProgram(PfStage out[PF_MAX_STAGES])
+int previewLerpProgram(u8 w, PfStage out[PF_MAX_STAGES])
 {
     PfStage *e = &out[0];
     passStage(e);
     // 128 / 255 and 127 / 255 = 1
     rgb3(e, PF_INTERPOLATE, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_COLOR, PF_CONST, PF_OP_ALPHA);
     alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
-    e->ca = 128;
+    e->ca = w;
     return 1;
+}
+
+int previewDenoiseRadius(const PostOpts *p) 
+{
+    return p->denoise == 1 ? 1 : p->denoise >= 2 ? 2 : 0;
+}
+
+// Use distance from pixel to its average as 16 * (dr^2 + dg^2 + db^2) / 255, squared in DOT3
+int previewDenoiseProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
+{
+    static const u8 THR[4] = { 0, 30, 36, 54 };
+    static const u8 GAIN_LOG2[4] = { 0, 3, 3, 2 };
+    int level = p->denoise < 4 ? p->denoise : 3;
+    if (!level) return 0;
+    int n = 0;
+    
+    // 0.5 + d per channel
+    PfStage *e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_ADD_SIGNED, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_INV, PF_PREV, PF_OP_COLOR);
+    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    // 0.5 + 2d, (higher res once ^2)
+    e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_DOT3, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+
+    // ramp 0 -> 1 (ie pixel -> kept) over 256 >> GAIN_LOG2
+    int thr = THR[level], g = GAIN_LOG2[level];
+    // Centre at half even split distance
+    int mid = (8 * thr * thr + 3 * 255 / 2) / (3 * 255);
+    int lo = mid - (128 >> g);
+    if (lo < 0) lo = 0;
+    e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_SUBTRACT, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    e->cr = e->cg = e->cb = (u8)lo;
+    e->scale = 4;
+    if (g > 2) {
+        e = &out[n++];
+        passStage(e);
+        e->scale = (u8)(1 << (g - 2));
+    }
+    e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_INTERPOLATE, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    return n;
+
+
 }
 
 // O = PX + d * amt / 4, where d = luma(px) - luma(3x3)

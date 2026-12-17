@@ -55,7 +55,8 @@ static bool uiDrawn = false;
 // Made when needed, eats about 1MB of VRAM (We peak at 4.2MB/6, so its "fine")
 #define FX_TW 256
 #define FX_TH 1024
-enum { FX_A, FX_BLUR, FX_SHARP, NUM_FX };
+#define NUM_FX 3
+#define FX_A 0
 static C3D_Tex fxTex[NUM_FX];
 static C3D_RenderTarget *fxTarget[NUM_FX] = { NULL, NULL, NULL };
 static bool fxTried[NUM_FX] = { false, false, false };
@@ -554,30 +555,87 @@ static void blendNormal(void)
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 }
 
-// FX_A -> FX_SHARP
-static void sharpenPasses(float r[][4], int nr)
+// The offscreen image that is neither a nor b
+static int fxOther(int a, int b)
 {
-    PfStage st[PF_MAX_STAGES];
+    for (int i = 0; i < NUM_FX; i++) if (i != a && i != b) return i;
+    return FX_A;
+}
 
-    // Bilinear read of 1/2 pixel to average 2x2
+// Read src with bilinear filtering on both texture units
+static void bindLinear(int src)
+{
     static C3D_Tex lin;   
-    lin = fxTex[FX_A];
+    lin = fxTex[src];
     C3D_TexSetFilter(&lin, GPU_LINEAR, GPU_LINEAR);
-    drawOnFx(FX_BLUR);
     C3D_TexBind(0, &lin);
     C3D_TexBind(1, &lin);
-    runStages(st, previewBlurProgram(st));
+}
+
+// 1D average of 3/5 pixels along FB (x or y), from bilinear reads
+// if 3, 2/3 of (-1, 0) + 1/3 of (+1), if 5, 4/5 of (-2, -1, 0, +1) + 1/5 of (+2)
+static void boxPass(int src, int dst, int rad, bool vert, float r[][4], int nr)
+{
+    PfStage st[PF_MAX_STAGES];
+    #define OFF(d) (vert ? fxMap(0.0f, d) : fxMap(d, 0.0f))
+    drawOnFx(dst);
+    bindLinear(src);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (rad == 1) {
+        runStages(st, previewLerpProgram(170, st));
+        for (int i = 0; i < nr; i++) fbQuad(r[i], OFF(-0.5f), OFF(1.0f));
+    } else {
+        runStages(st, previewLerpProgram(128, st));
+        for (int i = 0; i < nr; i++) fbQuad(r[i], OFF(-1.5f), OFF(0.5f));
+        // + 1/5 of last pixel, rest of present data
+        runStages(st, previewLerpProgram(255, st));
+        C3D_BlendingColor(0xCC000000);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE_MINUS_CONSTANT_ALPHA, GPU_CONSTANT_ALPHA, GPU_ONE, GPU_ZERO);
+        for (int i = 0; i < nr; i++) fbQuad(r[i], OFF(2.0f), OFF(2.0f));
+    }
+    #undef OFF
+    blendNormal();
+}
+
+// Denoise src, returns image
+static int denoisePasses(int src, float r[][4], int nr)
+{
+    int t1 = fxOther(src, -1), t2 = fxOther(src, t1);
+    int rad = previewDenoiseRadius(&livePost);
+    boxPass(src, t1, rad, false, r, nr);
+    boxPass(t1, t2, rad, true, r, nr);
+    // Average or picture
+    PfStage st[PF_MAX_STAGES];
+    drawOnFx(t1);
+    C3D_TexBind(0, &fxTex[src]);
+    C3D_TexBind(1, &fxTex[t2]);
+    runStages(st, previewDenoiseProgram(&livePost, st));
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
+    blendNormal();
+    return t1;
+}
+
+//unsharp mask at screen pixel size, returns the image now holding the result
+static int sharpenPasses(int src, float r[][4], int nr)
+{
+    PfStage st[PF_MAX_STAGES];
+    int blur = fxOther(src, -1), out = fxOther(src, blur);
+
+    drawOnFx(blur);
+    bindLinear(src);
+    runStages(st, previewLerpProgram(128, st));
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(-0.5f, -0.5f), fxMap(0.5f, 0.5f));
-    // second half averaged in with 127 / 255 and 128 / 255 = 1
+    // second half averaged in with 127 / 255 and 128 / 255, =  1
     C3D_BlendingColor(0x80000000);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE_MINUS_CONSTANT_ALPHA, GPU_CONSTANT_ALPHA, GPU_ONE, GPU_ZERO);
     for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(-0.5f, 0.5f), fxMap(0.5f, -0.5f));
 
     // Sharpen: copy, add the brightening half, subtract the darkening half
-    drawOnFx(FX_SHARP);
-    C3D_TexBind(0, &fxTex[FX_A]);
-    C3D_TexBind(1, &fxTex[FX_BLUR]);
+    drawOnFx(out);
+    C3D_TexBind(0, &fxTex[src]);
+    C3D_TexBind(1, &fxTex[blur]);
     for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
     C3D_TexEnv *env = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
@@ -590,21 +648,22 @@ static void sharpenPasses(float r[][4], int nr)
         for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
     }
     blendNormal();
+    return out;
 }
 
-// FX_SHARP -> current target with the colour filters
-static void tonePass(float r[][4], int nr)
+// src -> current target with the colour filters
+static void tonePass(int src, float r[][4], int nr)
 {
-    C3D_TexBind(0, &fxTex[FX_SHARP]);
+    C3D_TexBind(0, &fxTex[src]);
     useTexture(true);
     for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
 }
 
-// FX_A additive draw per level step
-static void ditherPass(float r[][4], int nr)
+// src onto the screen, one additive draw per level step
+static void ditherPass(int src, float r[][4], int nr)
 {
     bool noise = previewDitherNoise(&livePost);
-    C3D_TexBind(0, &fxTex[FX_A]);
+    C3D_TexBind(0, &fxTex[src]);
     C3D_TexBind(1, &thrTex[noise ? 1 : 0]);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
     int draws = previewDitherDraws(&livePost);
@@ -624,35 +683,37 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     livePost = s->post;
     float px = renderIsWide() ? 2.0f : 1.0f;
     bool fbSide = eye < 0 && s->mode == MODE_FB && s->fbSide;
-    bool sharp = livePost.sharpen > 0 && fxReady(FX_A) && fxReady(FX_BLUR) && fxReady(FX_SHARP);
+    bool filters = livePost.denoise > 0 || livePost.sharpen > 0;
+    if (filters) for (int i = 0; i < NUM_FX; i++) filters = fxReady(i) && filters;
     bool dither = previewDitherDraws(&livePost) > 0 && fxReady(FX_A) && thrReady();
 
-    if (sharp || dither) {
+    if (filters || dither) {
         // Where picture data is
         float r[2][4];
         int nr = 2;
         if (fbSide) fbSideRects(r);
         else { r[0][0] = view.originX; r[0][1] = view.originY; r[0][2] = view.dispW; r[0][3] = view.dispH; nr = 1; }
 
-        // Camera pictures into FX_A: raw when sharpening
+        // Camera pictures into FX_A: raw when denoising or sharpening
         drawOnFx(FX_A);
-        liveRaw = sharp;
+        liveRaw = filters;
         liveDither = dither;
         useTexture(false);
         quad(0, 0, screenW, TOP_H, 0x000000);   // clear in draw order, both eyes share the images
         drawCameraImages(s, eye);
         liveRaw = false;
 
-        if (sharp) {
-            sharpenPasses(r, nr);
+        int cur = FX_A;   
+        if (filters) {
+            if (livePost.denoise > 0) cur = denoisePasses(cur, r, nr);
+            if (livePost.sharpen > 0) cur = sharpenPasses(cur, r, nr);
             // back into FX_A for dithering or straight into display otherwise
-            if (dither) drawOnFx(FX_A);
-            else drawOnScreen(t);
-            tonePass(r, nr);
+            if (dither) { int toned = fxOther(cur, -1); drawOnFx(toned); tonePass(cur, r, nr); cur = toned; }
+            else { drawOnScreen(t); tonePass(cur, r, nr); }
         }
         if (dither) {
             drawOnScreen(t);
-            ditherPass(r, nr);
+            ditherPass(cur, r, nr);
         }
         liveDither = false;
     } else {
