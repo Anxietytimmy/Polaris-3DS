@@ -527,7 +527,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     liveDither = previewDitherDraws(&livePost) > 0 && ditherReady();
 
     if (liveDither) {
-        // Pass 1: toned camera pictures into ditherTex, same layout as the screen
+        // Pass 1: toned camera pictures into ditherTex
         C3D_FrameDrawOn(ditherTarget);
         C3D_SetViewport(0, 0, TOP_H, (u32)screenW);
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
@@ -535,7 +535,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
         quad(0, 0, screenW, TOP_H, 0x000000);   // clear in draw order, both eyes share the texture
         drawCameraImages(s, eye);
 
-        // Pass 2: dither it onto the screen, only where the pictures are
+        // Pass 2: dither it onto the screen
         C3D_FrameDrawOn(t);
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
         float r[2][4];
