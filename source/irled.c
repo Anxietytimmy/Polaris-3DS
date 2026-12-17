@@ -160,5 +160,6 @@ void irledRefresh(void)
 void irledUpdate(bool stereo)
 {
     curStereo = stereo;
+    if (refreshIn > 0 && --refreshIn == 0 && wanted && supported) reassert();
     if (active && (int)stereo != shownStereo) applyBarrier();
 }

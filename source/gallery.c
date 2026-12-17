@@ -24,10 +24,10 @@
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
 
-#define MAX_PHOTOS 1000
+#define MAX_PHOTOS 30000
 
 static char **galFiles = NULL;   
-static int galCount = 0, galIdx = 0;
+static int galCount = 0, galIdx = 0, galCap = 0;
 static int vImgW = 0, vImgH = 0; 
 static int galOrigW = 0, galOrigH = 0, galShrink = 1;
 static long galBytes = 0;
@@ -770,7 +770,24 @@ static void freeNames(void)
     for (int i = 0; i < galCount; i++) free(galFiles[i]);
     free(galFiles);
     galFiles = NULL;
-    galCount = 0;
+    galCount = galCap = 0;
+}
+
+// Add names if needed by list
+static bool addName(const char *n)
+{
+    if (galCount >= MAX_PHOTOS) return false;
+    if (galCount == galCap) {
+        int cap = galCap ? galCap * 2 : 256;
+        char **p = realloc(galFiles, (size_t)cap * sizeof(char *));
+        if (!p) return false;
+        galFiles = p;
+        galCap = cap;
+    }
+    char *d = strdup(n);
+    if (!d) return false;
+    galFiles[galCount++] = d;
+    return true;
 }
 
 void galleryFree(void)
@@ -791,25 +808,23 @@ static void galleryScan(void)
 {
     freeNames();
     thumbsDropRam();
-    galFiles = malloc(MAX_PHOTOS * sizeof(char *));
-    if (!galFiles) return;
     DIR *d = galTab == 0 ?  opendir(PHOTO_DIR) : NULL;
     if (d) {
         struct dirent *e;
-        while (galCount < MAX_PHOTOS && (e = readdir(d)) != NULL)
-            if (isImageName(e->d_name)) galFiles[galCount++] = strdup(e->d_name);
+        while ((e = readdir(d)) != NULL)
+            if (isImageName(e->d_name) && !addName(e->d_name)) break;
         closedir(d);
         if (galCount > 1) qsort(galFiles, galCount, sizeof(char *), cmpName);
     }
-    for (int i = 0; galTab == 1 && i < ramStoreCount() && galCount < MAX_PHOTOS; i++) {
+    for (int i = 0; galTab == 1 && i < ramStoreCount(); i++) {
         char n[40];
         snprintf(n, sizeof n, RAM_PREFIX "%s", ramStoreGet(i)->name);
-        galFiles[galCount++] = strdup(n);
+        if (!addName(n)) break;
     }
-    for (int i = 0; galTab == 1 && i < recCount() && galCount < MAX_PHOTOS; i++) {
+    for (int i = 0; galTab == 1 && i < recCount(); i++) {
         char n[16];
         snprintf(n, sizeof n, REC_PREFIX "%04d", i);
-        galFiles[galCount++] = strdup(n);
+        if (!addName(n)) break;
     }
 
 }

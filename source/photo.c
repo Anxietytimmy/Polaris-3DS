@@ -151,7 +151,7 @@ static FILE *openDng(const char *dp, size_t total, bool *fromSpare)
     return openSized(dp, total, &saveT[0]);
 }
 
-
+static void initExpand(void);
 static bool numbersScanned = false;
 
 static void scanPhotoNumbers(void)
@@ -201,6 +201,7 @@ void photoInit(void)
     scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prio, -2, false);
     if (!scanThread) scanPhotoNumbers();
     LightLock_Init(&spareLock);
+    initExpand();
 }
 
 static int takePhotoNumber(void)
