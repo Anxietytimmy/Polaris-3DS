@@ -1,8 +1,10 @@
 ; Vtx for cameras
 .fvec projection[4]
+.fvec tcscale         ; texcoord1 = texcoord0 * tcscale (dither pattern)
 
 .out outpos position
 .out outtc0 texcoord0
+.out outtc1 texcoord1
 .out outclr color
 
 .alias inpos v0     ; x, y, z, w (w = 1)
@@ -16,6 +18,7 @@
     dp4 outpos.w, projection[3], inpos
 
     mov outtc0, intex
+    mul outtc1, tcscale, intex
     mov outclr, inclr
     end
 .end

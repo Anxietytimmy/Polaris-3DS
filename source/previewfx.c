@@ -1,5 +1,6 @@
 // Filter previews in realtime
 #include "previewfx.h"
+#include "bluenoise.h"
 
 static u8 q8(float v)
 {
@@ -35,7 +36,7 @@ static void alpha3(PfStage *e, int func, int s0, int o0, int s1, int o1, int s2,
     e->aSrc[2] = s2; e->aOp[2] = o2;
 }
 
-int previewProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
+int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES])
 {
     const ColorOpt *col = &COLORS[p-> color < NUM_COLORS ? p->color : 0];
     // postfx factors
@@ -129,7 +130,8 @@ int previewProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
     }
 
         // Color, V * mul / 255 + add
-        if (p->color) {
+        // Mono filters are dithered before tints are applied 
+        if (p->color && !(forDither && col->mono)) {
             if ((col->mul[0] & col->mul[1] & col->mul[2]) != 255 && n < PF_MAX_STAGES){
                 e = &out[n++];
                 passStage(e);
@@ -151,4 +153,97 @@ int previewProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
         alpha3(&out[n - 1], PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
         return n;
     
+}
+
+static const u8 BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+static int ditherLevels(const PostOpts *p)
+{
+    if (p->dither == DITHER_FS1 || p->dither == DITHER_BAYER1) return 2;
+    if (p->dither == DITHER_FS2 || p->dither == DITHER_BAYER2) return 4;
+    return 0;
+}
+
+int previewDitherDraws(const PostOpts *p) { int l = ditherLevels(p); return l ? l - 1 : 0; }
+bool previewDitherNoise(const PostOpts *p) { return p->dither == DITHER_FS1 || p->dither == DITHER_FS2; }
+
+// Quantize
+static int quantize(int v, int offset, int levels)
+{
+    int val = v + offset;
+    if (val <= 0) return 0;
+    if (val >= 255) return levels - 1;
+    int x = val * (levels - 1);
+    return (x + 128 + ((x + 128) >> 8)) >> 8;   // div255
+}
+
+// Pixels are enabled when v > t, to t must be one below lowest v that reaches k
+static u8 threshold(int offset, int levels, int k)
+{
+    for (int v = 0; v < 256; v++)
+        if (quantize(v, offset, levels) >= k) return (u8)(v > 0 ? v - 1 : 0);
+    return 255;
+}
+
+void previewThresholds(u8 *rgba, int size, bool noise)
+{
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++) {
+            u8 *o = rgba + ((size_t)y * size + x) * 4;
+            for (int c = 0; c < 4; c++) {
+                int levels = c == 3 ? 2 : 4, k = c == 3 ? 1 : c + 1;
+                int step = 255 / (levels - 1);
+                int off;
+                if (noise) {
+                    int r = BLUE_NOISE[(y % BLUE_NOISE_SIZE) * BLUE_NOISE_SIZE + x % BLUE_NOISE_SIZE];
+                    off = ((r * 2 + 1) * step >> 9) - step / 2;
+                } else {
+                    off = ((BAYER4[y & 3][x & 3] * 2 + 1) * step >> 5) - step / 2;
+                }
+                o[c] = threshold(off, levels, k);
+            }
+        }
+}
+
+
+// Draw dither pass, clamp(4 * (v - t)) x4 x4 x4 = 1 for any v above t, else 0
+// TEV cant round, so scale 0/1 to one level and apply mono tints there
+int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES])
+{
+    const ColorOpt *col = &COLORS[p->color < NUM_COLORS ? p->color : 0];
+    int draws = previewDitherDraws(p);
+    if (draws <= 0) return 0;
+    static const u8 OPS[3] = { PF_OP_R, PF_OP_G, PF_OP_B };
+    int n = 0;
+
+    PfStage *e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_SUBTRACT, PF_TEX, PF_OP_COLOR, PF_TEX1, draws == 1 ? PF_OP_ALPHA : OPS[k], PF_PREV, PF_OP_COLOR);
+    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    e->scale = 4;
+    for (int i = 0; i < 3; i++) {
+        e = &out[n++];
+        passStage(e);
+        e->scale = 4;
+    }
+
+    // Add a step per draw, either 1/draws of a full pass or tint for mono
+    bool tint = col->mono && p->color;
+    e = &out[n++];
+    passStage(e);
+    rgb3(e, PF_MODULATE, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    e->cr = (u8)(((tint ? col->mul[0] : 255) + draws / 2) / draws);
+    e->cg = (u8)(((tint ? col->mul[1] : 255) + draws / 2) / draws);
+    e->cb = (u8)(((tint ? col->mul[2] : 255) + draws / 2) / draws);
+
+    // Tint offset
+    if (tint && k == 0 && (col->add[0] | col->add[1] | col->add[2])) {
+        e = &out[n++];
+        passStage(e);
+        rgb3(e, PF_ADD, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+        e->cr = col->add[0];
+        e->cg = col->add[1];
+        e->cb = col->add[2];
+    }
+    return n;
 }

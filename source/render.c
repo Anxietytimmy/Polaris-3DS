@@ -5,6 +5,7 @@
 #include <citro3d.h>
 #include <citro2d.h>
 #include <string.h>
+#include <stdlib.h>
 #include "settings.h"
 #include "layout.h"
 #include "render.h"
@@ -49,6 +50,18 @@ static u32 *cmdStart = NULL;
 // Bottom screen
 static C3D_RenderTarget *bottom = NULL;
 static bool uiDrawn = false;
+
+
+// realtime dither.
+#define DITHER_TW 256
+#define DITHER_TH 1024
+static C3D_Tex ditherTex;
+static C3D_RenderTarget *ditherTarget = NULL;
+#define THR_SIZE 64            // both threshold textures
+static C3D_Tex thrTex[2];      // [0] Bayer (4x4 repeated), [1] blue noise
+static bool thrOk[2] = { false, false };
+static bool ditherTried = false, ditherOk = false;
+static int uLocTcScale;
 
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
@@ -133,6 +146,7 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     C3D_BindProgram(&program);
     // Give shader projection values
     uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+    uLocTcScale = shaderInstanceGetUniformLocation(program.vertexShader, "tcscale");
 
     // Get and set attributes (position texcoord color)
     C3D_AttrInfo *ai = C3D_GetAttrInfo();
@@ -173,6 +187,8 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
 
 void renderExit(void)
 {
+    if (ditherTarget) { C3D_RenderTargetDelete(ditherTarget); C3D_TexDelete(&ditherTex); ditherTarget = NULL; }
+    for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
     linearFree(staging);
     for (int i = 0; i < 2; i++)
         for(int e = 0; e < 2; e++)
@@ -261,18 +277,18 @@ static void imageStrip(const Affine *m, float ua, float ub, float aL, float aR)
 }
 
 static PostOpts livePost;
+// Realtime filter comes first out of two passes
+static bool liveDither = false;   
 
 // Previewfx vals
-static const GPU_TEVSRC PF_SRCS[4] = { GPU_PREVIOUS, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR };
+static const GPU_TEVSRC PF_SRCS[5] = { GPU_PREVIOUS, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR, GPU_TEXTURE1 };
 static const GPU_COMBINEFUNC PF_FUNCS[8] = { GPU_REPLACE, GPU_MODULATE, GPU_ADD, GPU_ADD_SIGNED, GPU_INTERPOLATE, GPU_SUBTRACT, GPU_DOT3_RGB, GPU_MULTIPLY_ADD };
 static const u8 PF_OPS_RGB[5] = { GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B };
 static const u8 PF_OPS_A[5] = { GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B };
 
-// Load previews into texture combiner
-static void previewStages(const PostOpts *p)
+// Load stages into texture combiner
+static void loadStages(const PfStage *st, int n)
 {
-    PfStage st[PF_MAX_STAGES];
-    int n = previewProgram(p, st);
     for (int i = 0; i < n; i++) {
         const PfStage *e = &st[i];
         C3D_TexEnv *env = C3D_GetTexEnv(i);
@@ -285,6 +301,12 @@ static void previewStages(const PostOpts *p)
         C3D_TexEnvScale(env, C3D_RGB, e->scale == 4 ? GPU_TEVSCALE_4 : e->scale == 2 ? GPU_TEVSCALE_2 : GPU_TEVSCALE_1);
         C3D_TexEnvColor(env, ((u32)e->ca << 24) | ((u32)e->cb << 16) | ((u32)e->cg << 8) | e->cr);
     }
+}
+
+static void previewStages(const PostOpts *p)
+{
+    PfStage st[PF_MAX_STAGES];
+    loadStages(st, previewProgram(p, liveDither, st));
 }
 
 
@@ -331,34 +353,45 @@ static void drawIndicators(const Settings *s, float px)
 }
 
 
-//The Word that describes this is redacted
-static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
+// Front + Back side by side { x, y, w, h }
+static void fbSideRects(float r[2][4])
 {
-    //get/clear render targets
-    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
-    C3D_FrameDrawOn(t);
-    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
-    livePost = s->post;
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    const float gap = 4.0f;
+    float pw = (400.0f - gap) * 0.5f;
+    float ph = pw * view.camH / view.camW;
+    if (ph > TOP_H) { ph = TOP_H; pw = ph * view.camW / view.camH; }
+    float x0 = (400.0f - 2.0f * pw - gap) * 0.5f, y0 = (TOP_H - ph) * 0.5f;
+    r[0][0] = x0 * px; r[0][1] = y0; r[0][2] = pw * px; r[0][3] = ph;
+    r[1][0] = (x0 + pw + gap) * px; r[1][1] = y0; r[1][2] = pw * px; r[1][3] = ph;
+}
+
+// Front + Back inset
+static void fbInsetRect(float *ix, float *iy, float *iw, float *ih)
+{
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    *iw = view.dispW * 0.32f;
+    // Correct for 800px
+    *ih = (*iw / px) * view.camH / view.camW;
+    if (*ih > view.dispH * 0.45f) { *ih = view.dispH * 0.45f; *iw = *ih * view.camW / view.camH * px; }
+    *ix = view.originX + view.dispW - *iw - 6.0f * px;
+    *iy = view.originY + view.dispH - *ih - 6.0f;
+}
+
+//markers go on top afterwards
+static void drawCameraImages(const Settings *s, int eye)
+{
+    useTexture(true);
 
     // Front + Back cameras, either display in side by side or a smaller area.
     if (eye < 0 && s->mode == MODE_FB && s->fbSide) {
-        float px = renderIsWide() ? 2.0f : 1.0f;
-        const float gap = 4.0f;
-        float pw = (400.0f - gap) * 0.5f;
-        float ph = pw * view.camH / view.camW;
-        if (ph > TOP_H) { ph = TOP_H; pw = ph * view.camW / view.camH; }
-        float x0 = (400.0f - 2.0f * pw - gap) * 0.5f, y0 = (TOP_H - ph) * 0.5f;
-        useTexture(true);
-        texRect(0, x0 * px, y0, pw * px, ph);
-        texRect(1, (x0 + pw + gap) * px, y0, pw * px, ph);
-        useTexture(false);
-        drawIndicators(s, px);
+        float r[2][4];
+        fbSideRects(r);
+        texRect(0, r[0][0], r[0][1], r[0][2], r[0][3]);
+        texRect(1, r[1][0], r[1][1], r[1][2], r[1][3]);
         return;
     }
 
- 
-    useTexture(true);
-    
     // if 3D is enabled then use both cameras to align.
     if (eye == 1) 
     {
@@ -392,8 +425,133 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
             imageStrip(&view.rightXf, seamU, view.camW, 1.0f, 1.0f);
         }
     }
- 
+
+    // Front + Back camera mode
+    // The image from the front camera gets an inset into the bottom right corner of the frame with the outer as the background
+    if (eye < 0 && s->mode == MODE_FB) {
+        float ix, iy, iw, ih;
+        fbInsetRect(&ix, &iy, &iw, &ih);
+        C3D_TexBind(0, &tex[texSet][1]);
+        float u1 = view.camW / TEX_W, v1 = texV(view.camH);
+        C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+        vtx(ix, iy, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix, iy + ih, 0.0f, v1, 0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy, u1, 0.0f, 0xFFFFFF, 1.0f);
+        vtx(ix + iw, iy + ih, u1, v1, 0xFFFFFF, 1.0f);
+        C3D_ImmDrawEnd();
+    }
+}
+
+// Threshold texture, CPU swizzled
+static bool thrInit(C3D_Tex *t, int size, bool noise)
+{
+    if (!C3D_TexInit(t, size, size, GPU_RGBA8)) return false;
+    u8 *lin = malloc((size_t)size * size * 4);
+    if (!lin) { C3D_TexDelete(t); return false; }
+    previewThresholds(lin, size, noise);
+    u8 *dst = (u8 *)t->data;
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++) {
+            u32 tile = (u32)((y >> 3) * (size >> 3) + (x >> 3));
+            u32 m = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+            const u8 *src = lin + ((size_t)y * size + x) * 4;
+            u8 *d = dst + ((tile << 6) + m) * 4;
+            d[0] = src[3]; d[1] = src[2]; d[2] = src[1]; d[3] = src[0];   // GPU RGBA8 is stored A, B, G, R
+        }
+    free(lin);
+    C3D_TexFlush(t);
+    C3D_TexSetFilter(t, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
+    return true;
+}
+
+// Made the first time dithering is switched on, eats 1 MB of VRAM
+static bool ditherReady(void)
+{
+    if (ditherTried) return ditherOk;
+    ditherTried = true;
+    if (!C3D_TexInitVRAM(&ditherTex, DITHER_TW, DITHER_TH, GPU_RGBA8)) return false;
+    ditherTarget = C3D_RenderTargetCreateFromTex(&ditherTex, GPU_TEXFACE_2D, 0, -1);
+    if (!ditherTarget) { C3D_TexDelete(&ditherTex); return false; }
+    C3D_TexSetFilter(&ditherTex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&ditherTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    thrOk[0] = thrInit(&thrTex[0], THR_SIZE, false);
+    thrOk[1] = thrInit(&thrTex[1], THR_SIZE, true);
+    ditherOk = thrOk[0] && thrOk[1];
+    return ditherOk;
+}
+
+// X, Y coord on FB, written in dithertex, which is then turned into threshold texels
+static void ditherQuad(float x, float y, float w, float h)
+{
+    if (x < 0.0f) { w += x; x = 0.0f; }
+    if (y < 0.0f) { h += y; y = 0.0f; }
+    if (x + w > screenW) w = screenW - x;
+    if (y + h > TOP_H) h = TOP_H - y;
+    if (w <= 0.0f || h <= 0.0f) return;
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, y, (TOP_H - y) / DITHER_TW, (screenW - x) / DITHER_TH, 0xFFFFFF, 1.0f);
+    vtx(x, y + h, (TOP_H - y - h) / DITHER_TW, (screenW - x) / DITHER_TH, 0xFFFFFF, 1.0f);
+    vtx(x + w, y, (TOP_H - y) / DITHER_TW, (screenW - x - w) / DITHER_TH, 0xFFFFFF, 1.0f);
+    vtx(x + w, y + h, (TOP_H - y - h) / DITHER_TW, (screenW - x - w) / DITHER_TH, 0xFFFFFF, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+// Pass 2: one additive draw per level step
+static void ditherPass(float r[][4], int nr)
+{
+    bool noise = previewDitherNoise(&livePost);
+    C3D_TexBind(0, &ditherTex);
+    C3D_TexBind(1, &thrTex[noise ? 1 : 0]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLocTcScale, (float)DITHER_TW / THR_SIZE, (float)DITHER_TH / THR_SIZE, 0.0f, 0.0f);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
+    int draws = previewDitherDraws(&livePost);
+    for (int k = 0; k < draws; k++) {
+        PfStage st[PF_MAX_STAGES];
+        int n = previewDitherProgram(&livePost, k, st);
+        for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+        loadStages(st, n);
+        for (int i = 0; i < nr; i++) ditherQuad(r[i][0], r[i][1], r[i][2], r[i][3]);
+    }
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+}
+
+//The Word that describes this is redacted
+static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
+{
+    //get/clear render targets
+    C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
+    livePost = s->post;
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    bool fbSide = eye < 0 && s->mode == MODE_FB && s->fbSide;
+    liveDither = previewDitherDraws(&livePost) > 0 && ditherReady();
+
+    if (liveDither) {
+        // Pass 1: toned camera pictures into ditherTex, same layout as the screen
+        C3D_FrameDrawOn(ditherTarget);
+        C3D_SetViewport(0, 0, TOP_H, (u32)screenW);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+        useTexture(false);
+        quad(0, 0, screenW, TOP_H, 0x000000);   // clear in draw order, both eyes share the texture
+        drawCameraImages(s, eye);
+
+        // Pass 2: dither it onto the screen, only where the pictures are
+        C3D_FrameDrawOn(t);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+        float r[2][4];
+        int nr = 2;
+        if (fbSide) fbSideRects(r);
+        else { r[0][0] = view.originX; r[0][1] = view.originY; r[0][2] = view.dispW; r[0][3] = view.dispH; nr = 1; }
+        ditherPass(r, nr);
+        liveDither = false;
+    } else {
+        C3D_FrameDrawOn(t);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
+        drawCameraImages(s, eye);
+    }
     useTexture(false);
+
+    if (fbSide) { drawIndicators(s, px); return; }
  
     // Anything outside our region gets masked
     float right = view.originX + view.dispW;
@@ -403,40 +561,19 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     }
     if (view.originX > 0.0f) quad(0, 0, view.originX, TOP_H, 0x000000);
     if (right < screenW) quad(right, 0, screenW - right, TOP_H, 0x000000);
- 
-    // Set camera indicator when both cameras are set.
-    float px = renderIsWide() ? 2.0f : 1.0f;
 
-    // Front + Back camera mode
-    // The image from the front camera gets an inset into the bottom right corner of the frame with the outer as the background
-     if (eye < 0 && s->mode == MODE_FB) {
-        float iw = view.dispW * 0.32f;
-        // Correct for 800px
-        float ih = (iw / px) * view.camH / view.camW;     
-        if (ih > view.dispH * 0.45f) { ih = view.dispH * 0.45f; iw = ih * view.camW / view.camH * px; }
-        float ix = view.originX + view.dispW - iw - 6.0f * px;
-        float iy = view.originY + view.dispH - ih - 6.0f;
-        quad(ix - 1.5f * px, iy - 1.5f, iw + 3.0f * px, ih + 3.0f, 0xFFFFFF);   
-        useTexture(true);
-        C3D_TexBind(0, &tex[texSet][1]);
-        float u1 = view.camW / TEX_W, v1 = texV(view.camH);
-        C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-        vtx(ix, iy, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix, iy + ih, 0.0f, v1, 0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy, u1, 0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy + ih, u1, v1, 0xFFFFFF, 1.0f);
-        C3D_ImmDrawEnd();
-        useTexture(false);
-     }
-
-
-    for (int k = 0; k < NUM_CAMS; k++) {
-        bool lit = s->mode == MODE_FB ? (CAMS[k].select == SELECT_IN1 || CAMS[k].select == SELECT_OUT2)
-        : isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
-        u32 c = lit ? CAMS[k].color : 0x283228;
-        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
-
+    // White frame around the Front + Back inset
+    if (eye < 0 && s->mode == MODE_FB) {
+        float ix, iy, iw, ih, b = 1.5f;
+        fbInsetRect(&ix, &iy, &iw, &ih);
+        quad(ix - b * px, iy - b, iw + 2.0f * b * px, b, 0xFFFFFF);
+        quad(ix - b * px, iy + ih, iw + 2.0f * b * px, b, 0xFFFFFF);
+        quad(ix - b * px, iy, b * px, ih, 0xFFFFFF);
+        quad(ix + iw, iy, b * px, ih, 0xFFFFFF);
     }
+
+    // Set camera indicator when both cameras are set.
+    drawIndicators(s, px);
 }
 
 void renderFrame(const Settings *s)
@@ -495,6 +632,7 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     float u1 = (float)vImgW / TEX_W, v1 = texV((float)vImgH);
 
     memset(&livePost, 0, sizeof livePost);
+    liveDither = false;
     useTexture(true);
     C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);

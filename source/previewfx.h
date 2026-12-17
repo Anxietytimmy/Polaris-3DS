@@ -9,7 +9,7 @@
 // Same as GPU_* combine 
 enum { PF_REPLACE, PF_MODULATE, PF_ADD, PF_ADD_SIGNED, PF_INTERPOLATE, PF_SUBTRACT, PF_DOT3, PF_MULADD };
 
-enum { PF_PREV, PF_TEX, PF_CONST, PF_PRIMARY };
+enum { PF_PREV, PF_TEX, PF_CONST, PF_PRIMARY, PF_TEX1 };
 
 enum { PF_OP_COLOR, PF_OP_ALPHA, PF_OP_R, PF_OP_G, PF_OP_B };
 
@@ -23,6 +23,16 @@ typedef struct {
 
 // Fills out[] for s0 texture ->
 // Last stage always outputs alpha
-int previewProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES]);
+// forDither: first of the two dither passes, mono tint is left for the second pass
+int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES]);
+
+// Realtime dither, 2nd pass gets a color toned image against a threshold
+int previewDitherDraws(const PostOpts *p);
+// Floyd-Steinberg modes preview with blue noise, Bayer modes with the same as their saved counterparts
+bool previewDitherNoise(const PostOpts *p);
+// Stages for draw k 
+int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES]);
+// Threshold texels, as RGBA Bytes per texel, size x size and rows top to bottom
+void previewThresholds(u8 *rgba, int size, bool noise);
 
 #endif
