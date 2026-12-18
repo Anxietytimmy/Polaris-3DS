@@ -22,6 +22,8 @@ typedef struct {
 
 bool recStart(const RecSetup *setup);  
 bool recAdd(const u16 *left, const u16 *right); 
+bool recAddCam(const u16 *frame, int cam);
+
 void recStop(const char *why);
 bool recActive(void);
 
@@ -29,6 +31,7 @@ int recCount(void);
 const RecSetup *recSetup(void);
 const u16 *recLeft(int i);
 const u16 *recRight(int i);
+int recCam(int i);
 size_t recBytes(void);
 u32 recTimeMs(int i);
 void recStatusText(char *out, size_t n);

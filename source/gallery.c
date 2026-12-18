@@ -98,6 +98,7 @@ static struct {
     int frameDelay;                 // delay between frames
     int firstDelay;                 // frame 0's
     int frames;                     // frames this pass
+    bool hfr;                       // 60fps Gif
     bool looped;                    // loop back to previous frames
     // Read-ahead
     u8 *ring;
@@ -412,6 +413,7 @@ static int animDecode(void)
             anim.fr = r;
             anim.frDispose = anim.dispose;
             anim.frameDelay = anim.delay >= 20 ? anim.delay : 100;   // 10ms
+            if (anim.hfr) anim.frameDelay = anim.frames % 3 == 2 ? 16 : 17;
             anim.dispose = 0; anim.delay = 0; anim.transp = -1;      
             anim.frames++;
             return 1;
@@ -602,9 +604,10 @@ static void animThreadFn(void *arg)
 }
 
 // Open gif and show 1st frame
-static bool animOpen(const char *path, bool stereo, bool play)
+static bool animOpen(const char *path, bool stereo, bool hfr, bool play)
 {
     animClose();
+    anim.hfr = hfr;
     snprintf(anim.err, sizeof anim.err, "not a GIF");
     anim.f = fopen(path, "rb");
     if (!anim.f) { snprintf(anim.err, sizeof anim.err, "can't open file"); return false; }
@@ -909,24 +912,29 @@ static void galleryLoad(int idx)
         const RecSetup *su = recSetup();
         const u16 *L = recLeft(i), *R = recRight(i);
         if (!L) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
-        // Recorded with 2 cameras properly shows both now
-        // Side by side or in 3D
+        bool hfr = su->mode == MODE_HFR;
+        // HFR, take two frames to warp
+        if (hfr && recCam(i)) { R = L; L = NULL; }
         // Every time we lie awake
-        if (R && su->mode != MODE_3D) {
+        if (hfr || (R && su->mode != MODE_3D)) {
             int pw, ph;
             const char *suffix;
-            u8 *pic = photoCompose(0, su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+            int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+            u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
             if (pic) {
                 galOrigW = pw; galOrigH = ph;
-                galBytes = (long)su->w * su->h * 4;
+                galBytes = (long)su->w * su->h * (hfr ? 2 : 4);
                 uploadPicture(pic, pw, 0, pw, ph, 0);
                 free(pic);
                 return;
             }
             // If we run out of memory, then only show one camera
         }
+        // HFR: the unwarped frame
+        if (hfr) { if (!L) L = R; R = NULL; }
 
         if (su->w > TEX_W || su->h > TEX_H) { snprintf(galErr, sizeof galErr, "Frame too big to show"); return; }
+
         galOrigW = su->w; galOrigH = su->h;
         galBytes = (long)su->w * su->h * 2 * (R ? 2 : 1);
         galShrink = 1;
@@ -943,7 +951,8 @@ static void galleryLoad(int idx)
         galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
         bool stereo = strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d");
         // Saving a GIF needs the free RAM, so only show the first frame meanwhile
-        if (!animOpen(path, stereo, !gifBusy())) {
+        bool hfr = strstr(galFiles[idx], "_HFR") != NULL;
+        if (!animOpen(path, stereo, hfr, !gifBusy())) {
             snprintf(galErr, sizeof galErr, "Can't open: %.26s", anim.err);
             animClose();
             return;

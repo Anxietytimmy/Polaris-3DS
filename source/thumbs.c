@@ -250,21 +250,26 @@ static bool makeThumb(const char *key, u16 *out)
         int i = atoi(key + 4);
         const u16 *L = recLeft(i), *R = recRight(i);
         if ( !L || su->w <=0 || su->h <= 0) return false;
+         bool hfr = su->mode == MODE_HFR;
+        // Warp frames
+        if (hfr && recCam(i)) { R = L; L = NULL; }
         // Share the same layout as the gallery for modes which use 2 cameras
         // Every feeling that I get
-        if (R && su->mode != MODE_3D) {
+        if (hfr || (R && su->mode != MODE_3D)) {
             int pw, ph;
             const char *suffix;
-            u8 *pic = photoCompose(0, su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+            int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+            u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
             if (pic) {
                 shrink888(pic, pw, pw, ph, out);
                 free(pic);
                 return true;
             }
         }
-        shrink565(L, su->w, su->w, su->h, out);
+        shrink565(L ? L : R, su->w, su->w, su->h, out);
         return true;
     }
+
     int w, h, comp;
     u8 *rgb;
     if (!strncmp(key, "ram:", 4)) {

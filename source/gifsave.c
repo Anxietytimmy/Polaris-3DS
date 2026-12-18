@@ -17,6 +17,7 @@
 #define GIF_BUF (64 * 1024)
 #define PAL_FRAMES 64
 #define PAL_FRAMES_FILTERED 16
+#define HFR_GIF_EXACT_60 1
 
 enum { GIF_IDLE, GIF_BUSY, GIF_DONE, GIF_FAILED, GIF_STOPPED };
 static Thread gifThread = NULL;
@@ -296,7 +297,9 @@ static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, 
 static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 {
     const RecSetup *su = recSetup();
-    u8 *rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+    const u16 *L = recLeft(i), *R = recRight(i);
+    if (su->mode == MODE_HFR && recCam(i)) { R = L; L = NULL; }
+    u8 *rgb = photoCompose(part, su->mode, gifFbSide, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
     if (!rgb) return NULL;
     if (gifHalf) { 
         halve(rgb, *w, *h);
@@ -313,6 +316,11 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 // Frame delays
 static void makeDelays(u16 *d, int n)
 {
+    if (recSetup()->mode == MODE_HFR) {
+        // Forced to 60fps
+        for (int i = 0; i < n; i++) d[i] = HFR_GIF_EXACT_60 && i % 3 == 2 ? 1 : 2;
+        return;
+    }
     u32 avg = n > 1 ? recTimeMs(n - 1) / (u32)(n - 1) : 100;
     if (avg < 20) avg = 20;
     u32 shownCs = 0;

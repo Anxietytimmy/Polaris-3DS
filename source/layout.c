@@ -147,7 +147,7 @@ void layoutCompute(const Settings *s, bool wideScreen)
         applyXf(&view.rightXf, view.camW, view.camH, &xBot, &yTmp);
         float rightEdge = fminf(xTop, xBot);
         if (rightEdge > view.canvasX1) view.canvasX1 = rightEdge;
-    } else if (s->mode == MODE_3D) {
+    } else if (s->mode == MODE_3D || s->mode ==  MODE_HFR) {
         // Properly shift and display image
         float xTL, xBL, xTR, xBR, yTmp;
         applyXf(&view.rightXf, 0.0f, 0.0f, &xTL, &yTmp);

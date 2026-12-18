@@ -469,6 +469,51 @@ static u8 *sideBySide(const PhotoJob *j)
     return rgb;
 }
 
+// Crop Cam1 into shared area, then warp cam2 into first 
+static void hfrRows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const ResampleJob *rj = (const ResampleJob *)arg;
+    const PhotoJob *j = rj->j;
+    int w = j->w, h = j->h, x0 = j->outX0, ew = rj->ew;
+
+    for (int y = y0; y < y1; y++) {
+        u8 *o = rj->rgb + (size_t)y * ew * 3;
+        if (j->left) {
+            const u16 *l = j->left + y * w + x0;
+            for (int x = 0; x < ew; x++, o += 3) {
+                u16 p = l[x];
+                o[0] = E5[p >> 11]; o[1] = E6[(p >> 5) & 63]; o[2] = E5[p & 31];
+            }
+        } else {
+            s64 u, v;
+            rowStart(&rj->xf, x0, y, &u, &v);
+            for (int x = 0; x < ew; x++, o += 3, u += rj->xf.dU, v += rj->xf.dV) {
+                u32 R[3];
+                if (sample565(j->right, w, h, u, v, R)) { o[0] = ROUND14(R[0]); o[1] = ROUND14(R[1]); o[2] = ROUND14(R[2]); }
+                else o[0] = o[1] = o[2] = 0;
+            }
+        }
+    }
+    rowsProgress(y1 - y0, h);
+}
+
+static u8 *hfrCompose(const PhotoJob *j)
+{
+    int h = j->h, ew = j->outW - j->outX0;
+    if (ew <= 0 || (!j->left && !j->right)) return NULL;
+    u8 *rgb = malloc((size_t)ew * h * 3);
+    if (!rgb) return NULL;
+
+    ResampleJob rj = { .j = j, .rgb = rgb, .ew = ew };
+    invXf(&j->xf, &rj.xf);
+    initExpand();
+    rowsDone = 0;
+    parallelFor(h, 8, hfrRows, &rj);
+    return rgb;
+}
+
+
 typedef struct { u8 *data; size_t size, cap; bool fail; } MemOut;
 static void memWrite(void *ctx, void *data, int size)
 {
@@ -637,6 +682,11 @@ static void photoWorker(void *arg)
         snprintf(path, sizeof path, "%s%04d_FB.%s", pre, j->num, ext);
         ok = writeImage(j, path, ow, j->h, rgb);
         free(rgb);
+    } else if (j->mode == MODE_HFR) {
+        rgb = hfrCompose(j);
+        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
+        ok = writeImage(j, path, j->outW - j->outX0, j->h, rgb);
+        free(rgb);
     } else if (j->mode == MODE_ALIGN || j->mode == MODE_FB) {
         bool fb = j->mode == MODE_FB;
         rgb = to888(j->left, j->w, j->h);
@@ -699,17 +749,20 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     job.mode = s->mode; job.w = w; job.h = h; job.png = s->png;
     job.fbSide = s->fbSide;
     job.xf = *xf; job.outW = outW; job.outX0 = outX0; job.feather = 24.0f * w / 640.0f;
-    job.left  = malloc(bytes);
+    job.left  = left ? malloc(bytes) : NULL;
     job.right = right ? malloc(bytes) : NULL;
-    if (!job.left || (right && !job.right)) {
+    if ((!left && !right) || (left && !job.left) || (right && !job.right)) {
         free(job.left); free(job.right);
         job.left = job.right = NULL;
         photoState = 3;
         return;
     }
+
     // Camera already wrote a previous frame so invalidate
-    if (camDma) GSPGPU_InvalidateDataCache(left, bytes);
-    memcpy(job.left, left, bytes);
+    if (left) {
+        if (camDma) GSPGPU_InvalidateDataCache(left, bytes);
+        memcpy(job.left, left, bytes);
+    }
     if (right) { if (camDma) GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
 
     job.ram = s->saveRam == SAVE_RAM;
@@ -853,6 +906,11 @@ u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *ri
     j.left = (u16 *)left; j.right = (u16 *)right;
     j.xf = *xf; j.outX0 = outX0; j.outW = outW; j.feather = 24.0f * w / 640.0f;
     *picW = w; *picH = h; *suffix = "";
+    if (mode == MODE_HFR) {
+        *picW = outW - outX0;
+        *suffix = "_HFR";
+        return hfrCompose(&j);
+    }
     if (mode == MODE_3D && right) {
         *picW = 2 * (outW - outX0); *suffix = "_3D";
         return sideBySide(&j);

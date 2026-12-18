@@ -14,6 +14,7 @@ static bool active = false;
 static RecSetup su;
 static u64 tFirst = 0, tLast = 0;
 static u32 tms[REC_MAX_FRAMES];
+static u8 cams [REC_MAX_FRAMES];
 static char why[40] = "";
 
 static void *reserve = NULL;
@@ -63,7 +64,7 @@ void recStop(const char *reason)
 
 bool recActive(void) { return active; }
 
-bool recAdd(const u16 *left, const u16 *right)
+static bool addFrame(const u16 *left, const u16 *right, int cam)
 {
     if (!active) return false;
     size_t one = (size_t)su.w * su.h * 2, bytes = frameBytes();
@@ -92,6 +93,7 @@ bool recAdd(const u16 *left, const u16 *right)
         memset(f + (size_t)su.w * su.h, 0, one);
     }
     inLinear[count] = lin;
+    cams[count] = (u8)cam;
     frames[count++] = f;
     tLast = osGetTime();
     if (count == 1) tFirst = tLast;
@@ -99,12 +101,17 @@ bool recAdd(const u16 *left, const u16 *right)
     return true;
 }
 
+bool recAdd(const u16 *left, const u16 *right) { return addFrame(left, right, 0); }
+bool recAddCam(const u16 *frame, int cam) { return addFrame(frame, NULL, cam ? 1 : 0); }
+
 int recCount(void) { return count; }
+int recCam(int i) { return (i >= 0 && i < count) ? cams[i] : 0; }
 const RecSetup *recSetup(void) { return &su; }
 const u16 *recLeft(int i)  { return (i >= 0 && i < count) ? frames[i] : NULL; }
 const u16 *recRight(int i) { return (i >= 0 && i < count && su.both) ? frames[i] + (size_t)su.w * su.h : NULL; }
 size_t recBytes(void) { return (size_t)count * frameBytes(); }
 u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tms[i] : 0; }
+
 
 void recStatusText(char *out, size_t n)
 {

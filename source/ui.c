@@ -94,7 +94,7 @@ static int infoPages(const Settings *s) { return s->mode == MODE_HFR ? NUM_INFO 
 // Only show DUAL settings if we are actually in DUAL, insane concept
 static bool tabVisible(const Settings *s, int t)
 {
-    return t != TAB_DUAL || isStereo(s);   
+    return t != TAB_DUAL || isStereo(s) || s->mode == MODE_HFR;   
 }
 
 static int visibleTabs(const Settings *s, int *list)

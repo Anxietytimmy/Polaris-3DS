@@ -402,6 +402,10 @@ static void fbInsetRect(float *ix, float *iy, float *iw, float *ih)
     *iy = view.originY + view.dispH - *ih - 6.0f;
 }
 
+static int hfrCam = 0;
+void renderSetHfrCam(int cam) { hfrCam = cam; }
+
+
 // Markers go afterwards
 static void drawCameraImages(const Settings *s, int eye)
 {
@@ -417,7 +421,7 @@ static void drawCameraImages(const Settings *s, int eye)
     }
 
     // if 3D is enabled then use both cameras to align.
-    if (eye == 1) 
+    if (eye == 1 || (eye < 0 && s->mode == MODE_HFR && hfrCam)) 
     {
         C3D_TexBind(0, &tex[texSet][1]);
         imageStrip(&view.rightXf, 0.0f, view.camW, 1.0f, 1.0f);
@@ -813,6 +817,12 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
 void renderBeginFrame(void)
 {
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    cmdStart = gpuCmdBuf;
+}
+
+void renderBeginFrameNow(void)
+{
+    C3D_FrameBegin(0);
     cmdStart = gpuCmdBuf;
 }
 

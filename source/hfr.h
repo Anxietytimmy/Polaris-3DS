@@ -6,13 +6,13 @@
 
 // Stream restart
 void hfrReset(u64 now);
-// Frame on P0/P1                  
-void hfrFrame(int port, u64 tick);       
-bool hfrWantRetime(void);
-// Switch cam2 back on                
-u64  hfrRetimeTarget(u64 now);          
-void hfrRetimed(u64 now, Result off, Result on);   
+// Frame on P0/P1, true when the status line should be updated
+bool hfrFrame(int port, u64 tick);
+// Display counts for the Info page
+void hfrShown(u64 now);
+void hfrDropped(void);
+void hfrBufferError(void);
 void hfrStatusText(char *out, size_t n);
-void hfrInfoText(char *out, size_t n);   
+void hfrInfoText(char *out, size_t n);
 
 #endif

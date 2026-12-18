@@ -34,8 +34,12 @@
 #define CAM_STALL_MS 1500
 // Buffer errors in a row before a restart
 #define CAM_ERRORS_RESTART 4
+#define HFR_POLL_NS 1000000LL
+#define REC_MSG_MS 250
+
 // log stages of live alignment
 #define STEP(fmt, a, b) do { if (liveDbgFrames > 0) liveAlignLog(fmt, a, b); } while (0)
+
 
 //Fair warning
 //This ones going to be weirder than usual
@@ -70,6 +74,10 @@ static bool fresh[2];
 static u16 *bufs[2][2]; // Number of buffers
 static u32 unitBytes = 0;
 static int skipFrames[2];
+static u32 hfrPend[2], hfrSeq;
+static u32 vbEnd[2];
+static bool camEarly[2];
+static u64 camEarlyTick[2];
 
 static u32 portMask(int p) { return p == 0 ? PORT_CAM1 : PORT_CAM2; }
 static int singlePort(const Settings *s) { return CAMS[s->cam].port == PORT_CAM1 ? 0 : 1; }
@@ -178,6 +186,8 @@ static void restartStream(const Settings *s)
     else 
     armReceive(s, singlePort(s), 0);
     irledRefresh();
+    hfrPend[0] = hfrPend[1] = 0;
+    camEarly[0] = camEarly[1] =  false;
     if (s->mode == MODE_HFR) hfrReset(svcGetSystemTick());
     STEP("restart done", 0, 0);
 
@@ -215,39 +225,29 @@ static void recoverBoth(const Settings *s)
     }
 }
 
-// Switch outer cameras off and on when HFR needs to, keeping the alternate camera active
-static void hfrRetime(const Settings *s)
+// Drawing can take long enough to risk an overflow on O3DS
+// Between drawing, rearm recieves as soon as its done, handle on main.
+static void hfrService(const Settings *s, int skip)
 {
-    u64 when = hfrRetimeTarget(svcGetSystemTick());
-    CAMU_StopCapture(PORT_CAM2);
-    if (camRecv[1]) { svcCloseHandle(camRecv[1]); camRecv[1] = 0; }
-    for (int i = 0; i < 50; i++) {
-        bool busy = false;
-        CAMU_IsBusy(&busy, PORT_CAM2);
-        if (!busy) break;
-        svcSleepThread(2000000LL);
+    if (s->mode != MODE_HFR) return;
+    for (int p = 0; p < 2; p++) {
+        if (p == skip || camEarly[p] || !camRecv[p]) continue;
+        if (svcWaitSynchronization(camRecv[p], 0) != 0) continue;
+        u64 t = svcGetSystemTick();
+        svcCloseHandle(camRecv[p]);
+        camRecv[p] = 0;
+        if (skipFrames[p] > 0) {
+            skipFrames[p]--;
+            armReceive(s, p, readyIdx[p] ^ 1);
+            continue;
+        }
+        readyIdx[p] = camRecvIdx[p];
+        armReceive(s, p, readyIdx[p] ^ 1);
+        camEarly[p] = true;
+        camEarlyTick[p] = t;
     }
-    Result off = CAMU_Activate(SELECT_OUT1);
-    // Sleep most of the way, then spin for the last bit
-    // Say my name
-    for (;;) {
-        s64 left = (s64)(when - svcGetSystemTick());
-        if (left <= 0) break;
-        s64 ns = left * 1000000LL / (s64)CPU_TICKS_PER_MSEC;
-        svcSleepThread(ns > 2000000LL ? ns - 1000000LL : 0);
-    }
-    Result on = CAMU_Activate(SELECT_OUT1_OUT2);
-    applyImageSettings(s);
-    svcClearEvent(errEvent[1]);
-    CAMU_ClearBuffer(PORT_CAM2);
-    CAMU_StartCapture(PORT_CAM2);
-    fresh[1] = false;
-    skipFrames[1] = 1;
-    armReceive(s, 1, readyIdx[1] ^ 1);
-    irledRefresh();
-    hfrRetimed(svcGetSystemTick(), off, on);
-
 }
+
 
 
 
@@ -708,6 +708,7 @@ int main(void)
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
     double gpuMsTotal = 0.0;
+    u64 recMsgMs = 0;
 
 
     while (aptMainLoop()) {
@@ -820,7 +821,11 @@ int main(void)
                     const RecSetup *su = recSetup();
                     Settings ss = s;
                     ss.mode = su->mode; ss.saveRam = SAVE_SD; ss.shutter = false;
-                    startPhotoFrames(&ss, recLeft(recSaveNext), recRight(recSaveNext), su->w, su->h, &su->xf, su->outX0, su->outW);
+                    const u16 *L = recLeft(recSaveNext), *R = recRight(recSaveNext);
+                    // HFR camera 2 frames are passed as the right picture so they get warped
+                    if (su->mode == MODE_HFR && recCam(recSaveNext)) { R = L; L = NULL; }
+                    startPhotoFrames(&ss, L, R, su->w, su->h, &su->xf, su->outX0, su->outW);
+
                     recSaveNext++;
                 } else {
                     snprintf(recSaveMsg, sizeof recSaveMsg, "Saved %d frames to SD%s", recCount() - recSaveFailed, recSaveFailed ? " (some failed)" : "");
@@ -888,8 +893,7 @@ int main(void)
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
             if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
-                if (s.mode == MODE_HFR) snprintf(alignMsg, sizeof alignMsg, " HFR is only a timing test for now");
-                else if (s.saveRam == SAVE_FRAMES) recPending = true;
+                if (s.saveRam == SAVE_FRAMES) recPending = true;
                 else photoPending = true;
             }
         }
@@ -909,12 +913,31 @@ int main(void)
             wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++;
         }
         s32 which = -1;
+        int p = -1;
         u64 w0 = svcGetSystemTick();
         STEP("wait for cameras, %d handles", n, 0);
-        Result r = svcWaitSynchronizationN(&which, wait, n, false, UI_WAIT_NS);
-        u64 wake = svcGetSystemTick();
-        idleTicks += wake - w0;
+        // While waiting for vblank, poll here to prevent blocking draws to allow the other camera frame to be taken and reconfigured.
+        bool hfrHold = s.mode == MODE_HFR && (hfrPend[0] || hfrPend[1]);
+        bool vblankDue = false;
+        Result r = 0;
+        // Oldest frames first
+        int early = camEarly[0] && (!camEarly[1] || camEarlyTick[0] <= camEarlyTick[1]) ? 0 : camEarly[1] ? 1 : -1;
+        if (early >= 0) {
+            for (int k = 0; k < n; k++) if (kind[k] == 1 && port[k] == early) which = k;
+        } else for (int polls = 0;; polls++) {
+            bool due = hfrHold && C3D_FrameCounter(0) != vbEnd[0] && C3D_FrameCounter(1) != vbEnd[1];
+            r = svcWaitSynchronizationN(&which, wait, n, false, due ? 0 : hfrHold ? HFR_POLL_NS : UI_WAIT_NS);
+            if (r == 0 && which >= 0 && which < n) break;   // camera events first
+            if (due) { vblankDue = true; break; }
+            // If no vblanks occur, turn
+            if (!hfrHold || polls >= 40) break;
+        }
+        u64 woke = svcGetSystemTick();
+        idleTicks += woke - w0;
+        u64 wake = early >= 0 ? camEarlyTick[early] : woke;
         STEP("wait done, r %d which %d", (int)r, (int)which);
+        if (vblankDue) goto hfrShow;
+
 
 
         // If a camera event doesn't appear, keep the UI independent of it.
@@ -942,6 +965,7 @@ int main(void)
         if (kind[which] == 0) {                
             STEP("buffer error, port %d", port[which], 0);
             svcClearEvent(errEvent[port[which]]);
+            if (s.mode == MODE_HFR) hfrBufferError();
             // Restart if enough errors are reached.
             if (++camErrors >= CAM_ERRORS_RESTART) {
                 liveAlignLog("camera: %d buffer errors in a row, restart %d", camErrors, camRestarts + 1);
@@ -956,11 +980,15 @@ int main(void)
         }
    
         // Once a frame gets here, load into another buffer
-        int p = port[which];
+        p = port[which];
         STEP("frame from port %d", p, 0);
         lastFrameMs = osGetTime();
         if (camRestarts) liveAlignLog("camera: frames back after %d restarts", camRestarts, 0);
         camErrors = camRestarts = 0;
+        if (camEarly[p]) {
+            // Already taken by hfrService
+            camEarly[p] = false;
+        } else {
         svcCloseHandle(camRecv[p]);
         camRecv[p] = 0;
         if (skipFrames[p] > 0){
@@ -970,15 +998,19 @@ int main(void)
             continue;
         }
         readyIdx[p] = camRecvIdx[p];
-        fresh[p] = true;
         armReceive(&s, p, readyIdx[p] ^ 1);
+        }
+        fresh[p] = true;
+
 
         if (s.mode == MODE_HFR) {
             // Show camera frames as close to 60 as possible
-            hfrFrame(p, wake);
-            hfrStatusText(alignMsg, sizeof alignMsg);
-            if (hfrWantRetime()) { hfrRetime(&s); continue; }
+            if (hfrPend[p]) hfrDropped();  
+            hfrPend[p] = ++hfrSeq;
             fresh[0] = fresh[1] = false;
+            // Leave recording messages alone
+            if (hfrFrame(p, wake) && !recActive() && !recPending) hfrStatusText(alignMsg, sizeof alignMsg);
+
         } else {
 
         // Wait for another frame in dual mode
@@ -1008,19 +1040,31 @@ int main(void)
         // Frame recording test (Video rec/playback later)
         if (recPending) {
             recPending = false;
-            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s), s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1 };
+            // HFR keeps one camera per frame
+            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1 };
             recStart(&su);
+            recMsgMs = 0;
             if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
+
         }
         if (recActive()) {
-            if (isDual(&s)) {
+            if (s.mode == MODE_HFR) {
+                recAddCam(bufs[p][readyIdx[p]], p != firstPort(&s));
+            }
+            else if (isDual(&s)) {
                 int l = firstPort(&s);
                 recAdd(bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
             } else {
                 recAdd(bufs[p][readyIdx[p]], NULL);
             }
             if (!recActive() && s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
-            recStatusText(alignMsg, sizeof alignMsg);
+            // A few times a second
+            u64 nowMs = osGetTime();
+            if (!recActive() || nowMs - recMsgMs >= REC_MSG_MS) {
+                recStatusText(alignMsg, sizeof alignMsg);
+                recMsgMs = nowMs;
+            }
+
         }
 
         // Pending photos to save
@@ -1039,6 +1083,12 @@ int main(void)
                         snprintf(alignMsg, sizeof alignMsg, " Low light: out of memory");
                     }
                 }
+            } else if (s.mode == MODE_HFR) {
+                Settings ss = s;
+                ss.mode = MODE_SINGLE;
+                int l = firstPort(&s);
+                startPhoto(&ss, bufs[l][readyIdx[l]], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
+
             } else if (isDual(&s)) {
                 int l = firstPort(&s);
                     if ((s.mode == MODE_DUAL || s.mode == MODE_3D) && s.alignOnShot && !photoBusy()) {
@@ -1080,16 +1130,31 @@ int main(void)
         }
 
         // Status lines on the bottom screen (alignMsg starts with a space from the old text menu)
+        hfrShow:
         uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
 
+        // HFR: draw the oldest waiting frame, once a vblank has passed since the last one
+        int hp = -1;
+        if (s.mode == MODE_HFR) {
+            if (C3D_FrameCounter(0) == vbEnd[0] || C3D_FrameCounter(1) == vbEnd[1]) continue;
+            hp = !hfrPend[1] || (hfrPend[0] && hfrPend[0] < hfrPend[1]) ? 0 : 1;
+            if (!hfrPend[hp]) continue;
+            hfrPend[hp] = 0;
+        }
  
         u64 f0 = svcGetSystemTick();
         STEP("frame begin", 0, 0);
-        renderBeginFrame();
+        if (hp >= 0) renderBeginFrameNow();
+        else renderBeginFrame();
+        hfrService(&s, hp);
         u64 f1 = svcGetSystemTick();
         STEP("frame begun", 0, 0);
         renderNextTextureSet();
-        if (isDual(&s) && s.mode != MODE_HFR) {
+        if (hp >= 0) {
+            int warp = hp != firstPort(&s);
+            renderSetHfrCam(warp);
+            renderUploadFrame(bufs[hp][readyIdx[hp]], warp);
+        } else if (isDual(&s)) {
             int l = firstPort(&s);
             renderUploadFrame(bufs[l][readyIdx[l]], 0);
             STEP("uploaded left", 0, 0);
@@ -1102,8 +1167,13 @@ int main(void)
         STEP("live frame done", 0, 0);
         renderFrame(&s);
         STEP("drawn", 0, 0);
-        if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); }
+        hfrService(&s, hp);
+        if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); hfrService(&s, hp); }
         renderEndFrame();
+        vbEnd[0] = C3D_FrameCounter(0);
+        vbEnd[1] = C3D_FrameCounter(1);
+        hfrService(&s, hp);
+        if (hp >= 0) hfrShown(svcGetSystemTick());
         STEP("frame end", 0, 0);
         if (liveDbgFrames > 0) liveDbgFrames--;
         u64 t1 = svcGetSystemTick();
