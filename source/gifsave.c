@@ -7,6 +7,7 @@
 #include "framerec.h"
 #include "gifsave.h"
 #include "thumbs.h"
+#include "postfx.h"
 
 // Save frames written into RAM as a GIF
 
@@ -15,6 +16,7 @@
 #define GIF_DITHER 24
 #define GIF_BUF (64 * 1024)
 #define PAL_FRAMES 64
+#define PAL_FRAMES_FILTERED 16
 
 enum { GIF_IDLE, GIF_BUSY, GIF_DONE, GIF_FAILED, GIF_STOPPED };
 static Thread gifThread = NULL;
@@ -23,6 +25,7 @@ static volatile bool gifStop = false;
 static volatile int gifFrame = 0, gifFrames = 0, gifPart = 1, gifParts = 1, gifSeq = 0;
 static int gifNum;
 static bool gifHalf, gifFbSide;
+static PostOpts gifPost;
 static u32 gifBytes, gifMs;
 static char gifName[24];
 
@@ -43,6 +46,16 @@ static void histAdd(u32 *hist, const u16 *img, int w, int h)
         for (int x = 1; x < w; x += 4) {
             u16 p = img[y * w + x];
             hist[((p >> 11) << 10) | (((p >> 6) & 31) << 5) | (p & 31)]++;
+        }
+}
+
+// From RGB frames
+static void histAddRGB(u32 *hist, const u8 *rgb, int w, int h)
+{
+    for (int y = 1; y < h; y += 4)
+        for (int x = 1; x < w; x += 4) {
+            const u8 *p = rgb + ((size_t)y * w + x) * 3;
+            hist[((p[0] >> 3) << 10) | ((p[1] >> 3) << 5) | (p[2] >> 3)]++;    
         }
 }
 
@@ -279,6 +292,24 @@ static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, 
     lzw(o, idx, w, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
 }
 
+// Finished frame for GIF
+static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
+{
+    const RecSetup *su = recSetup();
+    u8 *rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+    if (!rgb) return NULL;
+    if (gifHalf) { 
+        halve(rgb, *w, *h);
+        *w /= 2;
+        *h /= 2;
+    }
+    if (postActive(&gifPost) && !postProcess(rgb, *w, *h, &gifPost, NULL)) {
+        free(rgb);
+        return NULL;
+    }
+    return rgb;
+}
+
 // Frame delays
 static void makeDelays(u16 *d, int n)
 {
@@ -297,13 +328,11 @@ static void makeDelays(u16 *d, int n)
 
 static bool writeGif(int part, const u16 *delays, int n)
 {
-    const RecSetup *su = recSetup();
     int w, h;
     const char *suffix;
-    u8 *rgb = photoCompose(part, su->mode, gifFbSide, recLeft(0), recRight(0), su->w, su->h,
-                           &su->xf, su->outX0, su->outW, &w, &h, &suffix);
+    u8 *rgb = buildFrame(part, 0, &w, &h, &suffix);
     if (!rgb) return false;
-    if (gifHalf) { halve(rgb, w, h); w /= 2; h /= 2; }
+
 
     char path[64];
     snprintf(path, sizeof path, PHOTO_DIR "/POL_%04d%s.gif", gifNum, suffix);
@@ -330,10 +359,8 @@ static bool writeGif(int part, const u16 *delays, int n)
         gifFrame = i + 1;
         if (i > 0) {
             int fw, fh;
-            rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h,
-                               &su->xf, su->outX0, su->outW, &fw, &fh, &suffix);
+            rgb = buildFrame(part, i, &fw, &fh, &suffix);
             if (!rgb) { o.err = true; break; }
-            if (gifHalf) halve(rgb, fw, fh);
         }
         writeFrame(&o, rgb, shown, idx, w, h, i == 0, delays[i]);
         free(rgb);
@@ -369,11 +396,26 @@ static void gifWorker(void *arg)
         gifFrame = 0;
         // only use one palette for GIF
         memset(hist, 0, 32768 * sizeof(u32));
-        int step = n > PAL_FRAMES ? n / PAL_FRAMES : 1;
-        for (int i = 0; i < n; i += step) {
-            if (gifParts == 1 || part == 0) histAdd(hist, recLeft(i), su->w, su->h);
-            if (recRight(i) && (gifParts == 1 || part == 1)) histAdd(hist, recRight(i), su->w, su->h);
+        if (postActive(&gifPost)) {
+            // Make sure to get colors from a filtered frame
+            int step = n > PAL_FRAMES_FILTERED ? n / PAL_FRAMES_FILTERED : 1;
+            for (int i = 0; ok && i < n && !gifStop; i += step) {
+                int w, h;
+                const char *suffix;
+                u8 *rgb = buildFrame(part, i, &w, &h, &suffix);
+                if (!rgb) { ok = false; break; }
+                histAddRGB(hist, rgb, w, h);
+                free(rgb);
+            }
+            if (!ok || gifStop) { ok = false; break; }
+        } else {
+            int step = n > PAL_FRAMES ? n / PAL_FRAMES : 1;
+            for (int i = 0; i < n; i += step) {
+                if (gifParts == 1 || part == 0) histAdd(hist, recLeft(i), su->w, su->h);
+                if (recRight(i) && (gifParts == 1 || part == 1)) histAdd(hist, recRight(i), su->w, su->h);
+            }
         }
+
         buildPalette(hist, cols);
         ok = writeGif(part, delays, n);
     }
@@ -398,6 +440,7 @@ bool gifStart(const Settings *s)
     const RecSetup *su = recSetup();
     gifHalf = s->gifHalf;
     gifFbSide = s->fbSide;
+    gifPost = s->post;
     gifParts = photoComposeParts(su->mode, s->fbSide, su->both);
     gifNum = photoTakeNumber();
     gifStop = false;
