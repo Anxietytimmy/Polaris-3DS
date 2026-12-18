@@ -24,6 +24,10 @@
 #define CELL_PAD_X 6
 #define CELL_PAD_Y 3
 #define STATUS_Y 190
+#define INFO_Y 62
+#define INFO_LINE_H 13
+#define INFO_ROWS 10
+#define INFO_COL_W 145
 
 
 // UI colors
@@ -55,6 +59,7 @@ static int rowH(int rows) { return rows > 6 ? 21 : rows > 5 ? 22 : ROW_H; }
 
 static UiValueFn valueFn;
 static C2D_TextBuf textBuf;
+static C2D_TextBuf measureBuf;
 static int tab = TAB_CAMERA;
 static int focus = 0;           
 static int infoPage = 0;
@@ -81,6 +86,9 @@ static int promptId = 0, promptN = 0, promptFocus = 0;
 static char promptMsg[160];
 static char promptOpt[3][24];
 
+// Info page
+static const char *const INFO_NAMES[NUM_INFO] = { "Stats", "Saving", "Calibration", "HFR timing" };
+static int infoPages(const Settings *s) { return s->mode == MODE_HFR ? NUM_INFO : INFO_HFR; }
 
 
 // Only show DUAL settings if we are actually in DUAL, insane concept
@@ -111,6 +119,7 @@ static void fixState(const Settings *s)
     int rows = rowCount(tab);
     if (focus >= rows) focus = rows - 1;
     if (focus < -1) focus = -1;
+    if (infoPage >= infoPages(s)) infoPage = 0;
 }
 
 static bool inRect(int px, int py, int x, int y, int w, int h)
@@ -171,6 +180,7 @@ void uiInit(UiValueFn valueText)
 {
     valueFn = valueText;
     textBuf = C2D_TextBufNew(2048);
+    measureBuf = C2D_TextBufNew(128);
     dirty = true;
 }
 
@@ -178,6 +188,8 @@ void uiExit(void)
 {
     if (textBuf) C2D_TextBufDelete(textBuf);
     textBuf = NULL;
+    if (measureBuf) C2D_TextBufDelete(measureBuf);
+    measureBuf = NULL;
 }
 
 int  uiTab(void) { return tab; }
@@ -187,8 +199,8 @@ bool uiNeedsDraw(void) { return dirty; }
 
 void uiToggleCalibration(void)
 {
-    if (tab == TAB_INFO && infoPage == 1) { tab = tabBeforeCal; infoPage = 0; }
-    else { if (tab != TAB_INFO) tabBeforeCal = tab; tab = TAB_INFO; infoPage = 1; }
+    if (tab == TAB_INFO && infoPage == INFO_CAL) { tab = tabBeforeCal; infoPage = INFO_STATS; }
+    else { if (tab != TAB_INFO) tabBeforeCal = tab; tab = TAB_INFO; infoPage = INFO_CAL; }
     focus = 0;
     dirty = true;
 }
@@ -278,7 +290,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
             int y = ROW_Y0 + r * rowStep(rows);
             if (!inRect(px, py, 6, y, SCR_W - 12, rowH(rows))) continue;
             focus = r;
-            if (tab == TAB_INFO) { infoPage ^= 1; return a; }
+            if (tab == TAB_INFO) { infoPage = (infoPage + 1) % infoPages(s); return a; }
             int item = TAB_ITEMS[tab][r];
             char val[48];
             valueFn(s, item, val, sizeof val);
@@ -300,7 +312,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
             for (int i = 0; i < nv; i++) if (vis[i] == tab) cur = i;
             tab = vis[wrap(cur + dir, nv)];
         } else if (tab == TAB_INFO) {
-            infoPage ^= 1;
+            infoPage = wrap(infoPage + dir, infoPages(s));
         } else {
             a.kind = UI_CHANGE; a.item = TAB_ITEMS[tab][focus]; a.dir = dir;
         }
@@ -379,6 +391,59 @@ static void drawLines(const char *src, float x, float y, float lineH, float scal
     }
 }
 
+static float textWidth(const char *str, float scale)
+{
+    if(!measureBuf || !str[0]) return 0.0f;
+    C2D_Text t;
+    C2D_TextBufClear(measureBuf);
+    C2D_TextParse(&t, measureBuf, str);
+    float w, h;
+    C2D_TextGetDimensions(&t, scale, scale, &w, &h);
+    return w;
+}
+
+static int wrapText(const char *src, float scale, float maxW, char out[][64], int maxOut)
+{
+    int n = 0;
+    while (*src && n < maxOut) {
+        const char *nl = strchr(src, '\n');
+        size_t len = nl ? (size_t)(nl - src) : strlen(src);
+        char line[128];
+        size_t keep = len < sizeof line - 1 ? len : sizeof line - 1;
+        memcpy(line, src, keep);
+        line[keep] = '\0';
+        src += len;
+        if (*src == '\n') src++;
+
+        const char *p = line;
+        const char *ind = "";
+        while (n < maxOut) {
+            char piece[136];
+            snprintf(piece, sizeof piece, "%s%s", ind, p);
+            if (textWidth(piece, scale) <= maxW) { snprintf(out[n++], 64, "%.63s", piece); break; }
+            // Max word size
+            size_t cut = 0, firstSpace = 0, plen = strlen(p);
+            for (size_t i = 1; i < plen; i++) {
+                if (p[i] != ' ') continue;
+                if (!firstSpace) firstSpace = i;
+                snprintf(piece, sizeof piece, "%s%.*s", ind, (int)i, p);
+                if (textWidth(piece, scale) <= maxW) cut = i;
+                else break;
+            }
+            if (!cut) cut = firstSpace;
+            if (!cut) { snprintf(piece, sizeof piece, "%s%s", ind, p); snprintf(out[n++], 64, "%.63s", piece); break; }
+            snprintf(piece, sizeof piece, "%s%.*s", ind, (int)cut, p);
+            snprintf(out[n++], 64, "%.63s", piece);
+            p += cut;
+            while (*p == ' ') p++;
+            if (!*p) break;
+            ind = "  ";
+        }
+    }
+    return n;
+}
+
+
 static int countLines(const char *s)
 {
     if (!*s) return 0;
@@ -412,8 +477,8 @@ void uiDrawCamera(const Settings *s)
         roundRect(6, y, SCR_W - 12, rh, 5, COL_ROW);
         if (r == focus) outline(6, y, SCR_W - 12, rh, COL_FOCUS);
         if (tab == TAB_INFO) {
-            text("View", 14, ty, 0.5f, COL_DIM, 0, 120);
-            snprintf(val, sizeof val, "%s", infoPage ? "Calibration" : "Stats");
+            text("View", 14, ty, 0.5f, COL_DIM, 0, 150);
+            snprintf(val, sizeof val, "%s", INFO_NAMES[infoPage < NUM_INFO ? infoPage : 0]);
         } else {
             int item = TAB_ITEMS[tab][r];
             text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
@@ -434,14 +499,14 @@ void uiDrawCamera(const Settings *s)
 
     // Info tab
     if (tab == TAB_INFO) {
-        int n = countLines(infoText);
-        if (n <= 9) {
-            drawLines(infoText, 10, 62, 13, 0.42f, COL_TEXT, 9, SCR_W - 20);
+        static char lines[2 * INFO_ROWS][64];
+        int n = wrapText(infoText, 0.42f, SCR_W - 20, lines, INFO_ROWS + 1);
+        if (n <= INFO_ROWS) {
+            for (int i = 0; i < n; i++) text(lines[i], 10, INFO_Y + i * INFO_LINE_H, 0.42f, COL_TEXT, 0, SCR_W - 20);
         } else {
-            drawLines(infoText, 10, 62, 13, 0.42f, COL_TEXT, 9, 145);
-            const char *p = infoText;
-            for (int i = 0; i < 9 && p; i++) { p = strchr(p, '\n'); if (p) p++; }
-            if (p) drawLines(p, 165, 62, 13, 0.42f, COL_TEXT, 9, 145);
+            n = wrapText(infoText, 0.42f, INFO_COL_W, lines, 2 * INFO_ROWS);
+            for (int i = 0; i < n; i++)
+                text(lines[i], i < INFO_ROWS ? 10 : 165, INFO_Y + (i % INFO_ROWS) * INFO_LINE_H, 0.42f, COL_TEXT, 0, INFO_COL_W);
         }
     } else {
         text(status1, 10, 180, 0.42f, COL_DIM, 0, SCR_W - 20);

@@ -28,6 +28,7 @@
 #include "gifsave.h"
 #include "thumbs.h"
 #include "irled.h"
+#include "hfr.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -153,7 +154,8 @@ static void restartStream(const Settings *s)
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
     CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
-    CAMU_SetFrameRate(sel, RATES[s->rate].fr);
+    // Force 30fps in HFR
+    CAMU_SetFrameRate(sel, s->mode == MODE_HFR ? FRAME_RATE_30 : RATES[s->rate].fr);
     CAMU_SetTrimming(ports, false);
     CAMU_GetMaxBytes(&unitBytes, z->w, z->h);
     CAMU_SetTransferBytes(ports, unitBytes, z->w, z->h);
@@ -162,7 +164,7 @@ static void restartStream(const Settings *s)
     // If using both cameras, then capture both
     // Inner and outer cams need to be specifically synced as well
     if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
-    else if (isDual(s)) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
+    else if (isDual(s) && s->mode != MODE_HFR) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
     // Drop errors which occur when cameras are stopped
     svcClearEvent(errEvent[0]);
@@ -176,6 +178,7 @@ static void restartStream(const Settings *s)
     else 
     armReceive(s, singlePort(s), 0);
     irledRefresh();
+    if (s->mode == MODE_HFR) hfrReset(svcGetSystemTick());
     STEP("restart done", 0, 0);
 
 
@@ -210,6 +213,40 @@ static void recoverBoth(const Settings *s)
         fresh[p] = false;
         armReceive(s, p, readyIdx[p] ^ 1);
     }
+}
+
+// Switch outer cameras off and on when HFR needs to, keeping the alternate camera active
+static void hfrRetime(const Settings *s)
+{
+    u64 when = hfrRetimeTarget(svcGetSystemTick());
+    CAMU_StopCapture(PORT_CAM2);
+    if (camRecv[1]) { svcCloseHandle(camRecv[1]); camRecv[1] = 0; }
+    for (int i = 0; i < 50; i++) {
+        bool busy = false;
+        CAMU_IsBusy(&busy, PORT_CAM2);
+        if (!busy) break;
+        svcSleepThread(2000000LL);
+    }
+    Result off = CAMU_Activate(SELECT_OUT1);
+    // Sleep most of the way, then spin for the last bit
+    // Say my name
+    for (;;) {
+        s64 left = (s64)(when - svcGetSystemTick());
+        if (left <= 0) break;
+        s64 ns = left * 1000000LL / (s64)CPU_TICKS_PER_MSEC;
+        svcSleepThread(ns > 2000000LL ? ns - 1000000LL : 0);
+    }
+    Result on = CAMU_Activate(SELECT_OUT1_OUT2);
+    applyImageSettings(s);
+    svcClearEvent(errEvent[1]);
+    CAMU_ClearBuffer(PORT_CAM2);
+    CAMU_StartCapture(PORT_CAM2);
+    fresh[1] = false;
+    skipFrames[1] = 1;
+    armReceive(s, 1, readyIdx[1] ^ 1);
+    irledRefresh();
+    hfrRetimed(svcGetSystemTick(), off, on);
+
 }
 
 
@@ -373,7 +410,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_AE: snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
     case M_EXP: snprintf(out, n, "%+d", s->exposure); break;
     case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
-    case M_RATE: snprintf(out, n, "%s", RATES[s->rate].name); break;
+    case M_RATE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "30FPS (HFR)" : RATES[s->rate].name); break;
     case M_NOISE: snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
     case M_DIST: snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
@@ -420,11 +457,20 @@ static void refreshInfo(const Settings *s)
     char out[640];
     size_t len = 0;
     #define ADD(...) do { if (len < sizeof out) len += snprintf(out + len, sizeof out - len, __VA_ARGS__); } while (0)
-    if (uiInfoPage() == 0) {
+    int page = uiInfoPage();
+    if (page == INFO_HFR) {
+        // HFR timing page, only offered in HFR mode
+        char h[400];
+        hfrInfoText(h, sizeof h);
+        ADD("%s", h);
+    } else if (page == INFO_STATS) {
         ADD("%s", statsText);
         ADD("Base %.0fmm  f %.0fpx  shift %.0fpx  +%.1f%%\n", layoutBaseLineMm(), focalPx(), currentShift(s), s->mode == MODE_DUAL ? view.extPct : 0.0f);
+    } else if (page == INFO_SAVING) {
         ADD("RAM photos %d  (%lu / %lu KB)\n", ramStoreCount(), (unsigned long)(ramStoreBytes() / 1024), (unsigned long)(RAM_MAX_BYTES / 1024));
-        ADD("%s", photoTimingText());
+        const char *timing = photoTimingText();
+        if (timing[0]) ADD("%s", timing);
+        else ADD("Timings displayed after saving\n");
         if (recCount() || recActive()) {
             char rs[48];
             recStatusText(rs, sizeof rs);
@@ -842,7 +888,8 @@ int main(void)
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
             if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
-                if (s.saveRam == SAVE_FRAMES) recPending = true;
+                if (s.mode == MODE_HFR) snprintf(alignMsg, sizeof alignMsg, " HFR is only a timing test for now");
+                else if (s.saveRam == SAVE_FRAMES) recPending = true;
                 else photoPending = true;
             }
         }
@@ -865,8 +912,10 @@ int main(void)
         u64 w0 = svcGetSystemTick();
         STEP("wait for cameras, %d handles", n, 0);
         Result r = svcWaitSynchronizationN(&which, wait, n, false, UI_WAIT_NS);
-        idleTicks += svcGetSystemTick() - w0;
+        u64 wake = svcGetSystemTick();
+        idleTicks += wake - w0;
         STEP("wait done, r %d which %d", (int)r, (int)which);
+
 
         // If a camera event doesn't appear, keep the UI independent of it.
         if (r != 0 || which < 0 || which >= n) {
@@ -923,10 +972,19 @@ int main(void)
         readyIdx[p] = camRecvIdx[p];
         fresh[p] = true;
         armReceive(&s, p, readyIdx[p] ^ 1);
- 
+
+        if (s.mode == MODE_HFR) {
+            // Show camera frames as close to 60 as possible
+            hfrFrame(p, wake);
+            hfrStatusText(alignMsg, sizeof alignMsg);
+            if (hfrWantRetime()) { hfrRetime(&s); continue; }
+            fresh[0] = fresh[1] = false;
+        } else {
+
         // Wait for another frame in dual mode
-        if (isDual(&s) ? !(fresh[0] && fresh[1]) : !fresh[p]) continue;
-        fresh[0] = fresh[1] = false;
+            if (isDual(&s) ? !(fresh[0] && fresh[1]) : !fresh[p]) continue;
+            fresh[0] = fresh[1] = false;
+        }
 
         // auto align on new frames
         if (alignPending && isStereo(&s)) {
@@ -1031,7 +1089,7 @@ int main(void)
         u64 f1 = svcGetSystemTick();
         STEP("frame begun", 0, 0);
         renderNextTextureSet();
-        if (isDual(&s)) {
+        if (isDual(&s) && s.mode != MODE_HFR) {
             int l = firstPort(&s);
             renderUploadFrame(bufs[l][readyIdx[l]], 0);
             STEP("uploaded left", 0, 0);
