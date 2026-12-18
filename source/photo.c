@@ -63,7 +63,7 @@ static volatile u32 progBytes = 0;
 #define WRITE_CHUNK (64 * 1024)
 #define DNG_CHUNK (256 * 1024)
 
-typedef struct { u32 open, alloc, write, close; } SaveTimes;
+typedef struct { u32 open, alloc, write, close, post, encode; } SaveTimes;
 static volatile SaveTimes saveT[2];
 static int folderFiles = -1;
 static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
@@ -545,7 +545,9 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     // Post process 
     if (postActive(&j->post)) {
         progPhase = PROG_POST; progPct = 0;
+        u64 tp = svcGetSystemTick();
         postProcess(rgb, w, h, &j->post, &progPct);
+        saveT[1].post += msSince(tp);
     }
 
     // floating in between
@@ -557,7 +559,9 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     // Encode into RAM first before writing into SD
     progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
     MemOut m = { NULL, 0, 0, false };
+    u64 te = svcGetSystemTick();
     int ok = j->png ? stbi_write_png_to_func(memWrite, &m, w, h, 3, rgb, w * 3) : stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+    saveT[1].encode += msSince(te);
     if (!ok || m.fail) { free(m.data); return false; }
     j->savedBytes += (u32)m.size;
     if (j->ram) {
@@ -778,7 +782,7 @@ const char *photoStatusText(void)
 
 const char *photoTimingText(void)
 {
-    static char out[128];
+    static char out[160];
     out[0] = '\0';
     if (photoState < 2) return out;
     size_t len = 0;
@@ -786,6 +790,9 @@ const char *photoTimingText(void)
     if (job.rawSaved)
         len += snprintf(out + len, sizeof out - len, "DNG ms: open %lu alloc %lu wr %lu close %lu\n",
                         (unsigned long)saveT[0].open, (unsigned long)saveT[0].alloc, (unsigned long)saveT[0].write, (unsigned long)saveT[0].close);
+    if (len < sizeof out)
+        len += snprintf(out + len, sizeof out - len, "%s ms: filters %lu encode %lu\n", ext,
+                        (unsigned long)saveT[1].post, (unsigned long)saveT[1].encode);
     if (len < sizeof out)
         len += snprintf(out + len, sizeof out - len, "%s ms: open %lu alloc %lu wr %lu close %lu\n", ext,
                         (unsigned long)saveT[1].open, (unsigned long)saveT[1].alloc, (unsigned long)saveT[1].write, (unsigned long)saveT[1].close);

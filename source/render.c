@@ -636,19 +636,15 @@ static int sharpenPasses(int src, float r[][4], int nr)
     drawOnFx(out);
     C3D_TexBind(0, &fxTex[src]);
     C3D_TexBind(1, &fxTex[blur]);
-    for (int i = 0; i < PF_MAX_STAGES; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-    for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
     for (int half = 0; half < 2; half++) {
         runStages(st, previewSharpenProgram(&livePost, half == 1, st));
-        C3D_AlphaBlend(half ? GPU_BLEND_REVERSE_SUBTRACT : GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
+        if (half) C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
+        else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
         for (int i = 0; i < nr; i++) fbQuad(r[i], fxMap(0.0f, 0.0f), fxMap(0.0f, 0.0f));
     }
     blendNormal();
     return out;
+
 }
 
 // src -> current target with the colour filters
@@ -882,5 +878,5 @@ void renderGallery(int w, int h)
 {
     restoreState();
     drawGallery(target, 0, w, h);
-    if (stereoOn) drawGallery(targetR, osGet3DSliderState() > 0.0f ? 1 : 0, w, h);
+    if (stereoOn && osGet3DSliderState() > 0.0f) drawGallery(targetR, 1, w, h);
 }

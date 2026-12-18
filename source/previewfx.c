@@ -331,5 +331,11 @@ int previewSharpenProgram(const PostOpts *p, bool neg, PfStage out[PF_MAX_STAGES
     // w - 0.5 = (amt / 4) * (LUMA_W / 256) / 4, in 255ths: amt * LUMA_W * 255 / 4096
     u8 *c[3] = { &e->cr, &e->cg, &e->cb };
     for (int i = 0; i < 3; i++) *c[i] = (u8)(128 + (amt * LUMA_W[i] * 255 + 2048) / 4096);
-    return 2;
+    if (neg) return 2;
+
+    // Keep half brightended picture to save a draw.
+    e = &out[2];
+    passStage(e);
+    rgb3(e, PF_ADD, PF_PREV, PF_OP_COLOR, PF_TEX, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    return 3;
 }
