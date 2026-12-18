@@ -753,9 +753,9 @@ void renderFrame(const Settings *s)
     // get 3D slider states
     if (s->mode == MODE_3D && stereoOn)
     {
-        bool depth = osGet3DSliderState() > 0.0f;
         renderView(s, target, 0);
-        renderView(s, targetR, depth ? 1 : 0);
+        if (osGet3DSliderState() > 0.0f)
+            renderView(s, targetR, 1);
     } else {
         renderView(s, target, -1);
     }
