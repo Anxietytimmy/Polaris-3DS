@@ -528,7 +528,7 @@ u8 *hfrComposeRec(int i, int *picW, int *picH)
 
     float f = 0.5f;
     if (p >= 0 && n >= 0) {
-        u32 tp = recTimeMs(p), tn = recTimeMs(n), t = recTimeMs(i);
+        u32 tp = recTimeUs(p), tn = recTimeUs(n), t = recTimeUs(i);
         if (tn > tp) f = (float)(t - tp) / (float)(tn - tp);
         if (f < 0.1f) f = 0.1f;
         if (f > 0.9f) f = 0.9f;

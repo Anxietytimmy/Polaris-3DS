@@ -13,7 +13,8 @@ static int count = 0;
 static bool active = false;
 static RecSetup su;
 static u64 tFirst = 0, tLast = 0;
-static u32 tms[REC_MAX_FRAMES];
+static u64 tickFirst = 0;
+static u32 tus[REC_MAX_FRAMES];
 static u8 cams [REC_MAX_FRAMES];
 static char why[40] = "";
 
@@ -53,10 +54,13 @@ bool recStart(const RecSetup *setup)
     return true;
 }
 
+static void snapHfrTimes(void);
+
 void recStop(const char *reason)
 {
     if (!active) return;
     active = false;
+    if (su.mode == MODE_HFR) snapHfrTimes();
     snprintf(why, sizeof why, "%s", reason ? reason : "");
     free(reserve);
     reserve = NULL;
@@ -64,9 +68,10 @@ void recStop(const char *reason)
 
 bool recActive(void) { return active; }
 
-static bool addFrame(const u16 *left, const u16 *right, int cam)
+static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
 {
     if (!active) return false;
+    if (!tick) tick = svcGetSystemTick();
     size_t one = (size_t)su.w * su.h * 2, bytes = frameBytes();
     if (count >= REC_MAX_FRAMES)                
     { recStop("frame limit"); return false; }
@@ -96,13 +101,84 @@ static bool addFrame(const u16 *left, const u16 *right, int cam)
     cams[count] = (u8)cam;
     frames[count++] = f;
     tLast = osGetTime();
-    if (count == 1) tFirst = tLast;
-    tms[count - 1] = (u32)(tLast - tFirst);
+    if (count == 1) { tFirst = tLast; tickFirst = tick; }
+    tus[count - 1] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
     return true;
+
 }
 
-bool recAdd(const u16 *left, const u16 *right) { return addFrame(left, right, 0); }
-bool recAddCam(const u16 *frame, int cam) { return addFrame(frame, NULL, cam ? 1 : 0); }
+bool recAdd(const u16 *left, const u16 *right) { return addFrame(left, right, 0, 0); }
+bool recAddCam(const u16 *frame, int cam, u64 tick) { return addFrame(frame, NULL, cam ? 1 : 0, tick); }
+
+static int cmpU32(const void *a, const void *b)
+{
+    u32 x = *(const u32 *)a, y = *(const u32 *)b;
+    return x < y ? -1 : x > y;
+}
+
+// Follow real time as close as possible
+// In short, camera times have a constant clock, while arrival times vary even by model
+// To solve bullshit with camera, we use its clock so the timing for GIFs follows that instead.
+static void snapHfrTimes(void)
+{
+    if (count < 6) return;
+    static u32 d[REC_MAX_FRAMES];
+    static int k[REC_MAX_FRAMES];
+    // Average frame period from camera gaps that look the same
+    int nd = 0, last[2] = { -1, -1 };
+    for (int i = 0; i < count; i++) {
+        int c = cams[i];
+        if (last[c] >= 0) {
+            u32 g = tus[i] - tus[last[c]];
+            if (g > 25000 && g < 45000) d[nd++] = g;
+        }
+        last[c] = i;
+    }
+    if (nd < 4) return;
+    qsort(d, (size_t)nd, sizeof d[0], cmpU32);
+    double P = d[nd / 2];
+
+    // Frames on cam clk, then over recording period
+    last[0] = last[1] = -1;
+    for (int i = 0; i < count; i++) {
+        int c = cams[i];
+        if (last[c] < 0) k[i] = 0;
+        else {
+            int step = (int)((tus[i] - tus[last[c]]) / P + 0.5);
+            k[i] = k[last[c]] + (step < 1 ? 1 : step);
+        }
+        last[c] = i;
+    }
+    // Least sqr slot of time against f#, from both cams
+    double sk[2] = { 0, 0 }, st[2] = { 0, 0 };
+    int cnt[2] = { 0, 0 };
+    for (int i = 0; i < count; i++) { sk[cams[i]] += k[i]; st[cams[i]] += tus[i]; cnt[cams[i]]++; }
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < count; i++) {
+        int c = cams[i];
+        double dk = k[i] - sk[c] / cnt[c];
+        num += dk * (tus[i] - st[c] / cnt[c]);
+        den += dk * dk;
+    }
+    if (den > 0.0) P = num / den;
+
+    // Camera frame start
+    double t0[2] = { 1e18, 1e18 };
+    for (int i = 0; i < count; i++) {
+        double t = tus[i] - k[i] * P;
+        if (t < t0[cams[i]]) t0[cams[i]] = t;
+    }
+    double lo = 1e18;
+    for (int i = 0; i < count; i++) { double t = t0[cams[i]] + k[i] * P; if (t < lo) lo = t; }
+    // Only keep data if the order is correct
+    double prev = -1.0;
+    for (int i = 0; i < count; i++) {
+        double t = t0[cams[i]] + k[i] * P - lo;
+        if (t <= prev) return;
+        prev = t;
+    }
+    for (int i = 0; i < count; i++) tus[i] = (u32)(t0[cams[i]] + k[i] * P - lo + 0.5);
+}
 
 int recCount(void) { return count; }
 int recCam(int i) { return (i >= 0 && i < count) ? cams[i] : 0; }
@@ -110,8 +186,8 @@ const RecSetup *recSetup(void) { return &su; }
 const u16 *recLeft(int i)  { return (i >= 0 && i < count) ? frames[i] : NULL; }
 const u16 *recRight(int i) { return (i >= 0 && i < count && su.both) ? frames[i] + (size_t)su.w * su.h : NULL; }
 size_t recBytes(void) { return (size_t)count * frameBytes(); }
-u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tms[i] : 0; }
-
+u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tus[i] / 1000 : 0; }
+u32 recTimeUs(int i) { return (i >= 0 && i < count) ? tus[i] : 0; }
 
 void recStatusText(char *out, size_t n)
 {

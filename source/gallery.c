@@ -131,7 +131,7 @@ static struct {
     char err[32];
     // Stats
     volatile u32 rdTicks, lzwTicks, drawTicks, decCount, delaySum;
-    u32 upTicks, shownN, shownDelay;
+    u32 upTicks, shownN, shownDelay, skipN;
     u64 statT0;
     int statFps, statTarget, statRd, statLzw, statDraw, statUp;
 } anim;
@@ -414,7 +414,7 @@ static int animDecode(void)
             anim.fr = r;
             anim.frDispose = anim.dispose;
             anim.frameDelay = anim.delay >= 20 ? anim.delay : 100;   // 10ms
-            if (anim.hfr) anim.frameDelay = anim.frames % 3 == 2 ? 16 : 17;
+            if (anim.hfr && anim.delay >= 10) anim.frameDelay = anim.delay;
             anim.dispose = 0; anim.delay = 0; anim.transp = -1;      
             anim.frames++;
             return 1;
@@ -720,7 +720,7 @@ bool galleryTick(void)
         u64 first = anim.openT + (u64)anim.firstDelay;   
         anim.due = first > now ? first : now;
         anim.statT0 = now;
-        anim.shownN = anim.shownDelay = 0;
+        anim.shownN = anim.shownDelay = anim.skipN = 0;
         changed = true;
     }
     int n = anim.cachedN;
@@ -728,6 +728,18 @@ bool galleryTick(void)
     if (fromCache && n > 0) {
         if (now >= anim.due) {
             __sync_synchronize();
+            // If a frame's time passed skip
+            int end = anim.live ? anim.liveFrom : n;
+            while (now - anim.due <= 100) {
+                int nxt = anim.nextSeq + 1;
+                if (!anim.cacheDone && nxt >= end) break;
+                u16 dl = anim.cache[anim.cacheDone ? anim.nextSeq % n : anim.nextSeq].delay;
+                if (now < anim.due + dl) break;
+                anim.due += dl;
+                anim.nextSeq = nxt;
+                anim.skipN++;
+                anim.shownDelay += dl;
+            }
             CachedFrame *cf = &anim.cache[anim.cacheDone ? anim.nextSeq % n : anim.nextSeq];
             u64 t0 = svcGetSystemTick();
             uploadPics(cf->pic, cf->linear);
@@ -755,14 +767,14 @@ bool galleryTick(void)
     if (now - anim.statT0 < 1000) return changed;
     u32 el = (u32)(now - anim.statT0), dc = anim.decCount, ds = anim.delaySum, sn = anim.shownN;
     anim.statFps = (int)((sn * 1000 + el / 2) / el);
-    if (anim.cacheDone) anim.statTarget = anim.shownDelay ? (int)((sn * 1000 + anim.shownDelay / 2) / anim.shownDelay) : 0;
+    if (anim.cacheDone) anim.statTarget = anim.shownDelay ? (int)(((sn + anim.skipN) * 1000 + anim.shownDelay / 2) / anim.shownDelay) : 0;
     else anim.statTarget = ds ? (int)((dc * 1000 + ds / 2) / ds) : 0;
     anim.statRd = dc ? (int)(anim.rdTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
     anim.statLzw = dc ? (int)(anim.lzwTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
     anim.statDraw = dc ? (int)(anim.drawTicks / dc / CPU_TICKS_PER_MSEC + 0.5) : 0;
     anim.statUp = sn ? (int)(anim.upTicks / sn / CPU_TICKS_PER_MSEC + 0.5) : 0;
     anim.rdTicks = anim.lzwTicks = anim.drawTicks = anim.upTicks = 0;
-    anim.decCount = 0; anim.shownN = 0; anim.delaySum = 0; anim.shownDelay = 0;
+    anim.decCount = 0; anim.shownN = 0; anim.delaySum = 0; anim.shownDelay = 0; anim.skipN = 0;
     anim.statT0 = now;
     return true;
 }

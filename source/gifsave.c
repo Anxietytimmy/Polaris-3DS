@@ -18,7 +18,6 @@
 #define GIF_BUF (64 * 1024)
 #define PAL_FRAMES 64
 #define PAL_FRAMES_FILTERED 16
-#define HFR_GIF_EXACT_60 1
 
 enum { GIF_IDLE, GIF_BUSY, GIF_DONE, GIF_FAILED, GIF_STOPPED };
 static Thread gifThread = NULL;
@@ -322,22 +321,22 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 // Frame delays
 static void makeDelays(u16 *d, int n)
 {
-    if (recSetup()->mode == MODE_HFR) {
-        // Forced to 60fps
-        for (int i = 0; i < n; i++) d[i] = HFR_GIF_EXACT_60 && i % 3 == 2 ? 1 : 2;
-        return;
-    }
-    u32 avg = n > 1 ? recTimeMs(n - 1) / (u32)(n - 1) : 100;
-    if (avg < 20) avg = 20;
+    // correect for real time 60, any dropped frames are just held
+    bool hfr = recSetup()->mode == MODE_HFR;
+    int minCs = hfr ? 1 : 2;
+    u32 avg = n > 1 ? recTimeUs(n - 1) / (u32)(n - 1) : 100000;
+    if (avg < (u32)minCs * 10000) avg = (u32)minCs * 10000;
     u32 shownCs = 0;
     for (int i = 0; i < n; i++) {
-        u32 endMs = i + 1 < n ? recTimeMs(i + 1) : recTimeMs(n - 1) + avg;
-        int dl = (int)((endMs + 5) / 10) - (int)shownCs;
-        if (dl < 2) dl = 2;
+        u32 endUs = i + 1 < n ? recTimeUs(i + 1) : recTimeUs(n - 1) + avg;
+        // Round initially
+        int dl = (int)((endUs + 5000) / 10000) - (int)shownCs;
+        if (dl < minCs) dl = minCs;
         if (dl > 65535) dl = 65535;
         d[i] = (u16)dl;
         shownCs += (u32)dl;
     }
+
 }
 
 static bool writeGif(int part, const u16 *delays, int n)

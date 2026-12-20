@@ -1066,7 +1066,7 @@ int main(void)
         }
         if (recActive()) {
             if (s.mode == MODE_HFR) {
-                recAddCam(bufs[p][readyIdx[p]], p != firstPort(&s));
+                recAddCam(bufs[p][readyIdx[p]], p != firstPort(&s), wake);
             }
             else if (isDual(&s)) {
                 int l = firstPort(&s);
