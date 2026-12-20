@@ -37,6 +37,9 @@
 #define CAM_ERRORS_RESTART 4
 #define HFR_POLL_NS 1000000LL
 #define REC_MSG_MS 250
+// Time Auto exposure is on before disabling in HFR mode
+#define HFR_AE_SETTLE_MS 1000
+#define HFR_EXPOSURE -5
 
 // log stages of live alignment
 #define STEP(fmt, a, b) do { if (liveDbgFrames > 0) liveAlignLog(fmt, a, b); } while (0)
@@ -86,18 +89,33 @@ static u32 activeSelect(const Settings *s) { return s->mode == MODE_FB ? SELECT_
 static int firstPort(const Settings *s) { return s->mode == MODE_FB ? 1 : (s->swapLR ? 1 : 0); }
 static u32 activePorts(const Settings *s) { return isDual(s) ? PORT_BOTH : CAMS[s->cam].port; }
 
+static u64 hfrAeLockAt = 0;
 
 //Push the fingers through the surface into the wet
 static void applyImageSettings(const Settings *s)
 {
     // 3DS is weird, but basically auto exposure enabled makes settings more so a bias, while disabling it just locks to whatever
     u32 sel = activeSelect(s);
-    CAMU_SetAutoExposure(sel, s->autoExp && s->mode !=MODE_HFR);
+    CAMU_SetAutoExposure(sel, s->autoExp);
+    hfrAeLockAt = s->mode == MODE_HFR && s->autoExp ? osGetTime() + HFR_AE_SETTLE_MS : 0;
     CAMU_SetExposure(sel, (s8)s->exposure);
     CAMU_SetWhiteBalance(sel, WBS[s->wb].wb);
     CAMU_SetAutoWhiteBalance(sel, s->wb == 0);
     CAMU_SetNoiseFilter(sel, s->noise && s->mode !=MODE_HFR);
 }
+
+// Lock exposure
+static void hfrAeUpdate(const Settings *s)
+{
+    if (!hfrAeLockAt || osGetTime() < hfrAeLockAt) return;
+    hfrAeLockAt = 0;
+    if (s->mode != MODE_HFR) return;
+    u32 sel = activeSelect(s);
+    CAMU_SetAutoExposure(sel, false);
+    // Set to lowest exposure, otherwise we risk missing 33ms
+    CAMU_SetExposure(sel, HFR_EXPOSURE);
+}
+
 
 // Buffer and stream restarts since the last good frame
 static int camErrors;     
@@ -408,8 +426,10 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     if (!canWide) snprintf(out, n, "400px (Unavailable on 2DS)");
     break;
 
-    case M_AE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : s->autoExp ? "On" : "Off"); break;
-    case M_EXP: snprintf(out, n, "%+d", s->exposure); break;
+    case M_AE: snprintf(out, n, "%s", s->mode == MODE_HFR ? (s->autoExp ? "Lock after 1s" : "Off (manual)") : s->autoExp ? "On" : "Off"); break;
+    case M_EXP:
+    if (s->mode == MODE_HFR && s->autoExp) snprintf(out, n, "%+d (HFR)", HFR_EXPOSURE);
+    else snprintf(out, n, "%+d", s->exposure);  break;
     case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "30FPS (HFR)" : RATES[s->rate].name); break;
     case M_NOISE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : s->noise ? "On" : "Off"); break;
@@ -913,6 +933,7 @@ int main(void)
             }
         }
         if (restart) restartStream(&s);
+        hfrAeUpdate(&s);
         if (kDown) { uiInvalidate(); refreshInfo(&s); }
 
 
