@@ -71,7 +71,7 @@ static const WbOpt WBS[] = {
 
 // View modes, for extended vs single camera
 enum { MODE_SINGLE, MODE_DUAL, MODE_ALIGN, MODE_3D, MODE_FB, MODE_HFR, NUM_MODES };
-static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test", "3D", "Front + Back", "HFR (test)" };
+static const char *const MODE_NAMES[NUM_MODES] = { "Single Camera", "Dual", "Alignment Test", "3D", "Front + Back", "HFR (Experimental)" };
 
 // Distance from subject
 typedef struct { const char *name; float mm; } DistOpt;
@@ -140,20 +140,21 @@ typedef struct {
     bool gifHalf;
     u8 gifClear;
     bool irLed;
+    bool hfrAlign;   // line HFR camera 2 frames up with camera 1 when saving
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
     M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR,
-    M_IRLED, M_COUNT };
+    M_IRLED, M_HFRALIGN, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Clear after save", "IR LED"
+    "Clear after save", "IR LED", "HFR align"
 };
 
 // Small helper functions

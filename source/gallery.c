@@ -16,6 +16,7 @@
 #include "framerec.h"
 #include "gifsave.h"
 #include "thumbs.h"
+#include "hfralign.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -593,6 +594,7 @@ static void animThreadFn(void *arg)
             u64 tc = svcGetSystemTick();
             copyToSlot(sl);
             anim.drawTicks += (u32)(svcGetSystemTick() - tc);
+            // hey there little jackie
         }
         sl->at = at;
         sl->seq = seq++;
@@ -920,7 +922,8 @@ static void galleryLoad(int idx)
             int pw, ph;
             const char *suffix;
             int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
-            u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+            // HFR: the same lined up frame the GIF gets
+            u8 *pic = hfr ? hfrComposeRec(i, &pw, &ph) : photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
             if (pic) {
                 galOrigW = pw; galOrigH = ph;
                 galBytes = (long)su->w * su->h * (hfr ? 2 : 4);

@@ -29,6 +29,7 @@
 #include "thumbs.h"
 #include "irled.h"
 #include "hfr.h"
+#include "hfralign.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -445,6 +446,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_GIFSIZE: snprintf(out, n, "%s", s->gifHalf ? "Half" : "Full"); break;
     case M_GIFCLEAR: snprintf(out, n, "%s", CLEAR_NAMES[s->gifClear < NUM_CLEARS ? s->gifClear : 0]); break;
     case M_IRLED: snprintf(out, n, "%s", s->irLed ? "On" : "Off"); break;
+    case M_HFRALIGN: snprintf(out, n, "%s", s->hfrAlign ? "On" : "Off"); break;
 
     }
 }
@@ -574,6 +576,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_FBVIEW : s->fbSide = !s->fbSide; return false;
     case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
     case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
+    case M_HFRALIGN: s->hfrAlign = !s->hfrAlign; hfrAlignEnable(s->hfrAlign); return false;
     case M_IRLED:
         if (!irledSupported()) return false;
         s->irLed = !s->irLed;
@@ -654,7 +657,8 @@ int main(void)
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
-                .shutter = false, .alignOnShot = true, .stack = 0 };
+                .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true };
+    hfrAlignEnable(s.hfrAlign);
 
     renderInit(s.wide, canWide, can3D);
     workersInit();
@@ -699,6 +703,9 @@ int main(void)
     bool gallery = false;
     bool stacking = false;
     refreshInfo(&s);
+
+    // What I say
+    // Theres such a rift between them
  
     int frames = 0;
     u64 lastFrameMs = osGetTime();
@@ -712,7 +719,8 @@ int main(void)
 
 
     while (aptMainLoop()) {
-        //
+        // I can't
+        // Really seem to read you
         hidScanInput();
         u32 kDown = hidKeysDown();
         if (kDown & KEY_START) break;
@@ -722,6 +730,8 @@ int main(void)
         UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
 
         // Notification LED
+        // When this world is no more
+        // The moon is all we'll see
         {
             bool saving = photoBusy() || recSaveNext >= 0 || gifBusy();
             if (wasSaving && !saving) ledEvent((wasGif ? gifLastFailed() : photoLastFailed()) ? LEDEV_FAILED : LEDEV_SAVED);
@@ -821,10 +831,15 @@ int main(void)
                     const RecSetup *su = recSetup();
                     Settings ss = s;
                     ss.mode = su->mode; ss.saveRam = SAVE_SD; ss.shutter = false;
-                    const u16 *L = recLeft(recSaveNext), *R = recRight(recSaveNext);
-                    // HFR camera 2 frames are passed as the right picture so they get warped
-                    if (su->mode == MODE_HFR && recCam(recSaveNext)) { R = L; L = NULL; }
-                    startPhotoFrames(&ss, L, R, su->w, su->h, &su->xf, su->outX0, su->outW);
+                    if (su->mode == MODE_HFR) {
+                        // Finish GIF frames here, handoff as RGB
+                        int pw, ph;
+                        u8 *rgb = hfrComposeRec(recSaveNext, &pw, &ph);
+                        if (rgb) startPhotoRGB(&ss, rgb, NULL, pw, ph, 1.0f);
+                        else recSaveFailed++;
+                    } else {
+                        startPhotoFrames(&ss, recLeft(recSaveNext), recRight(recSaveNext), su->w, su->h, &su->xf, su->outX0, su->outW);
+                    }
 
                     recSaveNext++;
                 } else {
@@ -941,6 +956,8 @@ int main(void)
 
 
         // If a camera event doesn't appear, keep the UI independent of it.
+        // running out again
+        // Running out again
         if (r != 0 || which < 0 || which >= n) {
             // Only restart if the cameras are stuck
             if (osGetTime() - lastFrameMs > CAM_STALL_MS) {
@@ -1068,6 +1085,11 @@ int main(void)
         }
 
         // Pending photos to save
+        // I'll ask you
+        // To fly away with me
+        // Until the stars all fall down
+        // They empty from the sky
+        // but i don't mind
         if (photoPending) {
             photoPending = false;
             if (STACKS[s.stack].frames > 0 && (s.mode == MODE_SINGLE || s.mode == MODE_DUAL)) {
@@ -1142,6 +1164,8 @@ int main(void)
             hfrPend[hp] = 0;
         }
  
+        // If you're with me
+        // Then everythings alright
         u64 f0 = svcGetSystemTick();
         STEP("frame begin", 0, 0);
         if (hp >= 0) renderBeginFrameNow();
@@ -1233,6 +1257,10 @@ int main(void)
     return 0;
 }
 
+
+// If you're with me
+// Then everythings
+// alright
 
 // Special thanks to Ray.
 // For always beliving in me.

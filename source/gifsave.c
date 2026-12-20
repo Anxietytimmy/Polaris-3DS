@@ -8,6 +8,7 @@
 #include "gifsave.h"
 #include "thumbs.h"
 #include "postfx.h"
+#include "hfralign.h"
 
 // Save frames written into RAM as a GIF
 
@@ -297,9 +298,14 @@ static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, 
 static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 {
     const RecSetup *su = recSetup();
-    const u16 *L = recLeft(i), *R = recRight(i);
-    if (su->mode == MODE_HFR && recCam(i)) { R = L; L = NULL; }
-    u8 *rgb = photoCompose(part, su->mode, gifFbSide, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+    u8 *rgb;
+    if (su->mode == MODE_HFR) {
+        // Align cam2 frames with cam1 when HFR is enabled
+        rgb = hfrComposeRec(i, w, h);
+        *suffix = "_HFR";
+    } else {
+        rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+    }
     if (!rgb) return NULL;
     if (gifHalf) { 
         halve(rgb, *w, *h);
