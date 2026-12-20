@@ -94,7 +94,7 @@ static const StackOpt STACKS[] = {
 
 static const char *const CAL_NAMES[3] = { "Off", "On", "Inverted" };
 
-enum { SAVE_SD, SAVE_RAM, SAVE_FRAMES };
+enum { SAVE_SD, SAVE_RAM, };
 
 // Handling of recorded frames once saved
 enum { CLEAR_ASK, CLEAR_ALWAYS, CLEAR_NEVER, NUM_CLEARS };

@@ -351,6 +351,27 @@ enum { PROMPT_NONE, PROMPT_SAVE, PROMPT_CLEAR };
 static bool gifRunning = false;
 static int clearGifNum = -1;
 
+// Prompts after recording
+static bool recPrompt = false;
+static bool promptFromRec = false;
+static bool toggleGallery = false;
+
+static void openSavePrompt(void)
+{
+    char msg[64];
+    snprintf(msg, sizeof msg, "Save the %d recorded frames", recCount());
+    static const char *const opts[3] = { "As GIF", "Frames to SD", "Cancel" };
+    uiPromptOpen(PROMPT_SAVE, msg, opts, 3, 0);
+}
+
+static void afterRecording(void)
+{
+    if (recCount() <= 0) return;
+    recPrompt = true;
+    toggleGallery = true;
+}
+
+
 static void startGifSave(const Settings *s)
 {
     if (recSaveNext >= 0 || gifBusy() || recCount() == 0) return;
@@ -441,7 +462,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
     case M_LIVEALIGN: snprintf(out, n, "%s", !liveAlignAvailable() ? "No free core" : s->liveAlign ? "On" : "Off"); break;
-    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_FRAMES ? "RAM frames (GIF)" : s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
+    case M_SAVERAM: snprintf(out, n, "%s", s->saveRam == SAVE_RAM ? "RAM (test)" : "SD card"); break;
     case M_CLEARRAM: { size_t kb = (ramStoreBytes() + recBytes()) / 1024;
         if (!ramStoreCount() && !recCount()) snprintf(out, n, "Nothing stored");
         else snprintf(out, n, "%d pics %d frm %lu.%luMB", ramStoreCount(), recCount(), (unsigned long)(kb / 1024), (unsigned long)(kb % 1024 * 10 / 1024));
@@ -569,7 +590,7 @@ static bool changeSetting(Settings *s, int item, int dir)
                   s->liveAlign = !s->liveAlign;
                   if (!s->liveAlign) liveAlignCancel();
                   return false;
-    case M_SAVERAM: s->saveRam = (u8)wrap(s->saveRam + dir, 3); return false;
+    case M_SAVERAM: s->saveRam = (u8)wrap(s->saveRam + dir, 2); return false;
     case M_CLEARRAM:
         if (recActive()) recStop("cleared");
         ramStoreClear();
@@ -758,8 +779,13 @@ int main(void)
             wasGif = gifBusy();
             ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
         }
-        if (((kDown & KEY_B) && !uiPromptId()) || ua.kind == UI_GALLERY) {
-            if (recActive()) { recStop("gallery"); recStatusText(alignMsg, sizeof alignMsg); }
+        if (((kDown & KEY_B) && !uiPromptId()) || ua.kind == UI_GALLERY || toggleGallery) {
+            toggleGallery = false;
+            if (recActive()) {
+                recStop("gallery");
+                recStatusText(alignMsg, sizeof alignMsg);
+                if (recCount() > 0) recPrompt = true;
+            }
             recPending = false;
             if (stacking) {
                 stackAbort();
@@ -770,11 +796,13 @@ int main(void)
             if (gallery) {
                 alignPending = false; photoPending = false;
                 enterGallery();
+
             } else {
                 if (recSaveNext >= 0) snprintf(recSaveMsg, sizeof recSaveMsg, "Saving stopped at %d / %d", recSaveNext, recCount());
                 recSaveNext = -1;
                 gifCancel();
                 uiPromptClose();
+                promptFromRec = false;
                 galleryClose();
                 // Restart cameras
                 galPending = 0;
@@ -793,6 +821,8 @@ int main(void)
                     if (id == PROMPT_SAVE) {
                         if (pick == 0) startGifSave(&s);
                         else if (pick == 1) startFramesSave();
+                        else if (promptFromRec) toggleGallery = true;
+                        promptFromRec = false;
                     } else if (id == PROMPT_CLEAR && pick == 0) {
                         clearFrames(clearGifNum);
                     }
@@ -826,12 +856,8 @@ int main(void)
                     uiInvalidate();
                 }
             }
-            if (ua.kind == UI_GAL_SAVE && recSaveNext < 0 && !gifBusy() && recCount() > 0) {
-                char msg[64];
-                snprintf(msg, sizeof msg, "Save the %d recorded frames", recCount());
-                static const char *const opts[3] = { "As GIF", "Frames to SD", "Cancel" };
-                uiPromptOpen(PROMPT_SAVE, msg, opts, 3, 0);
-            }
+            if (ua.kind == UI_GAL_SAVE && recSaveNext < 0 && !gifBusy() && recCount() > 0)
+            openSavePrompt(); 
             if (kDown & KEY_X) changeSetting(&s, M_WIDE, +1); 
             if ((kDown & KEY_A) && galleryOnRecording()) startGifSave(&s);
             if ((kDown & KEY_Y) && galleryOnRecording()) startFramesSave();
@@ -895,8 +921,11 @@ int main(void)
             if (galPending) {
                 if (galPending == GAL_OPEN) {
                     // Open to RAM tab if frames are saved in it
-                    galleryOpen(s.saveRam != SAVE_SD && (ramStoreCount() > 0 || recCount() > 0));
-                    if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
+                    galleryOpen(recPrompt || (s.saveRam == SAVE_RAM && (ramStoreCount() > 0 || recCount() > 0)));
+                    if (recPrompt) uiSetGalleryTab(GTAB_RAM);
+                    else if (uiGalleryTab() != GTAB_INFO) uiSetGalleryTab(galleryTab());
+                    if (recPrompt && recCount() > 0 && ! gifBusy()) { openSavePrompt(); promptFromRec = true; }
+                    recPrompt = false;
                 }
                 else if (galPending == GAL_TAB) gallerySetTab(galPendArg);
                 else gallerySelect(galPendArg);
@@ -917,6 +946,7 @@ int main(void)
                 recStop("stopped");
                 if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
                 recStatusText(alignMsg, sizeof alignMsg);
+                afterRecording();
                 }
             } else if (!stacking) {
             if (ua.kind == UI_CHANGE) restart |= changeSetting(&s, ua.item, ua.dir);
@@ -926,18 +956,15 @@ int main(void)
                 if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
-            bool wantRec = (kDown & KEY_L) || ua.kind == UI_GIF;
-            bool wantShot = (kDown & KEY_R) || ua.kind == UI_PHOTO;
-            if (wantRec || wantShot) {
-                if (wantRec || s.saveRam == SAVE_FRAMES) {
-                    recPending = true;
-                    // Setup cameras before recording
-                    if (s.mode == MODE_HFR) {
-                        applyImageSettings(&s);
-                        snprintf(alignMsg, sizeof alignMsg, " HFR: setting up cameras...");
-                    }
+            if ((kDown & KEY_L) || ua.kind == UI_GIF) {
+                recPending = true;
+                // HFR: set the cameras up again first, recording starts once exposure is locked
+                if (s.mode == MODE_HFR) {
+                    applyImageSettings(&s);
+                    snprintf(alignMsg, sizeof alignMsg, " HFR: setting up cameras...");
                 }
-                else photoPending = true;
+            } else if ((kDown & KEY_R) || ua.kind == UI_PHOTO) {
+                photoPending = true;
             }
         }
 
@@ -1086,7 +1113,7 @@ int main(void)
         STEP("live update done", 0, 0);
 
         // Frame recording test (Video rec/playback later)
-        if (recPending) {
+        if (recPending && !(s.mode == MODE_HFR && hfrAeLockAt)) {
             recPending = false;
             // HFR keeps one camera per frame
             RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1 };
@@ -1105,7 +1132,12 @@ int main(void)
             } else {
                 recAdd(bufs[p][readyIdx[p]], NULL);
             }
-            if (!recActive() && s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+            if (!recActive()) {
+                // RAM full or frame limit
+                if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+                afterRecording();
+            }
+
             // A few times a second
             u64 nowMs = osGetTime();
             if (!recActive() || nowMs - recMsgMs >= REC_MSG_MS) {
