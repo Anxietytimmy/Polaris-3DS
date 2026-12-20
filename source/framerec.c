@@ -1,4 +1,5 @@
 #include <3ds.h>
+#include <citro3d.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,31 @@ static u32 tus[REC_MAX_FRAMES];
 static u8 cams [REC_MAX_FRAMES];
 static char why[40] = "";
 
+// Record into linear first to reduce memcpys, we can't do much on heap though
+#define REC_MAX_COPIES 8
+typedef struct { const u16 *src; u16 *dst; u32 bytes, rowUnits; } RecCopy;
+static RecCopy copies[REC_MAX_COPIES];
+static int nCopies = 0;
+
+// Led into GPU queue
+void recFlushCopies(void)
+{
+    for (int i = 0; i < nCopies; i++) {
+        const RecCopy *c = &copies[i];
+        C3D_SyncTextureCopy((u32 *)c->src, GX_BUFFER_DIM(c->rowUnits, 0), (u32 *)c->dst, GX_BUFFER_DIM(c->rowUnits, 0), c->bytes, GX_TRANSFER_RAW_COPY(1));
+    }
+    nCopies = 0;
+}
+
+static void queueCopy(const u16 *src, u16 *dst, u32 bytes)
+{
+    if (nCopies >= REC_MAX_COPIES) recFlushCopies();   
+    RecCopy *c = &copies[nCopies++];
+    c->src = src; c->dst = dst; c->bytes = bytes;
+    c->rowUnits = (u32)(su.w * 2) / 16;
+}
+
+
 static void *reserve = NULL;
 
 static size_t frameBytes(void) { return (size_t)su.w * su.h * 2 * (su.both ? 2 : 1); }
@@ -32,6 +58,7 @@ static size_t heapFree(void)
 
 void recClear(void)
 {
+    nCopies = 0;
     for (int i = 0; i < count; i++) {
         if (inLinear[i]) linearFree(frames[i]);
         else free(frames[i]);
@@ -59,6 +86,8 @@ static void snapHfrTimes(void);
 void recStop(const char *reason)
 {
     if (!active) return;
+    // Prioritize frames waiting on GPU
+    recFlushCopies();
     active = false;
     if (su.mode == MODE_HFR) snapHfrTimes();
     snprintf(why, sizeof why, "%s", reason ? reason : "");
@@ -75,27 +104,37 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
     size_t one = (size_t)su.w * su.h * 2, bytes = frameBytes();
     if (count >= REC_MAX_FRAMES)                
     { recStop("frame limit"); return false; }
-    u16 *f = malloc(bytes);
+    // Linear first
+    u16 *f = NULL;
     bool lin = false;
-    // Once heap gets full, keep going into linear
-    if (!f && linearSpaceFree() >= bytes + REC_LINEAR_RESERVE){
+    if (linearSpaceFree() >= bytes + REC_LINEAR_RESERVE) {
         f = linearAlloc(bytes);
-        lin = true;
+        lin = f != NULL;
     }
+    if (!f) f = malloc(bytes);
     if (!f) {
         char r[40];
         snprintf(r, sizeof r, "full, ~%luMB free", (unsigned long)((heapFree() + linearSpaceFree()) >> 20));
         recStop(r);
         return false;
     }
-
-    GSPGPU_InvalidateDataCache(left, (u32)one);
-    memcpy(f, left, one);
-    if (su.both && right) {
-        GSPGPU_InvalidateDataCache(right, (u32)one);
-        memcpy(f + (size_t)su.w * su.h, right, one);
-    } else if (su.both) {
-        memset(f + (size_t)su.w * su.h, 0, one);
+    if (lin) {
+        GSPGPU_InvalidateDataCache(f, (u32)bytes);
+        queueCopy(left, f, (u32)one);
+        if (su.both && right) queueCopy(right, f + (size_t)su.w * su.h, (u32)one);
+        else if (su.both) {
+            memset(f + (size_t)su.w * su.h, 0, one);
+            GSPGPU_FlushDataCache(f + (size_t)su.w * su.h, (u32)one);
+        }
+    } else {
+        GSPGPU_InvalidateDataCache(left, (u32)one);
+        memcpy(f, left, one);
+        if (su.both && right) {
+            GSPGPU_InvalidateDataCache(right, (u32)one);
+            memcpy(f + (size_t)su.w * su.h, right, one);
+        } else if (su.both) {
+            memset(f + (size_t)su.w * su.h, 0, one);
+        }
     }
     inLinear[count] = lin;
     cams[count] = (u8)cam;
@@ -104,8 +143,8 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
     if (count == 1) { tFirst = tLast; tickFirst = tick; }
     tus[count - 1] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
     return true;
-
 }
+
 
 bool recAdd(const u16 *left, const u16 *right) { return addFrame(left, right, 0, 0); }
 bool recAddCam(const u16 *frame, int cam, u64 tick) { return addFrame(frame, NULL, cam ? 1 : 0, tick); }

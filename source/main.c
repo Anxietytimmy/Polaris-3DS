@@ -1191,6 +1191,7 @@ int main(void)
         STEP("frame begin", 0, 0);
         if (hp >= 0) renderBeginFrameNow();
         else renderBeginFrame();
+        recFlushCopies();
         hfrService(&s, hp);
         u64 f1 = svcGetSystemTick();
         STEP("frame begun", 0, 0);

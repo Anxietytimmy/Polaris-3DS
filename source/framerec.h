@@ -8,7 +8,7 @@
 #define REC_MAX_FRAMES    4096
 // Heap reserved for app (6MB)
 #define REC_RESERVE_BYTES (6u * 1024 * 1024)
-// 4MB of linear reserved. Once frames fill heap, we write into linear
+// 4MB of linear reserved. Write into linear first, then heap
 // Not super useful for O3DS but its especially useful on N3DS on 178MB, since we are limited to ~96MB of heap.
 #define REC_LINEAR_RESERVE (4u * 1024 * 1024)
 
@@ -37,5 +37,6 @@ u32 recTimeMs(int i);
 u32 recTimeUs(int i);
 void recStatusText(char *out, size_t n);
 void recClear(void);
+void recFlushCopies(void);
 
 #endif
