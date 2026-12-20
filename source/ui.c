@@ -65,7 +65,6 @@ static int focus = 0;
 static int infoPage = 0;
 static int tabBeforeCal = TAB_CAMERA;
 static bool dirty = true;
-static char status1[48], status2[48];
 static char infoText[640], galText[320];
 static char galStatus[64];
 static int galTab = GTAB_PHOTOS;
@@ -211,12 +210,6 @@ static void setText(char *dst, size_t n, const char *src)
     if (strncmp(dst, src, n - 1) == 0) return;
     snprintf(dst, n, "%s", src);
     dirty = true;
-}
-
-void uiSetStatus(const char *line1, const char *line2)
-{
-    setText(status1, sizeof status1, line1);
-    setText(status2, sizeof status2, line2);
 }
 
 void uiSetInfo(const char *t)
@@ -443,15 +436,6 @@ static int wrapText(const char *src, float scale, float maxW, char out[][64], in
     return n;
 }
 
-
-static int countLines(const char *s)
-{
-    if (!*s) return 0;
-    int n = 1;
-    for (; *s; s++) if (*s == '\n' && s[1]) n++;
-    return n;
-}
-
 void uiDrawCamera(const Settings *s)
 {
     dirty = false;
@@ -508,10 +492,7 @@ void uiDrawCamera(const Settings *s)
             for (int i = 0; i < n; i++)
                 text(lines[i], i < INFO_ROWS ? 10 : 165, INFO_Y + (i % INFO_ROWS) * INFO_LINE_H, 0.42f, COL_TEXT, 0, INFO_COL_W);
         }
-    } else {
-        text(status1, 10, 180, 0.42f, COL_DIM, 0, SCR_W - 20);
-        text(status2, 10, 193, 0.42f, COL_DIM, 0, SCR_W - 20);
-    }
+    } 
 
     // Buttons
     button(BTN_X[0], BTN_W[0], "Gallery", COL_BTN, COL_TEXT);

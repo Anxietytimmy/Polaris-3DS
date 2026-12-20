@@ -6,6 +6,7 @@
 #include <citro2d.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include "settings.h"
 #include "layout.h"
 #include "render.h"
@@ -65,6 +66,17 @@ static C3D_Tex thrTex[2];      // [0] Bayer (4x4 repeated), [1] blue noise
 static bool thrOk[2] = { false, false };
 static bool thrTried = false;
 
+// Status text on the top screen
+#define ST_TW 32
+#define ST_TH 1024
+#define ST_H 30
+static C3D_Tex stTex;
+static C3D_RenderTarget *stTarget = NULL;
+static bool stTried = false, stDirty = false, stShown = false;
+static C2D_TextBuf stBuf = NULL;
+static char stLine[2][64];
+
+
 // Create render targets, also check for 800px
 static void createTarget(bool wide)
 {
@@ -74,6 +86,7 @@ static void createTarget(bool wide)
     C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
     // Flip 90 degrees because 3ds screens are weird
     Mtx_OrthoTilt(&projection, 0.0f, screenW, (float)TOP_H, 0.0f, 0.0f, 1.0f, true);
+    stDirty = true;
 }
 
 // Hey man can we just set a flag or smth
@@ -190,6 +203,9 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
 
 void renderExit(void)
 {
+    if (stTarget) { C3D_RenderTargetDelete(stTarget);
+    C3D_TexDelete(&stTex); stTarget = NULL; }
+    if (stBuf) { C2D_TextBufDelete(stBuf); stBuf = NULL;}
     for (int i = 0; i < NUM_FX; i++)
         if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
@@ -675,6 +691,89 @@ static void ditherPass(int src, float r[][4], int nr)
     blendNormal();
 }
 
+void renderSetStatus(const char *line1, const char *line2)
+{
+    const char *l[2] = { line1 ? line1 : "", line2 ? line2 : "" };
+    for (int i = 0; i < 2; i++)
+        if (strncmp(stLine[i], l[i], sizeof stLine[i] - 1)) { snprintf(stLine[i], sizeof stLine[i], "%s", l[i]); stDirty = true; }
+}
+
+static bool statusReady(void)
+{
+    if (stTried) return stTarget != NULL;
+    stTried = true;
+    stBuf = C2D_TextBufNew(256);
+    if (!stBuf || !C3D_TexInitVRAM(&stTex, ST_TW, ST_TH, GPU_RGBA8)) return false;
+    stTarget = C3D_RenderTargetCreateFromTex(&stTex, GPU_TEXFACE_2D, 0, -1);
+    if (!stTarget) { C3D_TexDelete(&stTex); return false; }
+    C3D_TexSetFilter(&stTex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&stTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    return true;
+}
+
+// Text box
+static void statusDraw(void)
+{
+    stDirty = false;
+    stShown = stLine[0][0] || stLine[1][0];
+    float px = renderIsWide() ? 2.0f : 1.0f;
+    C2D_TextBufClear(stBuf);
+    C2D_Prepare();
+    C2D_SceneBegin(stTarget);
+    C2D_SceneSize(ST_H, (u32)screenW, true);
+    C3D_SetViewport(0, 0, ST_H, (u32)screenW);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL);   
+    // Clear in draw order, transparent
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C2D_DrawRectSolid(0.0f, 0.0f, 0.5f, screenW, ST_H, 0);
+    C2D_Flush();
+    if (stShown) {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+        C2D_Text t[2];
+        float sc = 0.45f, w[2] = { 0, 0 }, maxW = 0.0f;
+        int n = 0;
+        for (int i = 0; i < 2; i++) {
+            if (!stLine[i][0]) continue;
+            C2D_TextParse(&t[n], stBuf, stLine[i]);
+            C2D_TextOptimize(&t[n]);
+            float h;
+            C2D_TextGetDimensions(&t[n], sc, sc, &w[n], &h);
+            if (w[n] > 388.0f) w[n] = 388.0f;
+            if (w[n] > maxW) maxW = w[n];
+            n++;
+        }
+        float top = n == 2 ? 1.0f : 15.0f;
+        C2D_DrawRectSolid(4.0f * px, top, 0.5f, (maxW + 8.0f) * px, ST_H - 1.0f - top, C2D_Color32(0, 0, 0, 0xA8));
+        for (int i = 0; i < n; i++) {
+            float full;
+            C2D_TextGetDimensions(&t[i], sc, sc, &full, NULL);
+            float s = full > 388.0f ? sc * 388.0f / full : sc;   // squeeze lines that don't fit
+            u32 col = (n == 2 && i == 1) ? C2D_Color32(0xC8, 0xC8, 0xCC, 0xFF) : C2D_Color32(0xF2, 0xF2, 0xF2, 0xFF);
+            C2D_DrawText(&t[i], C2D_WithColor, 8.0f * px, (n == 2 ? 1.0f + 13.0f * i : 15.0f), 0.5f, s * px, s, col);
+        }
+        C2D_Flush();
+    }
+    uiDrawn = true;   
+}
+
+// Paste the strip over the bottom of the picture
+static void drawStatus(void)
+{
+    if (!stShown || !stTarget) return;
+    C3D_TexBind(0, &stTex);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+    float r[4] = { 0.0f, (float)(TOP_H - ST_H), screenW, (float)ST_H };
+    TcMap m = { 0.0f, 0.0f, 1.0f / ST_TW, 1.0f / ST_TH };
+    fbQuad(r, m, m);
+    blendNormal();
+    useTexture(false);
+}
+
+
 //The Word that describes this is redacted
 static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
 {
@@ -722,7 +821,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     }
     useTexture(false);
 
-    if (fbSide) { drawIndicators(s, px); return; }
+    if (fbSide) { drawIndicators(s, px); drawStatus(); return; }
  
     // Anything outside our region gets masked
     float right = view.originX + view.dispW;
@@ -745,10 +844,12 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
 
     // Set camera indicator when both cameras are set.
     drawIndicators(s, px);
+    drawStatus();
 }
 
 void renderFrame(const Settings *s)
 {
+    if (stDirty && statusReady()) statusDraw();
     restoreState();
     // get 3D slider states
     if (s->mode == MODE_3D && stereoOn)

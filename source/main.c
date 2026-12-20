@@ -92,11 +92,11 @@ static void applyImageSettings(const Settings *s)
 {
     // 3DS is weird, but basically auto exposure enabled makes settings more so a bias, while disabling it just locks to whatever
     u32 sel = activeSelect(s);
-    CAMU_SetAutoExposure(sel, s->autoExp);
+    CAMU_SetAutoExposure(sel, s->autoExp && s->mode !=MODE_HFR);
     CAMU_SetExposure(sel, (s8)s->exposure);
     CAMU_SetWhiteBalance(sel, WBS[s->wb].wb);
     CAMU_SetAutoWhiteBalance(sel, s->wb == 0);
-    CAMU_SetNoiseFilter(sel, s->noise);
+    CAMU_SetNoiseFilter(sel, s->noise && s->mode !=MODE_HFR);
 }
 
 // Buffer and stream restarts since the last good frame
@@ -408,11 +408,11 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     if (!canWide) snprintf(out, n, "400px (Unavailable on 2DS)");
     break;
 
-    case M_AE: snprintf(out, n, "%s", s->autoExp ? "On" : "Off"); break;
+    case M_AE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : s->autoExp ? "On" : "Off"); break;
     case M_EXP: snprintf(out, n, "%+d", s->exposure); break;
     case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "30FPS (HFR)" : RATES[s->rate].name); break;
-    case M_NOISE: snprintf(out, n, "%s", s->noise ? "On" : "Off"); break;
+    case M_NOISE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : s->noise ? "On" : "Off"); break;
     case M_DIST: snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
     case M_CAL: snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
@@ -965,7 +965,7 @@ int main(void)
                 restartStream(&s);
                 lastFrameMs = osGetTime();
             }
-            uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
+            renderSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
             if (uiNeedsDraw()) {
                 STEP("no frame: UI only draw", 0, 0);
                 renderBeginFrame();
@@ -1153,7 +1153,7 @@ int main(void)
 
         // Status lines on the bottom screen (alignMsg starts with a space from the old text menu)
         hfrShow:
-        uiSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
+        renderSetStatus(alignMsg[0] == ' ' ? alignMsg + 1 : alignMsg, photoStatusText());
 
         // HFR: draw the oldest waiting frame, once a vblank has passed since the last one
         int hp = -1;

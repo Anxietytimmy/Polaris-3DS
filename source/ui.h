@@ -45,7 +45,6 @@ int  uiInfoPage(void);
 void uiToggleCalibration(void);
 
 
-void uiSetStatus(const char *line1, const char *line2);  
 void uiSetInfo(const char *text);  
 void uiSetGallery(const char *text); 
 void uiSetGalleryStatus(const char *line);
