@@ -17,7 +17,8 @@ typedef enum {
     UI_PHOTO,
     // To/From gallery       
     UI_GALLERY,     
-    UI_ALIGN,       
+    UI_ALIGN,      
+    UI_GIF, 
     UI_GAL_PREV,   
     UI_GAL_NEXT,
     UI_GAL_TAB,
@@ -51,6 +52,7 @@ void uiSetGalleryStatus(const char *line);
 int uiGalleryTab(void);
 void uiSetGalleryTab(int tab);
 void uiSetGallerySave(int state);
+void uiSetRecording(bool on);
 
 void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int focus);
 void uiPromptClose(void);

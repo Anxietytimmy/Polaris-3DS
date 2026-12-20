@@ -40,6 +40,9 @@
 #define COL_DIM C2D_Color32(0x8E, 0x8E, 0x93, 0xFF)
 #define COL_ON_BG C2D_Color32(0x0C, 0x44, 0x7C, 0xFF)
 #define COL_ON_TEXT C2D_Color32(0xB5, 0xD4, 0xF4, 0xFF)
+#define COL_GALLERY C2D_Color32(0x2E, 0x9E, 0x4F, 0xFF)
+#define COL_GIF C2D_Color32(0x23, 0x6B, 0xD4, 0xFF)
+
 
 // Settings per tab
 static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Post",  "Dual/3D", "Info" };
@@ -70,6 +73,7 @@ static char galStatus[64];
 static int galTab = GTAB_PHOTOS;
 static const char *const GTAB_NAMES[NUM_GTABS] = { "Photos", "RAM", "Info" };
 static int galSave = 0;
+static bool recording = false;
 
 static const int GBTN3_X[3] = { 6, 102, 224 }, GBTN3_W[3] = { 90, 116, 90 };
 static const int GBTN4_X[4] = { 6, 60, 174, 266 }, GBTN4_W[4] = { 48, 108, 86, 48 };
@@ -224,6 +228,7 @@ void uiSetGalleryStatus(const char *t) { setText(galStatus, sizeof galStatus, t)
 int  uiGalleryTab(void) { return galTab; }
 void uiSetGalleryTab(int t) { if (t >= 0 && t < NUM_GTABS && t != galTab) { galTab = t; dirty = true; } }
 void uiSetGallerySave(int st) { if (st != galSave) { galSave = st; dirty = true; } }
+void uiSetRecording(bool on) { if (on != recording) { recording = on; dirty = true; } }
 
 void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int focus)
 {
@@ -276,7 +281,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
         }
         for (int i = 0; i < 3; i++)
             if (inRect(px, py, BTN_X[i], BTN_Y, BTN_W[i], BTN_H)) {
-                a.kind = i == 0 ? UI_GALLERY : i == 1 ? UI_PHOTO : UI_ALIGN;
+                a.kind = i == 0 ? UI_GALLERY : i == 1 ? UI_PHOTO : UI_GIF;
                 return a;
             }
         for (int r = 0; r < rows; r++) {
@@ -495,9 +500,9 @@ void uiDrawCamera(const Settings *s)
     } 
 
     // Buttons
-    button(BTN_X[0], BTN_W[0], "Gallery", COL_BTN, COL_TEXT);
+    button(BTN_X[0], BTN_W[0], "Gallery", COL_GALLERY, COL_TEXT);
     button(BTN_X[1], BTN_W[1], "Take photo", COL_PRIMARY, COL_TEXT);
-    button(BTN_X[2], BTN_W[2], "Align", COL_BTN, isStereo(s) ? COL_TEXT : COL_DIM);
+    button(BTN_X[2], BTN_W[2], recording ? "Stop GIF" : "GIF", COL_GIF, COL_TEXT);
 }
 
 // Get appropriate badge for thumbnail

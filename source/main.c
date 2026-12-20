@@ -428,8 +428,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 
     case M_AE: snprintf(out, n, "%s", s->mode == MODE_HFR ? (s->autoExp ? "Lock after 1s" : "Off (manual)") : s->autoExp ? "On" : "Off"); break;
     case M_EXP:
-    if (s->mode == MODE_HFR && s->autoExp) snprintf(out, n, "%+d (HFR)", HFR_EXPOSURE);
-    else snprintf(out, n, "%+d", s->exposure);  break;
+    if (s->mode == MODE_HFR && s->autoExp) snprintf(out, n, "%+d (HFR)", HFR_EXPOSURE); else snprintf(out, n, "%+d", s->exposure);  break;
     case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "30FPS (HFR)" : RATES[s->rate].name); break;
     case M_NOISE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : s->noise ? "On" : "Off"); break;
@@ -914,7 +913,7 @@ int main(void)
         // Settings are locked while a low light shot is running
         if (recActive()) {
             // L/R again stops recording
-            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
+            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO || ua.kind == UI_GIF) {
                 recStop("stopped");
                 if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
                 recStatusText(alignMsg, sizeof alignMsg);
@@ -927,13 +926,24 @@ int main(void)
                 if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
-            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO) {
-                if (s.saveRam == SAVE_FRAMES) recPending = true;
+            bool wantRec = (kDown & KEY_L) || ua.kind == UI_GIF;
+            bool wantShot = (kDown & KEY_R) || ua.kind == UI_PHOTO;
+            if (wantRec || wantShot) {
+                if (wantRec || s.saveRam == SAVE_FRAMES) {
+                    recPending = true;
+                    // Setup cameras before recording
+                    if (s.mode == MODE_HFR) {
+                        applyImageSettings(&s);
+                        snprintf(alignMsg, sizeof alignMsg, " HFR: setting up cameras...");
+                    }
+                }
                 else photoPending = true;
             }
         }
+
         if (restart) restartStream(&s);
         hfrAeUpdate(&s);
+        uiSetRecording(recActive() || recPending);
         if (kDown) { uiInvalidate(); refreshInfo(&s); }
 
 

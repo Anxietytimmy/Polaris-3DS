@@ -2,8 +2,12 @@
 #include <3ds/allocator/mappable.h>
 
 #define HEAP_AREA_MAX (OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN)  
-// 24MB minimum
-#define LINEAR_MIN    (24u * 1024 * 1024)
+
+// 16MB Photo save + 12MB app processes
+#define HEAP_KEEP (28u * 1024 * 1024)
+
+// 10MB Minimum 
+#define LINEAR_MIN (16u * 1024 * 1024)
 
 extern char *fake_heap_start;
 extern char *fake_heap_end;
@@ -25,14 +29,13 @@ void __system_allocateHeaps(void)
     svcCloseHandle(reslimit);
     u32 remaining = (u32)(maxCommit - curCommit) & ~0xFFFu;
 
-    // Linear given a fixed amount while the rest is heap, anything left over flows back into linear
-    u32 linear = LINEAR_MIN;
-    if (linear > remaining / 2) linear = (remaining / 2) & ~0xFFFu;
-    u32 heap = remaining - linear;
-    if (heap > HEAP_AREA_MAX) {
-        heap = HEAP_AREA_MAX;
-        linear = remaining - heap;
-    }
+    // Fixed amount for heap, linear gets remaning
+    // Frame saving is faster in linear
+    u32 heap = HEAP_KEEP;
+    if (remaining < heap + LINEAR_MIN) heap = remaining > 2 * LINEAR_MIN ? remaining - LINEAR_MIN : remaining / 2;
+    if (heap > HEAP_AREA_MAX) heap = HEAP_AREA_MAX;
+    heap &= ~0xFFFu;
+    u32 linear = remaining - heap;
     __ctru_heap_size = heap;
     __ctru_linear_heap_size = linear;
 
