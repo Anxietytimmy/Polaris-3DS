@@ -10,10 +10,10 @@
 - Stack camera frames for enhanced quality and noise reduction in low light conditions
 - Take 3D images using the outer cameras (N2DSXL and 2DS unavalible)
 - Use data from both outer cameras to extend the field of view in Dual mode.
-- Extension depends on distance to subject and 3DS model.
 - Take pictures from both an outer and the inner camera simultaniously.
 - Save images as JPG, PNG or RAW (.DNG).
 - Save GIFs from frames dumped into memory.
+- (EXPERIMENTAL) Save 60FPS Gifs.
 - Apply various effects to images, simple ones like color filters to denoising and dithering effects
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
