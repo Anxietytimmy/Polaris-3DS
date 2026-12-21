@@ -76,6 +76,7 @@
 - N3DS can generally keep up around 512x384-400x240, while O3DS needs 320x240 to keep up
 - Auto exposure, Noise filtering, and manual exposure are all either disabled or set to their lowest value
 - Otherwise, the cameras will miss the 16.6ms deadline.
+- When taking a capture, the cameras will recalibrate before recording begins for about a second to ensure capture timings can be as short as possible.
 
 ## Camera settings
 ### Camera
@@ -241,3 +242,18 @@
 
 ### Notification LED
 - Flashing Blue indicates saving data, Red indicates RAM frames and orange indicates low light stacking.
+
+## What do I download?
+- The .3DSX is for people who only use the HB Launcher, it is identtical in features to the normal .cia
+- The .CIA contains the same as the .3DSX, but installed to the home menu.
+- Extended memory uses the 80MB and 172MB Memory modes avalible for Apps on N3DS/O3DS
+- Extended memory will take longer to boot, however GIF recording will have more memory and thus be able to save longer clips.
+- Extended will also allow for better performance as we have more linear memory to use for recording.
+
+## Memory allocation
+- 6MB VRAM (All)
+- 28.6MB + 35.5MB (O3DS 64MB)
+- 28.6MB + 51.9MB (O3DS 80MB)
+- 28.6MB + 97MB (N3DS 124MB)
+- 53.2MB + 127.7MB (N3DS 172MB)
+- Linear memory breaks above 128MB normally, so its the most we can get for now.
