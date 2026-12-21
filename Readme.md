@@ -1,4 +1,6 @@
 # Polaris-3DS
+![Logo](res/logonah.jpg)
+
 ![Screenshot](res/Combined.bmp)
 
 - A 3/2DS camera app with nice features
