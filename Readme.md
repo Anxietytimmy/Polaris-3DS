@@ -3,6 +3,12 @@
 
 ![Screenshot](res/Combined.bmp)
 
+<p align="center"> 
+  <a href="https://github.com/Anxietytimmy/Polaris-3DS/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Anxietytimmy/Polaris-3DS?style=flat-square&color=8fa3b3"></a>
+  <img alt="New 3DS and 3DS" src="https://img.shields.io/badge/platform-New%203DS%20%7C%203DS-c4453a?style=flat-square">
+  <a href="https://ko-fi.com/chrononsyndrome"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-FF5E5B?logo=kofi&logoColor=white&style=flat-square"></a>
+</p>
+
 - A 3/2DS camera app with nice features
 
 ## Feautures
