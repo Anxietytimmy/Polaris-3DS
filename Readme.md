@@ -19,6 +19,17 @@
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
 - Use the IR LED on N3DS Models for surpringly good night vision.
 
+## Controls
+- R takes a picture
+- L takes a GIF/Saves frames to memory
+- A forces an alignment of the current view
+- Y switches the current camera.
+- X switches the horizontal resolution.
+- Start = break;
+- Dpad/Circle pad moves around the UI
+- Touch is supported
+- A gallery, photo and gif buttons are displayed, controlling their respective functions
+
 ## Modes
 ### Single Camera
 - Use one of the 3 cameras to take images with manual control.
@@ -55,6 +66,17 @@
 - Insert will instead save them seperately.
 - Low light stacking is disabled in this mode. 
 
+### HFR (Experimental)
+- Only avalible using the outer cameras.
+- Normally on 3DS, when two cameras are active they are "vsynced" together. 
+- However, there is nothing stopping you from giving them an offset.
+- This mode deliberately offsets the camera by 16.6~ms.
+- While this results in an odd viewfinder, we can use it to save pseudo 60fps content.
+- However, saving this quickly becomes an issue for performance.
+- N3DS can generally keep up around 512x384-400x240, while O3DS needs 320x240 to keep up
+- Auto exposure, Noise filtering, and manual exposure are all either disabled or set to their lowest value
+- Otherwise, the cameras will miss the 16.6ms deadline.
+
 ## Camera settings
 ### Camera
 - Choses which camera is currently active. 
@@ -86,7 +108,6 @@
 - Face tracking on N3DS is facilitated in low light conditions by an Infrared LED on the side of the front camera.
 - This also results in the front camera on these models being extremely sensitive to infrared light
 - Not only does this result in some very intersting captures outdoors, but it also meanas that a surpringly good night vision experience.
-- 
 
 ## Image settings
 ### Auto Exposure/Exposure
@@ -94,12 +115,15 @@
 - As of right now, I haven't found a way to manually set exposure/ISO values, so this is as close as it gets
 - When using auto exposure, the exposure setting acts as a bias, while without it, it can sometimes influence the final image
 - However most of the time it seems to just do nothing at all except when set to a positive value
+- In HFR mode, it is enabled for one second before locking, with Manual set to -5.
+
 ### White Balance
  - Allows the user to have WB be automatically set or manually set to a desired value
 
 ### Noise Filter
 - Toggles the camera's default Noise Filter on or off
 - Off can reduce the time taken when writing images and is recommend to be off for stacking
+- Forced off for HFR.
 
 ### Gif Size
 - Save GIFS as full size or half size
@@ -108,6 +132,10 @@
 ### Clear after save
 - Controls how the user is prompted after saving a series of frames.
 - Ask prompts the user, Always will clear, and never is self explainitory.
+
+### HFR Align
+- Controls if Gifs are aligned in post, similar to auto align when using HFR.
+- If this is not enabled, then the image will shift perspectives constantly, especially the closer an object is.
 
 ## Photo settings
 ### Low Light
@@ -127,10 +155,6 @@
 ### Save to
 - Sets save location, either the SD card or RAM
 - RAM has 16MB for saving images, only really inteded for testing.
-- RAM Frames will take as many frames as possible until the memory is full, the images can then be dumped into the SD card if desired.
-- Recording frames into memory will allow the user to then save them as a GIF.
-- The amount of frames is entirely dependent on the chosen photo mode, resolution and memory mode
-- O3DS supports 64 or 80MB modes, while N3DS supports 124 or 178MB modes.
 
 ### Shutter sound
 - Sets if the shutter sound is active or not
@@ -187,6 +211,16 @@
 - VRAM usage
 - Linear/Heap usage
 - Baseline values for pixel data
+
+### Saving
+- Displays current ram usage
+- HFR data
+- GIF recording data
+- Time taken for ecoding/saving/post process
+
+### HFR Timing
+- Displays the time taken for frames to arrive
+- Also shows errors, skipped draws, and desync events.
 
 ### Gallery
 ### Photos
