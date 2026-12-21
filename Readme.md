@@ -1,6 +1,5 @@
 # Polaris-3DS
-![Top Screenshot](res/Top_SCR.bmp)
-![Bottom Screenshot](res/Bot_SCR.bmp)
+![Screenshot](res/Combined.bmp)
 
 - A 3/2DS camera app with nice features
 
