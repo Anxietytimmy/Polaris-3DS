@@ -11,7 +11,6 @@ int galleryIndex(void);
 const char *galleryKey(int i);      
 void gallerySelect(int i);
 void galleryStatusLine(char *out, size_t n);
-void galleryStep(int dir);
 void galleryInfoText(char *out, size_t n);
 bool galleryPictureSize(int *w, int *h);
 bool galleryIsStereo(void);

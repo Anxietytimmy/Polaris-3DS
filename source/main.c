@@ -42,7 +42,7 @@
 #define HFR_EXPOSURE -5
 
 // log stages of live alignment
-#define STEP(fmt, a, b) do { if (liveDbgFrames > 0) liveAlignLog(fmt, a, b); } while (0)
+#define STEP(fmt, a, b) do { if (LIVE_DEBUG_LOG && liveDbgFrames > 0) liveAlignLog(fmt, a, b); } while (0)
 
 
 //Fair warning

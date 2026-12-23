@@ -11,36 +11,6 @@
 #define AA_MAX_H 192
 static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
 
-// Wouldn't be me without some A11 bullshit
-static inline u32 sadRow(const u8 *a, const u8 *b, int n)
-{
-    u32 c0 = 0, c1 = 0;
-    int x = 0;
-#if defined(__arm__) && !defined(__thumb__)
-    // Two totals so each usada8 doesn't wait on the one before it
-    for (; x + 8 <= n; x += 8) {
-        u32 a0, a1, b0, b1;
-        memcpy(&a0, a + x, 4); memcpy(&a1, a + x + 4, 4);
-        memcpy(&b0, b + x, 4); memcpy(&b1, b + x + 4, 4);
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(a0), "r"(b0));
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c1) : "r"(a1), "r"(b1));
-    }
-    if (x + 4 <= n) {
-        u32 va, vb;
-        memcpy(&va, a + x, 4);
-        memcpy(&vb, b + x, 4);
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(va), "r"(vb));
-        x += 4;
-    }
-#endif
-    for (; x < n; x++) {
-        int d = (int)a[x] - (int)b[x];
-        c0 += (u32)(d < 0 ? -d : d);
-    }
-    return c0 + c1;
-}
-
-
 // (r*2 + g + b in 565 -> 156)
 static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
 {
@@ -76,6 +46,7 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
         }
 }
 
+// Wouldn't be me without some A11 bullshit
 // out[k] += SAD(a, b - k) for k = 0..3
 static inline void sadRow4(const u8 *a, const u8 *b, int n, u32 *out)
 {

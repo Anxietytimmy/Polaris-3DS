@@ -39,7 +39,6 @@ void uiExit(void);
 UiAction uiCameraInput(const Settings *s, u32 kDown);
 UiAction uiGalleryInput(u32 kDown);
 
-int  uiTab(void);
 // 0 = stats, 1 = calibration
 int  uiInfoPage(void);         
 // Select     

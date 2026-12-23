@@ -19,6 +19,11 @@ void liveAlignCancel(void);
 void liveAlignExit(void); 
 
 // Write debug logs when active
+#define LIVE_DEBUG_LOG 0
+#if LIVE_DEBUG_LOG
 void liveAlignLog(const char *fmt, int a, int b);
+#else
+#define liveAlignLog(fmt, a, b) ((void)(fmt), (void)(a), (void)(b))
+#endif
 extern int liveDbgFrames;  
 #endif

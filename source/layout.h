@@ -39,7 +39,6 @@ void applyXf(const Affine *m, float x, float y, float *ox, float *oy);
 // Focal length in pixels
 float focalPx(void);
 // Camera shift in pixels
-float parallaxPx(float distMm);
 // Right camera shift
 float currentShift(const Settings *s);;
 

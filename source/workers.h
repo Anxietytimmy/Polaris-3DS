@@ -28,7 +28,6 @@
 
 void workersInit(void);
 void workersExit(void);
-int workersCount(void);
 bool workersHasCore(int core);
 
 

@@ -170,6 +170,36 @@ static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || 
 static inline u32 recip31(u32 d) { return 0x7FFFFFFFu / d + 1u;}
 static inline u32 mulDiv(u32 x, u32 m) { return (u32)(((u64)x * m) >> 31); }
 
+// usada8: acc + |a - b| of all 4 bytes in one instruction
+static inline u32 usad8(u32 a, u32 b, u32 acc)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    __asm__("usada8 %0, %1, %2, %0" : "+r"(acc) : "r"(a), "r"(b));
+#else
+    for (int k = 0; k < 32; k += 8) {
+        int d = (int)((a >> k) & 255) - (int)((b >> k) & 255);
+        acc += (u32)(d < 0 ? -d : d);
+    }
+#endif
+    return acc;
+}
+static inline u32 load32(const void *p) { u32 v; __builtin_memcpy(&v, p, 4); return v; }
+
+// Sum of |a - b| over n bytes
+static inline u32 sadRow(const u8 *a, const u8 *b, int n)
+{
+    // Two totals so each usada8 doesn't stall on the one before
+    u32 c0 = 0, c1 = 0;
+    int x = 0;
+    for (; x + 8 <= n; x += 8) {
+        c0 = usad8(load32(a + x), load32(b + x), c0);
+        c1 = usad8(load32(a + x + 4), load32(b + x + 4), c1);
+    }
+    if (x + 4 <= n) { c0 = usad8(load32(a + x), load32(b + x), c0); x += 4; }
+    for (; x < n; x++) { int d = (int)a[x] - (int)b[x]; c0 += (u32)(d < 0 ? -d : d); }
+    return c0 + c1;
+}
+
 typedef struct { float a, b, c, d, tx, ty; } Affine;
 static const Affine IDENTITY = { 1, 0, 0, 1, 0, 0 };
 

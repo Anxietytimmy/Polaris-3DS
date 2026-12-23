@@ -128,8 +128,6 @@ void irledExit(void)
 }
 
 bool irledSupported(void) { return supported; }
-bool irledOn(void) { return active; }
-
 bool irledSet(bool on)
 {
     wanted = on && supported;

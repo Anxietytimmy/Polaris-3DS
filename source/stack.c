@@ -14,22 +14,21 @@
 // How much a frame can shift from the previous one visually and still count towards the final result
 #define STACK_MAX_SHIFT 48
 
-static u32 *accRB = NULL;
-static u16 *accG = NULL;
-static u8 *accN = NULL;
+// 8 bytes per pixel is good enough, saves us 2 memory accesses
+typedef struct { u32 rb, gn; } Acc;
+#define ACC_ONE (1u << 24)
+static Acc *acc = NULL;
 static int sW, sH, target, added, skipped;
-#define ACC_R(i) (accRB[i] & 0xFFFFu)
-#define ACC_B(i) (accRB[i] >> 16)
+#define ACC_R(i) (acc[i].rb & 0xFFFFu)
+#define ACC_B(i) (acc[i].rb >> 16)
+#define ACC_G(i) (acc[i].gn & 0xFFFFu)
+#define ACC_N(i) ((int)(acc[i].gn >> 24))
 
 // Free and reset image data
 void stackAbort(void)
 {
-    free(accRB); 
-    free(accG); 
-    free(accN);
-    accRB = NULL;
-    accG = NULL;
-    accN = NULL;
+    free(acc);
+    acc = NULL;
     added = skipped = target = 0;
 }
 
@@ -38,10 +37,8 @@ bool stackBegin(int w, int h, int frames)
     stackAbort();
     size_t n = (size_t)w * h;
     if (frames > 255) frames = 255;
-    accRB = calloc(n, sizeof(u32));
-    accG = calloc(n, sizeof(u16));
-    accN = calloc(n, sizeof(u8));
-    if (!accRB || !accG || !accN) { stackAbort(); return false; }
+    acc = calloc(n, sizeof(Acc));
+    if (!acc) return false;
     sW = w; sH = h; target = frames;
     return true;
 }
@@ -110,19 +107,17 @@ static void accumulateRows(int start, int end, int slot, void *arg)
         const u32 *rb0 = rowRBs[cur], *rb1 = rowRBs[cur ^ 1];
         const u16 *g0 = rowGs[cur], *g1 = rowGs[cur ^ 1];
         if (fy) shiftRow(img + (y + iy + 1) * sW, xa, xb, ix, fx, rowRBs[cur ^ 1], rowGs[cur ^ 1]);
-        size_t o = (size_t)y * sW;
+        Acc *a = acc + (size_t)y * sW;
         if (fy == 0) {
             for (int x = xa; x < xb; x++) {
-                accRB[o + x] += rb0[x];
-                accG[o + x] += g0[x];
-                accN[o + x]++;
+                a[x].rb += rb0[x];
+                a[x].gn += g0[x] + ACC_ONE;
             }
         } else {
             u32 wf = (u32)fy, wi = 256 - wf;
             for (int x = xa; x < xb; x++) {
-                accRB[o + x] += lerpRB(rb0[x], rb1[x], wf);
-                accG[o + x] += (u16)((g0[x] * wi + g1[x] * wf + 128) >> 8);
-                accN[o + x]++;
+                a[x].rb += lerpRB(rb0[x], rb1[x], wf);
+                a[x].gn += ((g0[x] * wi + g1[x] * wf + 128) >> 8) + ACC_ONE;
             }
             cur ^= 1;
         }
@@ -156,7 +151,7 @@ static void accumulate(const u16 *img, float dx, float dy)
 
 bool stackAdd(const u16 *frame)
 {
-    if (!accRB) return false;
+    if (!acc) return false;
     if (added == 0) {
         // Use the first frame as a refernce for all others
         alignSetReference(frame, sW, sH);  
@@ -217,18 +212,18 @@ static float buildBoostLut(u16 *lut, size_t n, int frames)
     memset(hist, 0, sizeof hist);
     size_t counted = 0;
     for (size_t i = 0; i < n; i++) {
-        int c = accN[i];
+        int c = ACC_N(i);
         if (!c) continue;
-        int r = avg12(ACC_R(i), c), g = avg12(accG[i], c), b = avg12(ACC_B(i), c);
+        int r = avg12(ACC_R(i), c), g = avg12(ACC_G(i), c), b = avg12(ACC_B(i), c);
         int m = r > g ? (r > b ? r : b) : (g > b ? g : b);
         hist[m]++; counted++;
     }
     if (!counted) counted = 1;
 
     // Black level 
-    size_t lo = counted / 200, acc = 0;
+    size_t lo = counted / 200, run = 0;
     int black = 0;
-    for (int v = 0; v < LUT_N; v++) { acc += hist[v]; if (acc > lo) { black = v; break; } }
+    for (int v = 0; v < LUT_N; v++) { run += hist[v]; if (run > lo) { black = v; break; } }
     const float toUnit = 1.0f / (float)(LUT_N -1);
     float blackLin = toLinear(black * toUnit);
     if (blackLin > 0.02f) blackLin = 0.02f;         
@@ -243,8 +238,8 @@ static float buildBoostLut(u16 *lut, size_t n, int frames)
     float meanLin = (float)(sumLin / counted);
     if (meanLin < 1e-5f) meanLin = 1e-5f;
 
-    const float target = 0.10f;   
-    float gain = target / meanLin;
+    const float targetLin = 0.10f;   
+    float gain = targetLin / meanLin;
     if (gain > (float)frames) gain = (float)frames;
     if (gain < 1.0f) gain = 1.0f;
 
@@ -269,6 +264,7 @@ static const u8 DITHER4[4][4] = {
 
 static void finishRows(int start, int end, int slot, void *arg)
 {
+    (void)slot;
     const FinishJob *f = (const FinishJob *)arg;
     u8 *rgb = f->rgb;
     const u16 *lut = f->lut;
@@ -277,13 +273,13 @@ static void finishRows(int start, int end, int slot, void *arg)
     
         for (int x = 0; x < sW; x++) {
             size_t i = (size_t)y * sW + x;
-            int c = accN[i];
+            int c = ACC_N(i);
             if (c == 0) {
                 rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = 0;
                 if (f->raw) f->raw[i * 3] = f->raw[i * 3 + 1] = f->raw[i * 3 + 2] = 0;
                 continue;
             }
-            int r = avg12(ACC_R(i), c), g = avg12(accG[i], c), b = avg12(ACC_B(i), c);
+            int r = avg12(ACC_R(i), c), g = avg12(ACC_G(i), c), b = avg12(ACC_B(i), c);
             u32 t = th[x & 3];
             rgb[i * 3 + 0] = (u8)((lut[r] + t) >> 8);
             rgb[i * 3 + 1] = (u8)((lut[g] + t) >> 8);
@@ -300,7 +296,7 @@ static void finishRows(int start, int end, int slot, void *arg)
 
 u8 *stackFinish(int *w, int *h, bool boost, float *gainOut, u16 **rawOut)
 {
-    if (!accRB) return NULL;
+    if (!acc) return NULL;
     size_t n = (size_t)sW * sH;
     u8 *rgb = malloc(n * 3);
     u16 *raw = (rgb && rawOut) ? malloc(n * 3 * sizeof(u16)) : NULL;

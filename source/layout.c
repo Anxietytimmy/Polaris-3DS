@@ -53,7 +53,7 @@ float focalPx(void)
 }
 
 // Given pixel shift between the cameras at a given distance
-float parallaxPx(float distMm)
+static float parallaxPx(float distMm)
 {
     return focalPx() * baselineMm / distMm;
 }

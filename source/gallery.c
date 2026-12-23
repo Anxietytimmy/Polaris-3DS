@@ -480,12 +480,9 @@ static void copyToSlot(AnimSlot *sl)
             continue;
         }
         if (f == 2) {   // 2x2 average
-            for (int y = oy0; y < oy1; y++) {
-                    shrinkPair(sl, y, ex + 2 * ox0, ex + 2 * ox1);
-                    continue;
-                }
+            for (int y = oy0; y < oy1; y++) shrinkPair(sl, y, ex + 2 * ox0, ex + 2 * ox1);
             continue;
-            }
+        }
         u32 m = recip31((u32)(f * f));
         for (int y = oy0; y < oy1; y++)
             for (int x = ox0; x < ox1; x++) {
@@ -1090,14 +1087,6 @@ void galleryRescan(int gifNum)
             break;
         }
     galIdx = pick >= 0 ? pick : (galCount > 0 ? galCount - 1 : 0);
-    galleryLoad(galIdx);
-}
-
-// Step to the next (+1) or previous (-1) photo, wrapping around
-void galleryStep(int dir)
-{
-    if (galCount == 0) return;
-    galIdx = wrap(galIdx + dir, galCount);
     galleryLoad(galIdx);
 }
 

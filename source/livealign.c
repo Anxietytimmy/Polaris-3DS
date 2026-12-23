@@ -19,8 +19,7 @@
 // For some reason, starting live align with 400x240 on O3DS in particular with 3D active causes the entire system to lock up
 // N3DS doesn't have this problem, but on emulation it cries about cache.
 // Log writes to a file, while safe widths falls back to shrinking on the CPU instead. Slower, but functional.
-#define LIVE_DEBUG_LOG  0
-#define GPU_SAFE_WIDTHS 1
+// moved log to header
 
 int liveDbgFrames = 0;      
 static bool dbgArm = false; 
@@ -46,14 +45,12 @@ static void dbg(const char *fmt, int a, int b, int c)
 #define dbg(fmt, a, b, c) do { } while (0)
 #endif
 
+#if LIVE_DEBUG_LOG
 void liveAlignLog(const char *fmt, int a, int b)
 {
-#if LIVE_DEBUG_LOG
     dbg(fmt, a, b, 0);
-#else
-    (void)fmt; (void)a; (void)b;
-#endif
 }
+#endif
 
 #if LIVE_DEBUG_LOG
 // To catch overwrites, fill the oversize with a pattern
@@ -129,10 +126,8 @@ static bool gpuSize(int w, int h, int *ds)
     int d = alignDownsampleFactor(w, h);
     *ds = d;
     if (d != 2 && d != 4) return false;
-#if GPU_SAFE_WIDTHS
     // For some reason, tiled transfers need to be multiples of 32 
     if (w % 32 || (d == 4 && (w / 2) % 32)) return false;
-#endif
     if ((w / 2) % 8 || (h / 2) % 8 || (w / d) % 8 || (h / d) % 8) return false;
     // Tiled -> linear output must be at least 64 wide
     if (w / d < 64) return false;

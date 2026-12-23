@@ -34,7 +34,9 @@ static char gifName[24];
 
 static u8 pal[256][3];
 static int palN;
-static u16 lut[32768]; 
+
+// Shift to u8, takes less cache
+static u8 lut[32768];
 
 typedef struct { int lo, hi; u32 n; int axis, span; } Box;
 
@@ -139,8 +141,8 @@ static void buildPalette(const u32 *hist, u16 *cols)
 
 static inline u8 nearest(int key)
 {
-    u16 v = lut[key];
-    if (v != 0xFFFF) return (u8)v;
+    u8 v = lut[key];
+    if (v != 0xFF) return v;
     int r = ex5(key >> 10), g = ex5((key >> 5) & 31), b = ex5(key & 31);
     int best = 0, bestD = 0x7FFFFFFF;
     for (int i = 0; i < palN; i++) {
@@ -148,7 +150,7 @@ static inline u8 nearest(int key)
         int d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
         if (d < bestD) { bestD = d; best = i; }
     }
-    lut[key] = (u16)best;
+    lut[key] = (u8)best;
     return (u8)best;
 }
 
@@ -189,14 +191,14 @@ static inline void putCode(Out *o, u32 code, int len)
 }
 
 #define HSIZE 8192
-static u32 hKey[HSIZE];
-static u16 hVal[HSIZE];
+// Changed to one word per entry, 32KB instead of 48
+static u32 hTab[HSIZE];
 
 static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h)
 {
     const int CLEAR = 256, EOI = 257;
     int len = 9, top = EOI;
-    memset(hKey, 0, sizeof hKey);
+    memset(hTab, 0, sizeof hTab);
     o->bits = 0; o->nBits = 0; o->blkLen = 0;
     u8 minSize = 8;
     outBytes(o, &minSize, 1);
@@ -207,17 +209,16 @@ static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h)
         for (int x = 0; x < w; x++) {
             int c = row[x];
             if (prefix < 0) { prefix = c; continue; }
-            u32 key = (((u32)prefix << 8) | (u32)c) + 1;
-            u32 hp = (key * 2654435761u) >> 19;
-            while (hKey[hp] && hKey[hp] != key) hp = (hp + 1) & (HSIZE - 1);
-            if (hKey[hp]) { prefix = hVal[hp]; continue; }
+            u32 key = ((u32)prefix << 8) | (u32)c, e;
+            u32 hp = ((key + 1) * 2654435761u) >> 19;
+            while ((e = hTab[hp]) && (e >> 12) != key) hp = (hp + 1) & (HSIZE - 1);
+            if (e) { prefix = (int)(e & 0xFFF); continue; }
             putCode(o, (u32)prefix, len);
-            hKey[hp] = key;
-            hVal[hp] = (u16)++top;
+            hTab[hp] = (key << 12) | (u32)++top;
             if (top >= (1 << len)) len++;
             if (top == 4095) {
                 putCode(o, CLEAR, len);
-                memset(hKey, 0, sizeof hKey);
+                memset(hTab, 0, sizeof hTab);
                 len = 9; top = EOI;
             }
             prefix = c;
@@ -234,6 +235,8 @@ static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h)
 static const u8 BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 
 static inline int to5(int v) { v = v < 0 ? 0 : v > 255 ? 255 : v; return (v * 31 + 128) >> 8; }
+// To5 of -16..271 (pixel + dithering), saves us clamp + mul per channel
+static u8 T5[288];
 
 // Average 2x2
 static void halve(u8 *rgb, int w, int h)
@@ -252,6 +255,7 @@ static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, 
 {
     int dith[16];
     for (int i = 0; i < 16; i++) dith[i] = (BAYER[i] * 2 + 1) * GIF_DITHER / 32 - GIF_DITHER / 2;
+    if (!T5[287]) for (int v = 0; v < 288; v++) T5[v] = (u8)to5(v - 16);
     int x0 = w, y0 = h, x1 = -1, y1 = -1;
     for (int y = 0; y < h; y++) {
         const int *dr = dith + (y & 3) * 4;
@@ -268,8 +272,8 @@ static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, 
                 if (d0 <= GIF_KEEP && d1 <= GIF_KEEP && d2 <= GIF_KEEP) { q[x] = GIF_TRANSP; continue; }
             }
             s[0] = p[0]; s[1] = p[1]; s[2] = p[2];
-            int d = dr[x & 3];
-            int key = (to5(p[0] + d) << 10) | (to5(p[1] + d) << 5) | to5(p[2] + d);
+            const u8 *t5 = T5 + 16 + dr[x & 3];
+            int key = (t5[p[0]] << 10) | (t5[p[1]] << 5) | t5[p[2]];
             q[x] = nearest(key);
             if (rx0 > x) rx0 = x;
             rx1 = x;

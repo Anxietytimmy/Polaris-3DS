@@ -13,7 +13,6 @@ void irledInit(bool allowed);
 void irledExit(void);
 // False on non N3DS/N3DSXL
 bool irledSupported(void);      
-bool irledOn(void);
 // False if power on failed
 bool irledSet(bool on);   
 // update 3D when LED is enabled      

@@ -81,7 +81,20 @@ static void spans(int src, int out, int *s)
     for (int i = 0; i < out; i++) if (s[i + 1] <= s[i]) s[i + 1] = s[i] + 1 <= src ? s[i] + 1 : src;
 }
 
+// Divider for a box, the last two are kept since boxes in a row only come in two sizes
+typedef struct { u32 area[2], m[2]; } BoxDiv;
+static inline u32 boxDiv(BoxDiv *d, u32 area)
+{
+    if (d->area[0] == area) return d->m[0];
+    if (d->area[1] != area) { d->area[1] = area; d->m[1] = recip31(area); }
+    u32 a = d->area[0], m = d->m[0];
+    d->area[0] = area; d->m[0] = d->m[1];
+    d->area[1] = a; d->m[1] = m;
+    return d->m[0];
+}
+
 // average RGB888 to scale to thumbnail size
+// Sums run along whole source rows so memory is read once and in order
 static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
 {
     int ow, oh, xs[THUMB_W + 1], ys[THUMB_H + 1];
@@ -90,23 +103,28 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
     spans(sh, oh, ys);
     int ox = (THUMB_W - ow) / 2, oy = (THUMB_H - oh) / 2;
     memset(out, 0, THUMB_BYTES);
-    for (int y = 0; y < oh; y++)
-        for (int x = 0; x < ow; x++) {
-            u32 r = 0, g = 0, b = 0;
-            for (int yy = ys[y]; yy < ys[y + 1]; yy ++) {
-                const u8 *p = src + ((size_t)yy * stride + xs[x]) * 3;
+    BoxDiv bd = { { 0, 0 }, { 0, 0 } };
+    u32 acc[THUMB_W][3];
+    for (int y = 0; y < oh; y++) {
+        memset(acc, 0, sizeof acc);
+        for (int yy = ys[y]; yy < ys[y + 1]; yy++) {
+            const u8 *p = src + ((size_t)yy * stride + xs[0]) * 3;
+            for (int x = 0; x < ow; x++) {
+                u32 r = 0, g = 0, b = 0;
                 for (int xx = xs[x]; xx < xs[x + 1]; xx++, p += 3) {
                     r += p[0];
                     g += p[1];
                     b += p[2];
                 }
-            }    
-                u32 m = recip31((u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
-                r = mulDiv(r, m);
-                g = mulDiv(g, m);
-                b = mulDiv(b, m);
-                out[(oy + y) * THUMB_W + ox + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                acc[x][0] += r; acc[x][1] += g; acc[x][2] += b;
+            }
         }
+        for (int x = 0; x < ow; x++) {
+            u32 m = boxDiv(&bd, (u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
+            u32 r = mulDiv(acc[x][0], m), g = mulDiv(acc[x][1], m), b = mulDiv(acc[x][2], m);
+            out[(oy + y) * THUMB_W + ox + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    }
 }
 
 // Same but for usual 565 frames
@@ -118,21 +136,27 @@ static void shrink565(const u16 *src, int stride, int sw, int sh, u16 *out)
     spans(sh, oh, ys);
     int ox = (THUMB_W - ow) / 2, oy = (THUMB_H - oh) / 2;
     memset(out, 0, THUMB_BYTES);
-    for (int y = 0; y < oh; y++)
-        for (int x = 0; x < ow; x++) {
-            u32 r = 0, g = 0, b = 0;
-            for (int yy = ys[y]; yy < ys[y + 1]; yy++) {
-                const u16 *p = src + (size_t)yy * stride + xs[x];
-                for (int xx = xs[x]; xx < xs[x + 1]; xx++, p++) { 
+    BoxDiv bd = { { 0, 0 }, { 0, 0 } };
+    u32 acc[THUMB_W][3];
+    for (int y = 0; y < oh; y++) {
+        memset(acc, 0, sizeof acc);
+        for (int yy = ys[y]; yy < ys[y + 1]; yy++) {
+            const u16 *p = src + (size_t)yy * stride + xs[0];
+            for (int x = 0; x < ow; x++) {
+                u32 r = 0, g = 0, b = 0;
+                for (int xx = xs[x]; xx < xs[x + 1]; xx++, p++) {
                     r += *p >> 11;
                     g += (*p >> 5) & 63;
                     b += *p & 31;
-                 }
+                }
+                acc[x][0] += r; acc[x][1] += g; acc[x][2] += b;
             }
-            u32 m = recip31((u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
-            out[(oy + y) * THUMB_W + ox + x] = (u16)((mulDiv(r, m) << 11) | (mulDiv(g, m) << 5) | mulDiv(b, m));
         }
-
+        for (int x = 0; x < ow; x++) {
+            u32 m = boxDiv(&bd, (u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
+            out[(oy + y) * THUMB_W + ox + x] = (u16)((mulDiv(acc[x][0], m) << 11) | (mulDiv(acc[x][1], m) << 5) | mulDiv(acc[x][2], m));
+        }
+    }
 }
 
 static void fromRGB(const char *name, const u8 *rgb, int w, int h, u16 *out)

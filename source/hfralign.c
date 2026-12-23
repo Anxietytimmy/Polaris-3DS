@@ -15,6 +15,7 @@
 #include "framerec.h"
 #include "workers.h"
 #include "hfralign.h"
+#include "px565.h"
 
 #define HA_LOW_W 160      // measure at about this width
 #define HA_STEP 8         // node spacing, low res pixels
@@ -28,15 +29,6 @@
 
 static bool enabled = true;
 void hfrAlignEnable(bool on) { enabled = on; }
-bool hfrAlignEnabled(void) { return enabled; }
-
-static u8 E5[32], E6[64];
-static void initTables(void)
-{
-    if (E5[31]) return;
-    for (int i = 0; i < 64; i++) E6[i] = (u8)(i * 255 / 63);
-    for (int i = 0; i < 32; i++) E5[i] = (u8)(i * 255 / 31);
-}
 
 // Low res geometry
 typedef struct {
@@ -134,28 +126,6 @@ static void highPass(u8 *img, int sw, int sh, u16 *tmp)
     }
 }
 
-static inline u32 sadRow(const u8 *a, const u8 *b, int n)
-{
-    u32 c0 = 0, c1 = 0;
-    int x = 0;
-#if defined(__arm__) && !defined(__thumb__)
-    for (; x + 8 <= n; x += 8) {
-        u32 a0, a1, b0, b1;
-        memcpy(&a0, a + x, 4); memcpy(&a1, a + x + 4, 4);
-        memcpy(&b0, b + x, 4); memcpy(&b1, b + x + 4, 4);
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(a0), "r"(b0));
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c1) : "r"(a1), "r"(b1));
-    }
-    if (x + 4 <= n) {
-        u32 va, vb;
-        memcpy(&va, a + x, 4); memcpy(&vb, b + x, 4);
-        __asm__("usada8 %0, %1, %2, %0" : "+r"(c0) : "r"(va), "r"(vb));
-        x += 4;
-    }
-#endif
-    for (; x < n; x++) { int d = (int)a[x] - (int)b[x]; c0 += (u32)(d < 0 ? -d : d); }
-    return c0 + c1;
-}
 
 static float parabola(u32 cm, u32 c0, u32 cp)
 {
@@ -360,7 +330,6 @@ static bool hfrMeasure(const u16 *cam2, const u16 *prev, const u16 *next, float 
     wk->A = buf; wk->B = buf + lo; wk->Ah = buf + 3 * lo; wk->Bh = wk->Ah + half; wk->sums = sums;
     float *px = ax, *py = ax + HA_MAX_NODES, *nx = ax + 2 * HA_MAX_NODES, *ny = ax + 3 * HA_MAX_NODES;
 
-    initTables();
     Inv v;
     invert(xf, &v);
     // Cam2, shrunk then warped
@@ -392,35 +361,14 @@ static bool hfrMeasure(const u16 *cam2, const u16 *prev, const u16 *next, float 
 
 // Drawing
 
-#define FIX_ONE 4294967296.0
-static inline s64 toFix(double v) { return (s64)(v * FIX_ONE + (v < 0 ? -0.5 : 0.5)); }
-#define ROUND14(v) ((u8)(((v) + 8192) >> 14))
-
-// Bilinear at 32.32 u, v, results scaled by 2^14
-static inline bool sample565(const u16 *img, int w, int h, s64 u, s64 v, u32 out[3])
-{
-    if (u < 0 || v < 0 || u > ((s64)(w - 1) << 32) || v > ((s64)(h - 1) << 32)) return false;
-    int x0 = (int)(u >> 32), y0 = (int)(v >> 32);
-    u32 fx = (u32)(u >> 21) & 2047, fy = (u32)(v >> 21) & 2047;
-    const u16 *r0 = img + y0 * w + x0;
-    int sx = x0 + 1 < w ? 1 : 0;
-    const u16 *r1 = y0 + 1 < h ? r0 + w : r0;
-    u32 p00 = r0[0], p10 = r0[sx], p01 = r1[0], p11 = r1[sx];
-    u32 w00 = (2048 - fx) * (2048 - fy), w10 = fx * (2048 - fy), w01 = (2048 - fx) * fy, w11 = fx * fy;
-    out[0] = (E5[p00 >> 11] * w00 + E5[p10 >> 11] * w10 + E5[p01 >> 11] * w01 + E5[p11 >> 11] * w11) >> 8;
-    out[1] = (E6[(p00 >> 5) & 63] * w00 + E6[(p10 >> 5) & 63] * w10 + E6[(p01 >> 5) & 63] * w01 + E6[(p11 >> 5) & 63] * w11) >> 8;
-    out[2] = (E5[p00 & 31] * w00 + E5[p10 & 31] * w10 + E5[p01 & 31] * w01 + E5[p11 & 31] * w11) >> 8;
-    return true;
-}
-
 typedef struct {
     const u16 *cam1, *cam2, *fill;
     const HfrField *f;
     int w, h, x0, ew;
     u8 *rgb;
-    double ia, ib, ic, id, tx, ty;
-    s64 dU, dV;
+    InvXf xf;
     const int *colI, *colW;
+    volatile int *done, *pct;
 } DrawJob;
 
 static void drawRows(int y0, int y1, int slot, void *arg)
@@ -433,7 +381,7 @@ static void drawRows(int y0, int y1, int slot, void *arg)
         u8 *o = d->rgb + (size_t)y * d->ew * 3;
         if (d->cam1) {
             const u16 *l = d->cam1 + (size_t)y * d->w + d->x0;
-            for (int x = 0; x < d->ew; x++, o += 3) { u16 p = l[x]; o[0] = E5[p >> 11]; o[1] = E6[(p >> 5) & 63]; o[2] = E5[p & 31]; }
+            row565(o, l, d->ew);
             continue;
         }
         // Grid row for this line
@@ -451,10 +399,10 @@ static void drawRows(int y0, int y1, int slot, void *arg)
                 rowV[i] = a + (s32)(((s64)(b - a) * t) >> 8);
             }
         }
-        double px = d->x0 - d->tx, py = y - d->ty;
-        s64 u = toFix(d->ia * px + d->ib * py), v = toFix(d->ic * px + d->id * py);
+        s64 u, v;
+        rowStart(&d->xf, d->x0, y, &u, &v);
         const u16 *fl = d->fill ? d->fill + (size_t)y * d->w + d->x0 : NULL;
-        for (int x = 0; x < d->ew; x++, o += 3, u += d->dU, v += d->dV) {
+        for (int x = 0; x < d->ew; x++, o += 3, u += d->xf.dU, v += d->xf.dV) {
             s64 su = u, sv = v;
             if (f) {
                 int i = d->colI[x], i1 = i + 1 < f->gw ? i + 1 : i;
@@ -466,14 +414,16 @@ static void drawRows(int y0, int y1, int slot, void *arg)
             }
             u32 R[3];
             if (sample565(d->cam2, d->w, d->h, su, sv, R)) { o[0] = ROUND14(R[0]); o[1] = ROUND14(R[1]); o[2] = ROUND14(R[2]); }
-            else if (fl) { u16 p = fl[x]; o[0] = E5[p >> 11]; o[1] = E6[(p >> 5) & 63]; o[2] = E5[p & 31]; }   // past camera 2's edge
+            else if (fl) row565(o, fl + x, 1);   // past camera 2's edge
             else o[0] = o[1] = o[2] = 0;
         }
     }
+    if (d->pct) __atomic_store_n(d->pct, __atomic_add_fetch(d->done, y1 - y0, __ATOMIC_RELAXED) * 100 / d->h, __ATOMIC_RELAXED);
 }
 
 // Crop Cam1, warp Cam2
-static u8 *compose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField *f, int w, int h, const Affine *xf, int outX0, int outW, int *picW)
+u8 *hfrCompose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField *f, int w, int h, const Affine *xf, int outX0, int outW, int *picW,
+               volatile int *done, volatile int *pct)
 {
     int ew = outW - outX0;
     if (ew <= 0 || outX0 < 0 || outW > w || (!cam1 && !cam2)) return NULL;
@@ -481,12 +431,9 @@ static u8 *compose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrF
     u8 *rgb = malloc((size_t)ew * h * 3);
     int *cols = f ? malloc(sizeof(int) * (size_t)ew * 2) : NULL;
     if (!rgb || (f && !cols)) { free(rgb); free(cols); return NULL; }
-    initTables();
-    DrawJob d = { cam1, cam2, fill, f, w, h, outX0, ew, rgb, 0, 0, 0, 0, 0, 0, 0, 0, cols, cols ? cols + ew : NULL };
-    Inv v;
-    invert(xf, &v);
-    d.ia = v.ia; d.ib = v.ib; d.ic = v.ic; d.id = v.id; d.tx = v.tx; d.ty = v.ty;
-    d.dU = toFix(v.ia); d.dV = toFix(v.ic);
+    DrawJob d = { .cam1 = cam1, .cam2 = cam2, .fill = fill, .f = f, .w = w, .h = h, .x0 = outX0, .ew = ew, .rgb = rgb,
+                  .colI = cols, .colW = cols ? cols + ew : NULL, .done = done, .pct = pct };
+    invXf(xf, &d.xf);
     if (f) {
         int *ci = cols, *cw = cols + ew;
         for (int x = 0; x < ew; x++) {
@@ -520,11 +467,11 @@ u8 *hfrComposeRec(int i, int *picW, int *picH)
     const u16 *F = recLeft(i);
     if (!F) return NULL;
     *picH = su->h;
-    if (!recCam(i)) return compose(F, NULL, NULL, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW);
+    if (!recCam(i)) return hfrCompose(F, NULL, NULL, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
 
     int p = neighbour(i, -1), n = neighbour(i, +1);
     const u16 *fill = p >= 0 ? recLeft(p) : n >= 0 ? recLeft(n) : NULL;
-    if (!enabled || (p < 0 && n < 0)) return compose(NULL, F, fill, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW);
+    if (!enabled || (p < 0 && n < 0)) return hfrCompose(NULL, F, fill, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
 
     float f = 0.5f;
     if (p >= 0 && n >= 0) {
@@ -535,7 +482,7 @@ u8 *hfrComposeRec(int i, int *picW, int *picH)
     }
     HfrField *fld = malloc(sizeof *fld);
     bool ok = fld && hfrMeasure(F, p >= 0 ? recLeft(p) : NULL, n >= 0 ? recLeft(n) : NULL, f, su->w, su->h, &su->xf, fld);
-    u8 *rgb = compose(NULL, F, fill, ok ? fld : NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW);
+    u8 *rgb = hfrCompose(NULL, F, fill, ok ? fld : NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
     free(fld);
     return rgb;
 }

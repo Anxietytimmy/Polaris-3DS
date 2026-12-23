@@ -227,33 +227,17 @@ void renderExit(void)
 void renderUploadFrame(const u16 *cam, int eye)
 {
     C3D_Tex *dst = &tex[texSet][eye ? 1 : 0];
-    #define GPU_RESTRIDE 1
     int w = (int)view.camW, h = (int)view.camH;
-    #if GPU_RESTRIDE
-        // copy textures with the GPU instead of having the CPU poorly pretend it can
-        u32 rowUnits = (u32)(w * 2) / 16;
-        u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
-        C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
-    #else
-        GSPGPU_InvalidateDataCache(cam, (u32)w * h * 2); // Camera DMA
+    // copy textures with the GPU instead of having the CPU poorly pretend it can
+    u32 rowUnits = (u32)(w * 2) / 16;
+    u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
+    C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
 
-        for (int y = 0; y < h; y++)
-            memcpy(staging + y * TEX_W, cam + y * w, w * 2);
-        GSPGPU_FlushDataCache(staging, TEX_W * h * 2);
-    #endif
-
-    #define UPLOAD_ROWS_ONLY 1
-    #if UPLOAD_ROWS_ONLY
-        // Only convert rows which are in use by the camera
-        int rows = (h + 7) & ~7;
-        if (rows > TEX_H) rows = TEX_H;
-        u16 *out = (u16 *)dst->data + (size_t)(TEX_H - rows) * TEX_W;
-        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
-    #else
-        C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)dst->data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
-    #endif
-
-
+    // Only convert rows which are in use by the camera
+    int rows = (h + 7) & ~7;
+    if (rows > TEX_H) rows = TEX_H;
+    u16 *out = (u16 *)dst->data + (size_t)(TEX_H - rows) * TEX_W;
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
 }
 
 static float texV(float py) { return py / TEX_H; }

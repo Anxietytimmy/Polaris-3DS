@@ -128,7 +128,6 @@ void workersExit(void)
     numWorkers = 0;
 }
 
-int workersCount(void) { return numWorkers; }
 
 static Worker *findCore(int core)
 {

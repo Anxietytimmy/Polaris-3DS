@@ -14,7 +14,11 @@ typedef struct {
 } HfrField;
 
 void hfrAlignEnable(bool on);
-bool hfrAlignEnabled(void);
+
+// Crop cam1, or warp cam2 into cam1's view (by field f when given, fill covers past cam2's edge)
+// done/pct: optional row counter and percent for progress
+u8 *hfrCompose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField *f, int w, int h, const Affine *xf, int outX0, int outW, int *picW,
+               volatile int *done, volatile int *pct);
 
 // RGB888 of frame 1
 u8 *hfrComposeRec(int i, int *picW, int *picH);

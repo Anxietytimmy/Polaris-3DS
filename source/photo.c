@@ -15,6 +15,8 @@
 #include <math.h>
 #include "workers.h"
 #include "thumbs.h"
+#include "px565.h"
+#include "hfralign.h"
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -151,7 +153,6 @@ static FILE *openDng(const char *dp, size_t total, bool *fromSpare)
     return openSized(dp, total, &saveT[0]);
 }
 
-static void initExpand(void);
 static bool numbersScanned = false;
 
 static void scanPhotoNumbers(void)
@@ -201,7 +202,6 @@ void photoInit(void)
     scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prio, -2, false);
     if (!scanThread) scanPhotoNumbers();
     LightLock_Init(&spareLock);
-    initExpand();
 }
 
 static int takePhotoNumber(void)
@@ -215,69 +215,7 @@ static int takePhotoNumber(void)
 
 // convert 565 data to RGB8
 // Floats to int is slow
-// Instead we use two tables and fixed point sampling
-// Where tables (v * 255 / 31 and v * 255 / 63)
-static u8 E5[32], E6[64];
-static void initExpand(void)
-{
-    if (E5[31]) return;
-    for (int i = 0; i < 64; i++) E6[i] = (u8)(i * 255 / 63);
-    for (int i = 0; i < 32; i++) E5[i] = (u8)(i * 255 / 31);
-}
-
-// Resampling into floats required a conversion to int
-// Which isn't amazing, so now positions are fixed point
-// Steps along rows are done in adds, and blend uses 11 bit weights within 1 level of float
-#define FIX_ONE 4294967296.0
-static inline s64 toFix(double v) { return (s64)(v * FIX_ONE + (v < 0 ? -0.5 : 0.5)); }
-
-// Inverse of RCAM transform and output pixel step distance
-typedef struct {
-    double ia, ib, ic, id, tx, ty;
-    s64 dU, dV;
-} InvXf;
-
-static void invXf(const Affine *m, InvXf *x)
-{
-    double det = (double)m->a * m->d - (double)m->b * m->c;
-    x->ia = m->d / det; x->ib = -m->b / det; x->ic = -m->c / det; x->id = m->a / det;
-    x->tx = m->tx; x->ty = m->ty;
-    x->dU = toFix(x->ia);
-    x->dV = toFix(x->ic);
-}
-
-// Output to be sampled
-static inline void rowStart(const InvXf *x, int sx, int y, s64 *u, s64 *v)
-{
-    double dx = sx - x->tx, dy = y - x->ty;
-    *u = toFix(x->ia * dx + x->ib * dy);
-    *v = toFix(x->ic * dx + x->id * dy);
-}
-
-
-
-
-// Get samples of the camera 
-// Bilinear at u, v is 32.32 fixed point
-// Samples are then scaled by 2^14 without rounding.
-static inline bool sample565(const u16 *img, int w, int h, s64 u, s64 v, u32 out[3])
-{
-    if (u < 0 || v < 0 || u > ((s64)(w - 1) << 32) || v > ((s64)(h - 1) << 32))
-    return false;
-    int x0 = (int)(u >> 32), y0 = (int)(v >> 32);
-    u32 fx = (u32)(u >> 21) & 2047, fy = (u32)(v >> 21) & 2047;
-    const u16 *r0 = img + y0 * w + x0;
-    int sx = x0 + 1 < w ? 1 : 0;
-    const u16 *r1 = y0 + 1 < h ? r0 + w : r0;
-    u32 p00 = r0[0], p10 = r0[sx], p01 = r1[0], p11 = r1[sx];
-    // Weights add to 2^22, so everything fits fine.
-    u32 w00 = (2048 - fx) * (2048 - fy), w10 = fx * (2048 - fy), w01 = (2048 - fx) * fy, w11 = fx * fy;
-    out[0] = (E5[p00 >> 11] * w00 + E5[p10 >> 11] * w10 + E5[p01 >> 11] * w01 + E5[p11 >> 11] * w11) >> 8;
-    out[1] = (E6[(p00 >> 5) & 63] * w00 + E6[(p10 >> 5) & 63] * w10 + E6[(p01 >> 5) & 63] * w01 + E6[(p11 >> 5) & 63] * w11) >> 8;
-    out[2] = (E5[p00 & 31] * w00 + E5[p10 & 31] * w10 + E5[p01 & 31] * w01 + E5[p11 & 31] * w11) >> 8;
-    return true;
-}
-#define ROUND14(v) ((u8)(((v) + 8192) >> 14))
+// Instead we use two tables and fixed point sampling, both in px565.h
 
 // Split rows over workers
 static volatile int rowsDone;
@@ -296,23 +234,24 @@ typedef struct {
     const u16 *alpha;    
 } ResampleJob;
 
-
+static void to888Rows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const ResampleJob *rj = (const ResampleJob *)arg;
+    int w = rj->ew;
+    row565(rj->rgb + (size_t)y0 * w * 3, rj->j->left + (size_t)y0 * w, (y1 - y0) * w);
+    rowsProgress(y1 - y0, rj->j->h);
+}
 
 // convert 565 to RGB8
 static u8 *to888(const u16 *src, int w, int h)
 {
     u8 *rgb = malloc((size_t)w * h * 3);
     if (!rgb) return NULL;
-    for (int y = 0; y < h; y++) {
-        progPct = y * 100 / h;
-        for (int i = y * w; i < (y + 1) * w; i++) {  
-            u16 p = src[i];
-            u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-            rgb[i * 3 + 0] = (r << 3) | (r >> 2);
-            rgb[i * 3 + 1] = (g << 2) | (g >> 4);
-            rgb[i * 3 + 2] = (b << 3) | (b >> 2);
-        }
-    }
+    PhotoJob j = { .left = (u16 *)src, .h = h };
+    ResampleJob rj = { .j = &j, .rgb = rgb, .ew = w };
+    rowsDone = 0;
+    parallelFor(h, 16, to888Rows, &rj);
     return rgb;
 }
 
@@ -328,21 +267,15 @@ static void stitchRows(int y0, int y1, int slot, void *arg)
         u8 *o = rj->rgb + (size_t)y * ow * 3;
         const u16 *l = j->left + y * w;
         // Left camera only
-        for (int x = 0; x < leftEnd; x++, o += 3) {
-            u16 p = l[x];
-            o[0] = E5[p >> 11]; o[1] = E6[(p >> 5) & 63]; o[2] = E5[p & 31];
-        }
+        row565(o, l, leftEnd);
+        o += leftEnd * 3;
         // Feather into the right camera, then right only past the left frame
         s64 u, v;
         rowStart(&rj->xf, leftEnd, y, &u, &v);
         for (int x = leftEnd; x < ow; x++, o += 3, u += rj->xf.dU, v += rj->xf.dV) {
+            if (x >= w) { put565(o, j->right, w, h, u, v); continue; }
             u32 R[3];
             bool has = sample565(j->right, w, h, u, v, R);
-            if (x >= w) {
-                if (has) { o[0] = ROUND14(R[0]); o[1] = ROUND14(R[1]); o[2] = ROUND14(R[2]); }
-                else o[0] = o[1] = o[2] = 0;
-                continue;
-            }
             u16 p = l[x];
             u32 L0 = E5[p >> 11], L1 = E6[(p >> 5) & 63], L2 = E5[p & 31];
             if (!has) { o[0] = (u8)L0; o[1] = (u8)L1; o[2] = (u8)L2; continue; }
@@ -380,7 +313,6 @@ static u8 *stitch(const PhotoJob *j)
     rj.fadeX = fadeX;
     rj.alpha = alpha;
 
-    initExpand();
     rowsDone = 0;
     parallelFor(h, 8, stitchRows, &rj);
     free(alpha);
@@ -393,28 +325,33 @@ static int fbGap(int w )
     return (w * 4 + 99) / 198;
 }
 
+static void sideBySideFBRows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const ResampleJob *rj = (const ResampleJob *)arg;
+    const PhotoJob *j = rj->j;
+    int w = j->w, gap = rj->ew - 2 * w;
+    for (int y = y0; y < y1; y++) {
+        u8 *o = rj->rgb + (size_t)y * rj->ew * 3;
+        row565(o, j->left + (size_t)y * w, w);
+        // the gap is black
+        memset(o + w * 3, 0, (size_t)gap * 3);
+        row565(o + (w + gap) * 3, j->right + (size_t)y * w, w);
+    }
+    rowsProgress(y1 - y0, j->h);
+}
+
 // its funny
 // For all the progress I've made it feels like theres parts stuck
 // I don't know what i'll do tomorrow
 static u8 *sideBySideFB(const PhotoJob *j, int *outW)
 {
     int w = j->w, h = j->h, gap = fbGap(w), ow = 2 * w + gap;
-    u8 *rgb = calloc((size_t)ow * h * 3, 1);   // calloc: the gap is black
+    u8 *rgb = malloc((size_t)ow * h * 3);
     if (!rgb) return NULL;
-    for (int y = 0; y < h; y++) {
-        progPct = y * 100 / h;
-        for (int side = 0; side < 2; side++) {
-            const u16 *src = (side ? j->right : j->left) + (size_t)y * w;
-            u8 *o = rgb + ((size_t)y * ow + (side ? w + gap : 0)) * 3;
-            for (int x = 0; x < w; x++) {
-                u16 p = src[x];
-                u8 r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-                o[x * 3 + 0] = (r << 3) | (r >> 2);
-                o[x * 3 + 1] = (g << 2) | (g >> 4);
-                o[x * 3 + 2] = (b << 3) | (b >> 2);
-            }
-        }
-    }
+    ResampleJob rj = { .j = j, .rgb = rgb, .ew = ow };
+    rowsDone = 0;
+    parallelFor(h, 16, sideBySideFBRows, &rj);
     *outW = ow;
     return rgb;
 }
@@ -438,16 +375,10 @@ static void sideBySideRows(int y0, int y1, int slot, void *arg)
     for (int y = y0; y < y1; y++) {
         u8 *oL = rj->rgb + (size_t)y * ew * 6;
         u8 *oR = oL + (size_t)ew * 3;
-        const u16 *l = j->left + y * w + x0;
+        row565(oL, j->left + y * w + x0, ew);
         s64 u, v;
         rowStart(&rj->xf, x0, y, &u, &v);
-        for (int x = 0; x < ew; x++, oL += 3, oR += 3, u += rj->xf.dU, v += rj->xf.dV) {
-            u16 p = l[x];
-            oL[0] = E5[p >> 11]; oL[1] = E6[(p >> 5) & 63]; oL[2] = E5[p & 31];
-            u32 R[3];
-            if (sample565(j->right, w, h, u, v, R)) { oR[0] = ROUND14(R[0]); oR[1] = ROUND14(R[1]); oR[2] = ROUND14(R[2]); }
-            else oR[0] = oR[1] = oR[2] = 0;
-        }
+        for (int x = 0; x < ew; x++, oR += 3, u += rj->xf.dU, v += rj->xf.dV) put565(oR, j->right, w, h, u, v);
     }
     rowsProgress(y1 - y0, h);
 }
@@ -463,57 +394,18 @@ static u8 *sideBySide(const PhotoJob *j)
 
     ResampleJob rj = { .j = j, .rgb = rgb, .ew = ew };
     invXf(&j->xf, &rj.xf);
-    initExpand();
     rowsDone = 0;
     parallelFor(h, 8, sideBySideRows, &rj);
     return rgb;
 }
 
 // Crop Cam1 into shared area, then warp cam2 into first 
-static void hfrRows(int y0, int y1, int slot, void *arg)
+static u8 *hfrPhoto(const PhotoJob *j)
 {
-    (void)slot;
-    const ResampleJob *rj = (const ResampleJob *)arg;
-    const PhotoJob *j = rj->j;
-    int w = j->w, h = j->h, x0 = j->outX0, ew = rj->ew;
-
-    for (int y = y0; y < y1; y++) {
-        u8 *o = rj->rgb + (size_t)y * ew * 3;
-        if (j->left) {
-            const u16 *l = j->left + y * w + x0;
-            for (int x = 0; x < ew; x++, o += 3) {
-                u16 p = l[x];
-                o[0] = E5[p >> 11]; o[1] = E6[(p >> 5) & 63]; o[2] = E5[p & 31];
-            }
-        } else {
-            s64 u, v;
-            rowStart(&rj->xf, x0, y, &u, &v);
-            for (int x = 0; x < ew; x++, o += 3, u += rj->xf.dU, v += rj->xf.dV) {
-                u32 R[3];
-                if (sample565(j->right, w, h, u, v, R)) { o[0] = ROUND14(R[0]); o[1] = ROUND14(R[1]); o[2] = ROUND14(R[2]); }
-                else o[0] = o[1] = o[2] = 0;
-            }
-        }
-    }
-    rowsProgress(y1 - y0, h);
-}
-
-static u8 *hfrCompose(const PhotoJob *j)
-{
-    int h = j->h, ew = j->outW - j->outX0;
-    if (ew <= 0 || (!j->left && !j->right)) return NULL;
-    u8 *rgb = malloc((size_t)ew * h * 3);
-    if (!rgb) return NULL;
-
-    ResampleJob rj = { .j = j, .rgb = rgb, .ew = ew };
-    invXf(&j->xf, &rj.xf);
-    initExpand();
+    int ow;
     rowsDone = 0;
-    parallelFor(h, 8, hfrRows, &rj);
-    return rgb;
+    return hfrCompose(j->left, j->left ? NULL : j->right, NULL, NULL, j->w, j->h, &j->xf, j->outX0, j->outW, &ow, &rowsDone, &progPct);
 }
-
-
 typedef struct { u8 *data; size_t size, cap; bool fail; } MemOut;
 static void memWrite(void *ctx, void *data, int size)
 {
@@ -683,7 +575,7 @@ static void photoWorker(void *arg)
         ok = writeImage(j, path, ow, j->h, rgb);
         free(rgb);
     } else if (j->mode == MODE_HFR) {
-        rgb = hfrCompose(j);
+        rgb = hfrPhoto(j);
         snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
         ok = writeImage(j, path, j->outW - j->outX0, j->h, rgb);
         free(rgb);
@@ -909,7 +801,7 @@ u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *ri
     if (mode == MODE_HFR) {
         *picW = outW - outX0;
         *suffix = "_HFR";
-        return hfrCompose(&j);
+        return hfrPhoto(&j);
     }
     if (mode == MODE_3D && right) {
         *picW = 2 * (outW - outX0); *suffix = "_3D";

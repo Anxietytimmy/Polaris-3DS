@@ -31,7 +31,6 @@
 
 
 // UI colors
-#define COL_BG C2D_Color32(0x00, 0x00, 0x00, 0xFF)
 #define COL_ROW C2D_Color32(0x1A, 0x1A, 0x1C, 0xFF)
 #define COL_BTN C2D_Color32(0x2C, 0x2C, 0x2E, 0xFF)
 #define COL_PRIMARY C2D_Color32(0xFF, 0x00, 0x00, 0xFF)
@@ -195,7 +194,6 @@ void uiExit(void)
     measureBuf = NULL;
 }
 
-int  uiTab(void) { return tab; }
 int  uiInfoPage(void) { return infoPage; }
 void uiInvalidate(void) { dirty = true; }
 bool uiNeedsDraw(void) { return dirty; }
@@ -230,12 +228,12 @@ void uiSetGalleryTab(int t) { if (t >= 0 && t < NUM_GTABS && t != galTab) { galT
 void uiSetGallerySave(int st) { if (st != galSave) { galSave = st; dirty = true; } }
 void uiSetRecording(bool on) { if (on != recording) { recording = on; dirty = true; } }
 
-void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int focus)
+void uiPromptOpen(int id, const char *msg, const char *const *choices, int n, int sel)
 {
     if (n > 3) n = 3;
     promptId = id;
     promptN = n;
-    promptFocus = focus >= 0 && focus < n ? focus : 0;
+    promptFocus = sel >= 0 && sel < n ? sel : 0;
     snprintf(promptMsg, sizeof promptMsg, "%s", msg);
     for (int i = 0; i < n; i++) snprintf(promptOpt[i], sizeof promptOpt[i], "%s", choices[i]);
     dirty = true;
