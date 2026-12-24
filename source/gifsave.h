@@ -6,11 +6,15 @@
 
 // Video is too much of a meme, have GIF instead. 
 bool gifStart(const Settings *s);
+// Gifs encoded as they're recorded
+bool gifLiveStart(const Settings *s);
+bool gifLiveFinished(void);
 bool gifBusy(void);
 bool gifLastFailed(void);
 void gifCancel(void);
 
 void gifStatusText(char *out, size_t n);
+void gifTimingText(char *out, size_t n);
 int gifProgressKey(void);
 int gifLastNumber(void);
 

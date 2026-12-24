@@ -366,7 +366,8 @@ static void openSavePrompt(void)
 
 static void afterRecording(void)
 {
-    if (recCount() <= 0) return;
+    // Finish live gifs in the background
+    if (recCount() <= 0 || recLive()) return;
     recPrompt = true;
     toggleGallery = true;
 }
@@ -487,6 +488,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_GIFCLEAR: snprintf(out, n, "%s", CLEAR_NAMES[s->gifClear < NUM_CLEARS ? s->gifClear : 0]); break;
     case M_IRLED: snprintf(out, n, "%s", s->irLed ? "On" : "Off"); break;
     case M_HFRALIGN: snprintf(out, n, "%s", s->hfrAlign ? "On" : "Off"); break;
+    case M_LIVEGIF: snprintf(out, n, "%s", s->liveGif ? "On (to SD)" : "Off"); break;
 
     }
 }
@@ -511,7 +513,9 @@ static void refreshInfo(const Settings *s)
     } else if (page == INFO_SAVING) {
         ADD("RAM photos %d  (%lu / %lu KB)\n", ramStoreCount(), (unsigned long)(ramStoreBytes() / 1024), (unsigned long)(RAM_MAX_BYTES / 1024));
         const char *timing = photoTimingText();
-        if (timing[0]) ADD("%s", timing);
+        char gifT[96];
+        gifTimingText(gifT, sizeof gifT);
+        if (timing[0] || gifT[0]) ADD("%s%s", timing, gifT);
         else ADD("Timings displayed after saving\n");
         if (recCount() || recActive()) {
             char rs[48];
@@ -593,6 +597,8 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_SAVERAM: s->saveRam = (u8)wrap(s->saveRam + dir, 2); return false;
     case M_CLEARRAM:
         if (recActive()) recStop("cleared");
+        // Stop reccording
+        gifCancel();
         ramStoreClear();
         recClear();
         snprintf(alignMsg, sizeof alignMsg, " RAM cleared");
@@ -617,6 +623,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_GIFSIZE: s->gifHalf = !s->gifHalf; return false;
     case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
     case M_HFRALIGN: s->hfrAlign = !s->hfrAlign; hfrAlignEnable(s->hfrAlign); return false;
+    case M_LIVEGIF: s->liveGif = !s->liveGif; return false;
     case M_IRLED:
         if (!irledSupported()) return false;
         s->irLed = !s->irLed;
@@ -779,12 +786,22 @@ int main(void)
             wasGif = gifBusy();
             ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
         }
+        // Once recording is done, drop and report results
+        if (gifLiveFinished()) {
+            if (recActive()) recStop(gifLastFailed() ? "GIF failed" : "stopped");
+            recClear();
+            char g[64];
+            gifStatusText(g, sizeof g);
+            snprintf(alignMsg, sizeof alignMsg, " %s", g);
+            if (gallery) galleryRescan(gifLastNumber());
+            refreshGalleryText();
+        }
         if (((kDown & KEY_B) && !uiPromptId()) || ua.kind == UI_GALLERY || toggleGallery) {
             toggleGallery = false;
             if (recActive()) {
                 recStop("gallery");
                 recStatusText(alignMsg, sizeof alignMsg);
-                if (recCount() > 0) recPrompt = true;
+                if (recCount() > 0 && !recLive()) recPrompt = true;
             }
             recPending = false;
             if (stacking) {
@@ -956,7 +973,10 @@ int main(void)
                 if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
             }
-            if ((kDown & KEY_L) || ua.kind == UI_GIF) {
+            if (((kDown & KEY_L) || ua.kind == UI_GIF) && gifBusy()) {
+                // If a gif is still saving, prevent a new one
+                snprintf(alignMsg, sizeof alignMsg, " GIF still saving, try again after");
+            } else if ((kDown & KEY_L) || ua.kind == UI_GIF) {
                 recPending = true;
                 // HFR: set the cameras up again first, recording starts once exposure is locked
                 if (s.mode == MODE_HFR) {
@@ -1116,8 +1136,10 @@ int main(void)
         if (recPending && !(s.mode == MODE_HFR && hfrAeLockAt)) {
             recPending = false;
             // HFR keeps one camera per frame
-            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1 };
+            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1, s.liveGif };
             recStart(&su);
+            // If recording fails, fall back to normal recording
+            if (su.live && !gifLiveStart(&s)) recSetLive(false);
             recMsgMs = 0;
             if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
 
@@ -1145,6 +1167,15 @@ int main(void)
                 recMsgMs = nowMs;
             }
 
+        } else if (recLive() && gifBusy()) {
+            // Catch up after recording
+            u64 nowMs = osGetTime();
+            if (nowMs - recMsgMs >= REC_MSG_MS) {
+                char g[64];
+                gifStatusText(g, sizeof g);
+                snprintf(alignMsg, sizeof alignMsg, " %s", g);
+                recMsgMs = nowMs;
+            }
         }
 
         // Pending photos to save

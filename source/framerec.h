@@ -4,8 +4,9 @@
 #include <3ds.h>
 #include "settings.h"
 
-// Max amount of frames that can be written to memory regardless of amount
-#define REC_MAX_FRAMES    4096
+
+// Cap on frames, regardless of memory
+#define REC_MAX_FRAMES    16384
 // Heap reserved for app (6MB)
 #define REC_RESERVE_BYTES (6u * 1024 * 1024)
 // 4MB of linear reserved. Write into linear first, then heap
@@ -18,6 +19,7 @@ typedef struct {
     int mode;                
     Affine xf;             
     int outX0, outW;
+    bool live;              
 } RecSetup;
 
 bool recStart(const RecSetup *setup);  
@@ -38,5 +40,16 @@ u32 recTimeUs(int i);
 void recStatusText(char *out, size_t n);
 void recClear(void);
 void recFlushCopies(void);
+
+// Handoff gifs for recording
+void recFrameBegun(void);
+// Pixels avalible for reads from another thread
+int recSafeCount(void);
+// before n no longer needed. 
+void recConsume(int n);
+// Cleanup recording
+bool recFinal(void);
+bool recLive(void);
+void recSetLive(bool on);
 
 #endif

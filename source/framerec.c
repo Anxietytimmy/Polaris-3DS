@@ -10,8 +10,12 @@ extern u32 __ctru_heap_size;
 
 static u16 *frames[REC_MAX_FRAMES];
 static bool inLinear[REC_MAX_FRAMES];
-static int count = 0;
-static bool active = false;
+static volatile int count = 0;
+static volatile bool active = false;
+// Issued = frames to GPU, safe = done. consumed = GIF process done.
+static int issued = 0, released = 0;
+static volatile int safe = 0, consumed = 0;
+static volatile bool final = false;
 static RecSetup su;
 static u64 tFirst = 0, tLast = 0;
 static u64 tickFirst = 0;
@@ -33,7 +37,32 @@ void recFlushCopies(void)
         C3D_SyncTextureCopy((u32 *)c->src, GX_BUFFER_DIM(c->rowUnits, 0), (u32 *)c->dst, GX_BUFFER_DIM(c->rowUnits, 0), c->bytes, GX_TRANSFER_RAW_COPY(1));
     }
     nCopies = 0;
+    issued = count;
 }
+
+static void freeFrame(int i)
+{
+    if (!frames[i]) return;
+    if (inLinear[i]) linearFree(frames[i]);
+    else free(frames[i]);
+    frames[i] = NULL;
+}
+
+void recFrameBegun(void)
+{
+    __atomic_store_n(&safe, issued, __ATOMIC_RELEASE);
+    if (su.live) {
+        int c = __atomic_load_n(&consumed, __ATOMIC_ACQUIRE);
+        if (c > safe) c = safe;
+        while (released < c) freeFrame(released++);
+    }
+}
+
+int recSafeCount(void) { return __atomic_load_n(&safe, __ATOMIC_ACQUIRE); }
+void recConsume(int n) { __atomic_store_n(&consumed, n, __ATOMIC_RELEASE); }
+bool recFinal(void) { return __atomic_load_n(&final, __ATOMIC_ACQUIRE); }
+bool recLive(void) { return su.live; }
+void recSetLive(bool on) { su.live = on; }
 
 static void queueCopy(const u16 *src, u16 *dst, u32 bytes)
 {
@@ -59,12 +88,13 @@ static size_t heapFree(void)
 void recClear(void)
 {
     nCopies = 0;
-    for (int i = 0; i < count; i++) {
-        if (inLinear[i]) linearFree(frames[i]);
-        else free(frames[i]);
-    }
+    for (int i = 0; i < count; i++) freeFrame(i);
     count = 0;
     active = false;
+    issued = released = 0;
+    safe = consumed = 0;
+    final = false;
+    su.live = false;
     free(reserve);
     reserve = NULL;
 }
@@ -93,6 +123,7 @@ void recStop(const char *reason)
     snprintf(why, sizeof why, "%s", reason ? reason : "");
     free(reserve);
     reserve = NULL;
+    __atomic_store_n(&final, true, __ATOMIC_RELEASE);
 }
 
 bool recActive(void) { return active; }
@@ -136,12 +167,15 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
             memset(f + (size_t)su.w * su.h, 0, one);
         }
     }
-    inLinear[count] = lin;
-    cams[count] = (u8)cam;
-    frames[count++] = f;
+    int i = count;
+    inLinear[i] = lin;
+    cams[i] = (u8)cam;
+    frames[i] = f;
     tLast = osGetTime();
-    if (count == 1) { tFirst = tLast; tickFirst = tick; }
-    tus[count - 1] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
+    if (i == 0) { tFirst = tLast; tickFirst = tick; }
+    tus[i] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
+    // Everything for frame i is in place before the GIF thread can see it
+    __atomic_store_n(&count, i + 1, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -161,8 +195,9 @@ static int cmpU32(const void *a, const void *b)
 static void snapHfrTimes(void)
 {
     if (count < 6) return;
-    static u32 d[REC_MAX_FRAMES];
-    static int k[REC_MAX_FRAMES];
+    u32 *d = malloc((size_t)count * sizeof *d);
+    int *k = malloc((size_t)count * sizeof *k);
+    if (!d || !k) { free(d); free(k); return; }
     // Average frame period from camera gaps that look the same
     int nd = 0, last[2] = { -1, -1 };
     for (int i = 0; i < count; i++) {
@@ -173,7 +208,7 @@ static void snapHfrTimes(void)
         }
         last[c] = i;
     }
-    if (nd < 4) return;
+    if (nd < 4) { free(d); free(k); return; }
     qsort(d, (size_t)nd, sizeof d[0], cmpU32);
     double P = d[nd / 2];
 
@@ -213,10 +248,11 @@ static void snapHfrTimes(void)
     double prev = -1.0;
     for (int i = 0; i < count; i++) {
         double t = t0[cams[i]] + k[i] * P - lo;
-        if (t <= prev) return;
+        if (t <= prev) { free(d); free(k); return; }
         prev = t;
     }
     for (int i = 0; i < count; i++) tus[i] = (u32)(t0[cams[i]] + k[i] * P - lo + 0.5);
+    free(d); free(k);
 }
 
 int recCount(void) { return count; }
@@ -224,7 +260,8 @@ int recCam(int i) { return (i >= 0 && i < count) ? cams[i] : 0; }
 const RecSetup *recSetup(void) { return &su; }
 const u16 *recLeft(int i)  { return (i >= 0 && i < count) ? frames[i] : NULL; }
 const u16 *recRight(int i) { return (i >= 0 && i < count && su.both) ? frames[i] + (size_t)su.w * su.h : NULL; }
-size_t recBytes(void) { return (size_t)count * frameBytes(); }
+// Held frames 
+size_t recBytes(void) { return (size_t)(count - released) * frameBytes(); }
 u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tus[i] / 1000 : 0; }
 u32 recTimeUs(int i) { return (i >= 0 && i < count) ? tus[i] : 0; }
 

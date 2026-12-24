@@ -835,7 +835,8 @@ static void galleryScan(void)
         snprintf(n, sizeof n, RAM_PREFIX "%s", ramStoreGet(i)->name);
         if (!addName(n)) break;
     }
-    for (int i = 0; galTab == 1 && i < recCount(); i++) {
+    // Dont show currently working frames
+    for (int i = 0; galTab == 1 && !recLive() && i < recCount(); i++) {
         char n[16];
         snprintf(n, sizeof n, REC_PREFIX "%04d", i);
         if (!addName(n)) break;

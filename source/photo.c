@@ -62,7 +62,7 @@ static int nextRamNum = 1;
 enum { PROG_PREP, PROG_RAW, PROG_POST, PROG_ENCODE, PROG_WRITE };
 static volatile int progPhase = PROG_PREP, progPct = 0, progPart = 1, progParts = 1;
 static volatile u32 progBytes = 0;
-#define WRITE_CHUNK (64 * 1024)
+#define WRITE_CHUNK (256 * 1024)
 #define DNG_CHUNK (256 * 1024)
 
 typedef struct { u32 open, alloc, write, close, post, encode; } SaveTimes;
@@ -70,15 +70,13 @@ static volatile SaveTimes saveT[2];
 static int folderFiles = -1;
 static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
 
-static FILE *openSized(const char *path, size_t size, volatile SaveTimes *t)
+// Write in chunks as we go
+static FILE *openSized(const char *path, volatile SaveTimes *t)
 {
     u64 t0 = svcGetSystemTick();
     FILE *f = fopen(path, "wb");
     t->open += msSince(t0);
-    if (!f) return NULL;
-    t0 = svcGetSystemTick();
-    ftruncate(fileno(f), (off_t)size);
-    t->alloc += msSince(t0);
+    if (f) setvbuf(f, NULL, _IONBF, 0);
     return f;
 
 }
@@ -150,7 +148,7 @@ static FILE *openDng(const char *dp, size_t total, bool *fromSpare)
         if (f) { *fromSpare = true; return f; }
         remove(dp);
     }
-    return openSized(dp, total, &saveT[0]);
+    return openSized(dp, &saveT[0]);
 }
 
 static bool numbersScanned = false;
@@ -507,7 +505,7 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
         return ramStoreAdd(path, m.data, m.size);
     }
     progPhase = PROG_WRITE;
-    FILE *f = openSized(path, m.size, &saveT[1]);
+    FILE *f = openSized(path, &saveT[1]);
     if (!f) { free(m.data); return false; }
     u64 t0 = svcGetSystemTick();
     size_t done = 0;

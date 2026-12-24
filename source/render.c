@@ -12,6 +12,7 @@
 #include "render.h"
 #include "vshader_shbin.h"
 #include "previewfx.h"
+#include "framerec.h"
 
 static bool canWide = true;
 static bool can3D = true;
@@ -903,12 +904,14 @@ void renderBeginFrame(void)
 {
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     cmdStart = gpuCmdBuf;
+    recFrameBegun();
 }
 
 void renderBeginFrameNow(void)
 {
     C3D_FrameBegin(0);
     cmdStart = gpuCmdBuf;
+    recFrameBegun();
 }
 
 // Draw bottom screen
