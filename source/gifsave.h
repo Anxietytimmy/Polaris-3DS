@@ -9,6 +9,8 @@ bool gifStart(const Settings *s);
 // Gifs encoded as they're recorded
 bool gifLiveStart(const Settings *s);
 bool gifLiveFinished(void);
+void gifCamTrouble(void);
+int gifLiveDuty(void);
 bool gifBusy(void);
 bool gifLastFailed(void);
 void gifCancel(void);

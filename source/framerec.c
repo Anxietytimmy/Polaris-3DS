@@ -20,6 +20,10 @@ static RecSetup su;
 static u64 tFirst = 0, tLast = 0;
 static u64 tickFirst = 0;
 static u32 tus[REC_MAX_FRAMES];
+// HFR times snapped to the camera clock when recording stops, for GIF delays only
+// Lining frames up keeps the arrival times, so a live GIF lines up the same as one saved after
+// Gif delays, sync'd with cam CLK
+static u32 *volatile snapped;
 static u8 cams [REC_MAX_FRAMES];
 static char why[40] = "";
 
@@ -40,10 +44,26 @@ void recFlushCopies(void)
     issued = count;
 }
 
+// Realtime GIF saving allocation, fixed a little skill issue known as what do you mean more cores need more memory
+static u8 *arena;
+static size_t slotBytes;
+static int nSlots, nFree;
+static u16 *slotStack;
+
+static void arenaFree(void)
+{
+    free(arena); free(slotStack);
+    arena = NULL; slotStack = NULL;
+    nSlots = nFree = 0;
+}
+
+static bool inArena(const u16 *f) { return arena && (const u8 *)f >= arena && (const u8 *)f < arena + (size_t)nSlots * slotBytes; }
+
 static void freeFrame(int i)
 {
     if (!frames[i]) return;
     if (inLinear[i]) linearFree(frames[i]);
+    else if (inArena(frames[i])) slotStack[nFree++] = (u16)(((const u8 *)frames[i] - arena) / slotBytes);
     else free(frames[i]);
     frames[i] = NULL;
 }
@@ -62,7 +82,8 @@ int recSafeCount(void) { return __atomic_load_n(&safe, __ATOMIC_ACQUIRE); }
 void recConsume(int n) { __atomic_store_n(&consumed, n, __ATOMIC_RELEASE); }
 bool recFinal(void) { return __atomic_load_n(&final, __ATOMIC_ACQUIRE); }
 bool recLive(void) { return su.live; }
-void recSetLive(bool on) { su.live = on; }
+static u32 serial;
+u32 recSerial(void) { return serial; }
 
 static void queueCopy(const u16 *src, u16 *dst, u32 bytes)
 {
@@ -93,20 +114,46 @@ void recClear(void)
     active = false;
     issued = released = 0;
     safe = consumed = 0;
+    free(snapped);
+    snapped = NULL;
     final = false;
     su.live = false;
     free(reserve);
     reserve = NULL;
+    arenaFree();
+}
+
+void recSetLive(bool on)
+{
+    su.live = on;
+    // Reserve fallbacks for normal recordings
+    if (!on && active) {
+        if (!count) arenaFree();
+        if (!reserve) reserve = malloc(REC_RESERVE_BYTES);
+    }
 }
 
 bool recStart(const RecSetup *setup)
 {
     recClear();
     su = *setup;
+    serial++;
     why[0] = '\0';
     tFirst = tLast = 0;
-    reserve = malloc(REC_RESERVE_BYTES);
-    if (!reserve) { snprintf(why, sizeof why, "no free RAM"); return false; }
+    // Reserve ram before writes
+    if (!su.live) {
+        reserve = malloc(REC_RESERVE_BYTES);
+        if (!reserve) { snprintf(why, sizeof why, "no free RAM"); return false; }
+    } else {
+        size_t hf = heapFree();
+        slotBytes = (frameBytes() + 31) & ~(size_t)31;
+        int want = hf > REC_LIVE_HEAP_KEEP ? (int)((hf - REC_LIVE_HEAP_KEEP) / slotBytes) : 0;
+        if (want > 65535) want = 65535;
+        while (want > 0 && !(arena = malloc((size_t)want * slotBytes))) want = want * 9 / 10;
+        if (arena && !(slotStack = malloc((size_t)want * sizeof *slotStack))) { free(arena); arena = NULL; want = 0; }
+        nSlots = nFree = arena ? want : 0;
+        for (int k = 0; k < nFree; k++) slotStack[k] = (u16)(nFree - 1 - k);
+    }
     active = true;
     return true;
 }
@@ -142,7 +189,8 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
         f = linearAlloc(bytes);
         lin = f != NULL;
     }
-    if (!f) f = malloc(bytes);
+    if (!f && su.live && nFree) f = (u16 *)(arena + (size_t)slotStack[--nFree] * slotBytes);
+    else if (!f && !su.live) f = malloc(bytes);
     if (!f) {
         char r[40];
         snprintf(r, sizeof r, "full, ~%luMB free", (unsigned long)((heapFree() + linearSpaceFree()) >> 20));
@@ -192,15 +240,17 @@ static int cmpU32(const void *a, const void *b)
 // Follow real time as close as possible
 // In short, camera times have a constant clock, while arrival times vary even by model
 // To solve bullshit with camera, we use its clock so the timing for GIFs follows that instead.
-static void snapHfrTimes(void)
+// Snap for frames 0 .. n-1 -> out. False if fits fail
+static bool snapFit(int n, u32 *out)
 {
-    if (count < 6) return;
-    u32 *d = malloc((size_t)count * sizeof *d);
-    int *k = malloc((size_t)count * sizeof *k);
-    if (!d || !k) { free(d); free(k); return; }
+    if (n < 6) return false;
+    u32 *d = malloc((size_t)n * sizeof *d);
+    int *k = malloc((size_t)n * sizeof *k);
+    if (!d || !k) { free(d); free(k); return false; }
+    bool ok = false;
     // Average frame period from camera gaps that look the same
     int nd = 0, last[2] = { -1, -1 };
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < n; i++) {
         int c = cams[i];
         if (last[c] >= 0) {
             u32 g = tus[i] - tus[last[c]];
@@ -208,51 +258,69 @@ static void snapHfrTimes(void)
         }
         last[c] = i;
     }
-    if (nd < 4) { free(d); free(k); return; }
-    qsort(d, (size_t)nd, sizeof d[0], cmpU32);
-    double P = d[nd / 2];
+    if (nd >= 4) {
+        qsort(d, (size_t)nd, sizeof d[0], cmpU32);
+        double P = d[nd / 2];
 
-    // Frames on cam clk, then over recording period
-    last[0] = last[1] = -1;
-    for (int i = 0; i < count; i++) {
-        int c = cams[i];
-        if (last[c] < 0) k[i] = 0;
-        else {
-            int step = (int)((tus[i] - tus[last[c]]) / P + 0.5);
-            k[i] = k[last[c]] + (step < 1 ? 1 : step);
+        // Frames on cam clk, then over recording period
+        last[0] = last[1] = -1;
+        for (int i = 0; i < n; i++) {
+            int c = cams[i];
+            if (last[c] < 0) k[i] = 0;
+            else {
+                int step = (int)((tus[i] - tus[last[c]]) / P + 0.5);
+                k[i] = k[last[c]] + (step < 1 ? 1 : step);
+            }
+            last[c] = i;
         }
-        last[c] = i;
-    }
-    // Least sqr slot of time against f#, from both cams
-    double sk[2] = { 0, 0 }, st[2] = { 0, 0 };
-    int cnt[2] = { 0, 0 };
-    for (int i = 0; i < count; i++) { sk[cams[i]] += k[i]; st[cams[i]] += tus[i]; cnt[cams[i]]++; }
-    double num = 0.0, den = 0.0;
-    for (int i = 0; i < count; i++) {
-        int c = cams[i];
-        double dk = k[i] - sk[c] / cnt[c];
-        num += dk * (tus[i] - st[c] / cnt[c]);
-        den += dk * dk;
-    }
-    if (den > 0.0) P = num / den;
+        // Least sqr slot of time against f#, from both cams
+        double sk[2] = { 0, 0 }, st[2] = { 0, 0 };
+        int cnt[2] = { 0, 0 };
+        for (int i = 0; i < n; i++) { sk[cams[i]] += k[i]; st[cams[i]] += tus[i]; cnt[cams[i]]++; }
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < n; i++) {
+            int c = cams[i];
+            double dk = k[i] - sk[c] / cnt[c];
+            num += dk * (tus[i] - st[c] / cnt[c]);
+            den += dk * dk;
+        }
+        if (den > 0.0) P = num / den;
 
-    // Camera frame start
-    double t0[2] = { 1e18, 1e18 };
-    for (int i = 0; i < count; i++) {
-        double t = tus[i] - k[i] * P;
-        if (t < t0[cams[i]]) t0[cams[i]] = t;
+        // Camera frame start
+        double t0[2] = { 1e18, 1e18 };
+        for (int i = 0; i < n; i++) {
+            double t = tus[i] - k[i] * P;
+            if (t < t0[cams[i]]) t0[cams[i]] = t;
+        }
+        double lo = 1e18;
+        for (int i = 0; i < n; i++) { double t = t0[cams[i]] + k[i] * P; if (t < lo) lo = t; }
+        // Only keep data if the order is correct
+        double prev = -1.0;
+        ok = true;
+        for (int i = 0; i < n && ok; i++) {
+            double t = t0[cams[i]] + k[i] * P - lo;
+            if (t <= prev) ok = false;
+            prev = t;
+        }
+        if (ok) for (int i = 0; i < n; i++) out[i] = (u32)(t0[cams[i]] + k[i] * P - lo + 0.5);
     }
-    double lo = 1e18;
-    for (int i = 0; i < count; i++) { double t = t0[cams[i]] + k[i] * P; if (t < lo) lo = t; }
-    // Only keep data if the order is correct
-    double prev = -1.0;
-    for (int i = 0; i < count; i++) {
-        double t = t0[cams[i]] + k[i] * P - lo;
-        if (t <= prev) { free(d); free(k); return; }
-        prev = t;
-    }
-    for (int i = 0; i < count; i++) tus[i] = (u32)(t0[cams[i]] + k[i] * P - lo + 0.5);
     free(d); free(k);
+    return ok;
+}
+
+static void snapHfrTimes(void)
+{
+    if (count < 6) return;
+    u32 *sn = malloc((size_t)count * sizeof *sn);
+    if (sn && snapFit(count, sn)) __atomic_store_n(&snapped, sn, __ATOMIC_RELEASE);
+    else free(sn);
+}
+
+// Preview snapped frames
+bool recSnapPreview(int n, u32 *out)
+{
+    int c = __atomic_load_n(&count, __ATOMIC_ACQUIRE);
+    return snapFit(n < c ? n : c, out);
 }
 
 int recCount(void) { return count; }
@@ -260,10 +328,15 @@ int recCam(int i) { return (i >= 0 && i < count) ? cams[i] : 0; }
 const RecSetup *recSetup(void) { return &su; }
 const u16 *recLeft(int i)  { return (i >= 0 && i < count) ? frames[i] : NULL; }
 const u16 *recRight(int i) { return (i >= 0 && i < count && su.both) ? frames[i] + (size_t)su.w * su.h : NULL; }
-// Held frames 
+// Frames still held (a live GIF frees them as it goes)
 size_t recBytes(void) { return (size_t)(count - released) * frameBytes(); }
-u32 recTimeMs(int i) { return (i >= 0 && i < count) ? tus[i] / 1000 : 0; }
-u32 recTimeUs(int i) { return (i >= 0 && i < count) ? tus[i] : 0; }
+u32 recTimeUs(int i)
+{
+    if (i < 0 || i >= count) return 0;
+    u32 *sn = __atomic_load_n(&snapped, __ATOMIC_ACQUIRE);
+    return sn ? sn[i] : tus[i];
+}
+u32 recArrivalUs(int i) { return (i >= 0 && i < count) ? tus[i] : 0; }
 
 void recStatusText(char *out, size_t n)
 {

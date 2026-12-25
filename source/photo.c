@@ -621,10 +621,8 @@ static void launchWorker(void)
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     if (prio < 0x3F) prio++;
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    if (n3ds) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, 2, false);
-    if (!photoThread) photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
+    // Split on workers
+    photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
     if (!photoThread) photoWorker(NULL);  
 
 }

@@ -23,4 +23,10 @@ u8 *hfrCompose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField
 // RGB888 of frame 1
 u8 *hfrComposeRec(int i, int *picW, int *picH);
 
+// Frame drawn rows at a time, reduces memory accesses
+typedef struct HfrRows HfrRows;
+HfrRows *hfrRowsBegin(int i, int *picW, int *picH);
+void hfrRowsDraw(const HfrRows *r, int y0, int y1, u8 *out);
+void hfrRowsEnd(HfrRows *r);
+
 #endif

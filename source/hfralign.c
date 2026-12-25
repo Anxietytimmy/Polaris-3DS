@@ -28,7 +28,8 @@
 #define HA_MAX_LOW (256 * 192)
 
 static bool enabled = true;
-void hfrAlignEnable(bool on) { enabled = on; }
+static void refInit(void);
+void hfrAlignEnable(bool on) { enabled = on; refInit(); }
 
 // Low res geometry
 typedef struct {
@@ -47,11 +48,18 @@ static void geoInit(Geo *g, int w, int h)
 }
 
 // ds x ds box average of (2R + G + B) / 4, 0..255
-static void lumaLow(const u16 *src, const Geo *g, u8 *dst)
+typedef struct { const u16 *src; const Geo *g; u8 *dst; } LumaJob;
+
+static void lumaRows(int y0, int y1, int slot, void *arg)
 {
+    (void)slot;
+    const LumaJob *lj = (const LumaJob *)arg;
+    const u16 *src = lj->src;
+    const Geo *g = lj->g;
+    u8 *dst = lj->dst;
     int ds = g->ds;
     u32 m = recip31((u32)(ds * ds * 4));
-    for (int y = 0; y < g->sh; y++)
+    for (int y = y0; y < y1; y++)
         for (int x = 0; x < g->sw; x++) {
             u32 acc = 0;
             for (int j = 0; j < ds; j++) {
@@ -60,6 +68,12 @@ static void lumaLow(const u16 *src, const Geo *g, u8 *dst)
             }
             dst[y * g->sw + x] = (u8)mulDiv(acc, m);
         }
+}
+
+static void lumaLow(const u16 *src, const Geo *g, u8 *dst)
+{
+    LumaJob j = { src, g, dst };
+    parallelFor(g->sh, 4, lumaRows, &j);
 }
 
 // Inverse of xf
@@ -185,15 +199,26 @@ static void blockRows(int j0, int j1, int slot, void *arg)
             if (hx0 + CB > hw) hx0 = hw - CB;
             if (hy0 + CB > hh) hy0 = hh - CB;
             u32 best = NO_COST; u64 total = 0; int count = 0, bx = 0, by = 0;
+            // 8x8 reference.
+            u32 ref[2 * CB];
+            for (int y = 0; y < CB; y++) {
+                const u8 *a = bj->Ah + (hy0 + y) * hw + hx0;
+                ref[2 * y] = load32(a);
+                ref[2 * y + 1] = load32(a + 4);
+            }
             for (int yy = 0; yy < NY; yy++) {
                 int sy = yy - HA_COARSE_RY;
                 for (int xx = 0; xx < NX; xx++) {
                     int sx = xx - HA_COARSE_RX;
                     int wx = hx0 + sx, wy = hy0 + sy;
                     if (wx < 0 || wy < 0 || wx + CB > hw || wy + CB > hh) continue;
-                    u32 c = 0;
-                    for (int y = 0; y < CB; y++)
-                        c += sadRow(bj->Ah + (hy0 + y) * hw + hx0, bj->Bh + (wy + y) * hw + wx, CB);
+                    const u8 *b = bj->Bh + wy * hw + wx;
+                    u32 c0 = 0, c1 = 0;
+                    for (int y = 0; y < CB; y++, b += hw) {
+                        c0 = usad8(ref[2 * y], load32(b), c0);
+                        c1 = usad8(ref[2 * y + 1], load32(b + 4), c1);
+                    }
+                    u32 c = c0 + c1;
                     total += c; count++;
                     if (c < best) { best = c; bx = sx; by = sy; }
                 }
@@ -294,13 +319,61 @@ typedef struct {
     bool ok[HA_MAX_NODES];
 } Work;
 
-// Shift field of Cam2 (B, Bh) against reference from Cam1
-static void measure(Work *w, const Geo *g, const u16 *ref, float *dx, float *dy)
+// Cam 1 reference, between 2 cam2 frames
+#define REF_CACHE 2
+typedef struct { u32 serial, t; int idx, sw, sh; const u16 *ptr; u8 *A; u64 used; } RefEntry;
+static RefEntry refCache[REF_CACHE];
+static LightLock refLock;
+static bool refLockInit;
+static u64 refUse;
+static void refInit(void) { if (!refLockInit) { LightLock_Init(&refLock); refLockInit = true; } }
+
+static bool refGet(int idx, const u16 *ptr, const Geo *g, u8 *A, u8 *Ah)
+{
+    size_t lo = (size_t)g->sw * g->sh, half = (size_t)(g->sw / 2) * (g->sh / 2);
+    bool hit = false;
+    LightLock_Lock(&refLock);
+    for (int k = 0; k < REF_CACHE && !hit; k++) {
+        RefEntry *e = &refCache[k];
+        if (e->A && e->idx == idx && e->ptr == ptr && e->serial == recSerial() && e->t == recArrivalUs(idx) && e->sw == g->sw && e->sh == g->sh) {
+            memcpy(A, e->A, lo);
+            memcpy(Ah, e->A + lo, half);
+            e->used = ++refUse;
+            hit = true;
+        }
+    }
+    LightLock_Unlock(&refLock);
+    return hit;
+}
+
+static void refPut(int idx, const u16 *ptr, const Geo *g, const u8 *A, const u8 *Ah)
+{
+    size_t lo = (size_t)g->sw * g->sh, half = (size_t)(g->sw / 2) * (g->sh / 2);
+    LightLock_Lock(&refLock);
+    RefEntry *e = &refCache[0];
+    for (int k = 1; k < REF_CACHE; k++) if (refCache[k].used < e->used) e = &refCache[k];
+    if (e->A && (e->sw != g->sw || e->sh != g->sh)) { free(e->A); e->A = NULL; }
+    if (!e->A) e->A = malloc((size_t)HA_MAX_LOW + (size_t)HA_MAX_LOW / 4);
+    if (e->A) {
+        memcpy(e->A, A, lo);
+        memcpy(e->A + lo, Ah, half);
+        e->idx = idx; e->ptr = ptr; e->serial = recSerial(); e->t = recArrivalUs(idx);
+        e->sw = g->sw; e->sh = g->sh;
+        e->used = ++refUse;
+    }
+    LightLock_Unlock(&refLock);
+}
+
+// Shift field of cam2 against cam1 reference
+static void measure(Work *w, const Geo *g, const u16 *ref, int idx, float *dx, float *dy)
 {
     int n = g->gw * g->gh;
-    lumaLow(ref, g, w->A);
-    highPass(w->A, g->sw, g->sh, w->sums);
-    halve(w->A, g->sw, g->sh, w->Ah);
+    if (!refGet(idx, ref, g, w->A, w->Ah)) {
+        lumaLow(ref, g, w->A);
+        highPass(w->A, g->sw, g->sh, w->sums);
+        halve(w->A, g->sw, g->sh, w->Ah);
+        refPut(idx, ref, g, w->A, w->Ah);
+    }
     BlockJob bj = { w->A, w->B, w->Ah, w->Bh, g, w->dx, w->dy, w->ok };
     parallelFor(g->gh, 2, blockRows, &bj);
 #ifdef HA_DEBUG
@@ -314,7 +387,7 @@ static void measure(Work *w, const Geo *g, const u16 *ref, float *dx, float *dy)
 }
 
 // Grid for Cam2 frame, from cam1 frames
-static bool hfrMeasure(const u16 *cam2, const u16 *prev, const u16 *next, float f, int w, int h, const Affine *xf, HfrField *out)
+static bool hfrMeasure(const u16 *cam2, const u16 *prev, int pi, const u16 *next, int ni, float f, int w, int h, const Affine *xf, HfrField *out)
 {
     Geo g;
     geoInit(&g, w, h);
@@ -338,8 +411,8 @@ static bool hfrMeasure(const u16 *cam2, const u16 *prev, const u16 *next, float 
     highPass(wk->B, g.sw, g.sh, sums);
     halve(wk->B, g.sw, g.sh, wk->Bh);
 
-    if (prev) measure(wk, &g, prev, px, py);
-    if (next) measure(wk, &g, next, nx, ny);
+    if (prev) measure(wk, &g, prev, pi, px, py);
+    if (next) measure(wk, &g, next, ni, nx, ny);
     if (!prev) { f = 1.0f; px = nx; py = ny; }
     if (!next) { f = 0.0f; nx = px; ny = py; }
 
@@ -367,21 +440,50 @@ typedef struct {
     int w, h, x0, ew;
     u8 *rgb;
     InvXf xf;
-    const int *colI, *colW;
+    const int *colI, *colW, *segEnd;
     volatile int *done, *pct;
 } DrawJob;
 
-static void drawRows(int y0, int y1, int slot, void *arg)
+// Motion offset span pixel cap
+#define SPAN 8
+
+// 65536 / k scan steps
+static const s32 RECIP16[SPAN] = { 0, 65536, 32768, 21845, 16384, 13107, 10923, 9362 };
+
+// Bilinear cam2 as 8bit RGB
+static inline bool warpPixel(const u16 *img, int w, int h, s64 u, s64 v, u8 *o)
 {
-    (void)slot;
-    const DrawJob *d = (const DrawJob *)arg;
+    if ((u64)u > ((u64)(w - 1) << 32) || (u64)v > ((u64)(h - 1) << 32)) return false;
+    int x0 = (int)(u >> 32), y0 = (int)(v >> 32);
+    s32 fx = (s32)((u32)(u >> 21) & 2047), fy = (s32)((u32)(v >> 21) & 2047);
+    const u16 *r0 = img + y0 * w + x0;
+    int sx = x0 + 1 < w ? 1 : 0;
+    const u16 *r1 = y0 + 1 < h ? r0 + w : r0;
+    u32 p00 = r0[0], p10 = r0[sx], p01 = r1[0], p11 = r1[sx];
+    s32 a, b, t, d;
+    a = E5[p00 >> 11]; b = E5[p10 >> 11]; t = (a << 11) + (b - a) * fx;
+    a = E5[p01 >> 11]; b = E5[p11 >> 11]; d = (a << 11) + (b - a) * fx;
+    o[0] = ROUND14((u32)((t << 11) + (d - t) * fy) >> 8);
+    a = E6[(p00 >> 5) & 63]; b = E6[(p10 >> 5) & 63]; t = (a << 11) + (b - a) * fx;
+    a = E6[(p01 >> 5) & 63]; b = E6[(p11 >> 5) & 63]; d = (a << 11) + (b - a) * fx;
+    o[1] = ROUND14((u32)((t << 11) + (d - t) * fy) >> 8);
+    a = E5[p00 & 31]; b = E5[p10 & 31]; t = (a << 11) + (b - a) * fx;
+    a = E5[p01 & 31]; b = E5[p11 & 31]; d = (a << 11) + (b - a) * fx;
+    o[2] = ROUND14((u32)((t << 11) + (d - t) * fy) >> 8);
+    return true;
+}
+
+// Rows y0..y1-1 into out (out is row y0)
+static void drawBand(const DrawJob *d, int y0, int y1, u8 *out)
+{
     const HfrField *f = d->f;
+    const int ew = d->ew;
     s32 rowU[64], rowV[64];
     for (int y = y0; y < y1; y++) {
-        u8 *o = d->rgb + (size_t)y * d->ew * 3;
+        u8 *o = out + (size_t)(y - y0) * ew * 3;
         if (d->cam1) {
             const u16 *l = d->cam1 + (size_t)y * d->w + d->x0;
-            row565(o, l, d->ew);
+            row565(o, l, ew);
             continue;
         }
         // Grid row for this line
@@ -401,52 +503,101 @@ static void drawRows(int y0, int y1, int slot, void *arg)
         }
         s64 u, v;
         rowStart(&d->xf, d->x0, y, &u, &v);
+        const s64 dU = d->xf.dU, dV = d->xf.dV;
         const u16 *fl = d->fill ? d->fill + (size_t)y * d->w + d->x0 : NULL;
-        for (int x = 0; x < d->ew; x++, o += 3, u += d->xf.dU, v += d->xf.dV) {
-            s64 su = u, sv = v;
+        const u16 *cam2 = d->cam2;
+        const int w = d->w, h = d->h;
+        // Field offset at column x, 32.32
+        #define FIELD_AT(x, ou, ov) do { \
+            int i_ = d->colI[x], i1_ = i_ + 1 < f->gw ? i_ + 1 : i_; s32 t_ = d->colW[x]; \
+            ou = (s64)(rowU[i_] + (s32)(((s64)(rowU[i1_] - rowU[i_]) * t_) >> 8)) * 65536; \
+            ov = (s64)(rowV[i_] + (s32)(((s64)(rowV[i1_] - rowV[i_]) * t_) >> 8)) * 65536; } while (0)
+        for (int x = 0; x < ew; ) {
+            int n = ew - x < SPAN ? ew - x : SPAN;
+            s64 su = u, sv = v, stepU = dU, stepV = dV;
             if (f) {
-                int i = d->colI[x], i1 = i + 1 < f->gw ? i + 1 : i;
-                s32 t = d->colW[x];
-                s32 du = rowU[i] + (s32)(((s64)(rowU[i1] - rowU[i]) * t) >> 8);
-                s32 dv = rowV[i] + (s32)(((s64)(rowV[i1] - rowV[i]) * t) >> 8);
-                su += (s64)du * 65536;
-                sv += (s64)dv * 65536;
+                if (n > d->segEnd[x] - x) n = d->segEnd[x] - x;
+                // Span 1st and last pixel offset
+                s64 au, av, bu, bv;
+                FIELD_AT(x, au, av);
+                su += au; sv += av;
+                if (n > 1) {
+                    FIELD_AT(x + n - 1, bu, bv);
+                    stepU += ((bu - au) * RECIP16[n - 1]) >> 16;
+                    stepV += ((bv - av) * RECIP16[n - 1]) >> 16;
+                }
             }
-            u32 R[3];
-            if (sample565(d->cam2, d->w, d->h, su, sv, R)) { o[0] = ROUND14(R[0]); o[1] = ROUND14(R[1]); o[2] = ROUND14(R[2]); }
-            else if (fl) row565(o, fl + x, 1);   // past camera 2's edge
-            else o[0] = o[1] = o[2] = 0;
+            for (int k = 0; k < n; k++, o += 3, su += stepU, sv += stepV) {
+                if (warpPixel(cam2, w, h, su, sv, o)) continue;
+                if (fl) row565(o, fl + x + k, 1);   // past camera 2's edge
+                else o[0] = o[1] = o[2] = 0;
+            }
+            x += n;
+            u += dU * n;
+            v += dV * n;
+        }
+        #undef FIELD_AT
+    }
+}
+
+static void drawRows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const DrawJob *d = (const DrawJob *)arg;
+    drawBand(d, y0, y1, d->rgb + (size_t)y0 * d->ew * 3);
+    if (d->pct) __atomic_store_n(d->pct, __atomic_add_fetch(d->done, y1 - y0, __ATOMIC_RELAXED) * 100 / d->h, __ATOMIC_RELAXED);
+}
+
+static bool drawSetup(DrawJob *d, const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField *f, int w, int h, const Affine *xf,
+                      int outX0, int outW, int **cols)
+{
+    int ew = outW - outX0;
+    *cols = NULL;
+    if (ew <= 0 || outX0 < 0 || outW > w || (!cam1 && !cam2)) return false;
+    if (f && f->gw > 64) f = NULL;
+    if (f) {
+        *cols = malloc(sizeof(int) * (size_t)(ew + 1) * 3);
+        if (!*cols) return false;
+    }
+    memset(d, 0, sizeof *d);
+    d->cam1 = cam1; d->cam2 = cam2; d->fill = fill; d->f = f; d->w = w; d->h = h; d->x0 = outX0; d->ew = ew;
+    d->colI = *cols; d->colW = *cols ? *cols + ew + 1 : NULL; d->segEnd = *cols ? *cols + 2 * (ew + 1) : NULL;
+    invXf(xf, &d->xf);
+    if (f) {
+        int *ci = *cols, *cw = *cols + ew + 1, *se = *cols + 2 * (ew + 1);
+        for (int x = 0; x <= ew; x++) {
+            float fx = (outX0 + x - f->x0) / f->step;
+            // Before 1st node and past final field
+            int cell = fx < 0.0f ? -1 : (int)fx;
+            if (fx < 0.0f) fx = 0.0f;
+            if (fx > f->gw - 1) { fx = (float)(f->gw - 1); cell = f->gw - 1; }
+            ci[x] = (int)fx;
+            cw[x] = (int)((fx - ci[x]) * 256.0f);
+            se[x] = cell;  
+        }
+        // segEnd[x]: first column in a different cell
+        int end = ew + 1, cell = se[ew];
+        for (int x = ew; x >= 0; x--) {
+            if (se[x] != cell) { end = x + 1; cell = se[x]; }
+            se[x] = end;
         }
     }
-    if (d->pct) __atomic_store_n(d->pct, __atomic_add_fetch(d->done, y1 - y0, __ATOMIC_RELAXED) * 100 / d->h, __ATOMIC_RELAXED);
+    return true;
 }
 
 // Crop Cam1, warp Cam2
 u8 *hfrCompose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField *f, int w, int h, const Affine *xf, int outX0, int outW, int *picW,
                volatile int *done, volatile int *pct)
 {
-    int ew = outW - outX0;
-    if (ew <= 0 || outX0 < 0 || outW > w || (!cam1 && !cam2)) return NULL;
-    if (f && f->gw > 64) f = NULL;
-    u8 *rgb = malloc((size_t)ew * h * 3);
-    int *cols = f ? malloc(sizeof(int) * (size_t)ew * 2) : NULL;
-    if (!rgb || (f && !cols)) { free(rgb); free(cols); return NULL; }
-    DrawJob d = { .cam1 = cam1, .cam2 = cam2, .fill = fill, .f = f, .w = w, .h = h, .x0 = outX0, .ew = ew, .rgb = rgb,
-                  .colI = cols, .colW = cols ? cols + ew : NULL, .done = done, .pct = pct };
-    invXf(xf, &d.xf);
-    if (f) {
-        int *ci = cols, *cw = cols + ew;
-        for (int x = 0; x < ew; x++) {
-            float fx = (outX0 + x - f->x0) / f->step;
-            if (fx < 0.0f) fx = 0.0f;
-            if (fx > f->gw - 1) fx = (float)(f->gw - 1);
-            ci[x] = (int)fx;
-            cw[x] = (int)((fx - ci[x]) * 256.0f);
-        }
-    }
+    DrawJob d;
+    int *cols;
+    if (!drawSetup(&d, cam1, cam2, fill, f, w, h, xf, outX0, outW, &cols)) return NULL;
+    u8 *rgb = malloc((size_t)d.ew * h * 3);
+    if (!rgb) { free(cols); return NULL; }
+    d.rgb = rgb; d.done = done; d.pct = pct;
     parallelFor(h, 8, drawRows, &d);
     free(cols);
-    *picW = ew;
+    *picW = d.ew;
     return rgb;
 }
 
@@ -454,35 +605,72 @@ u8 *hfrCompose(const u16 *cam1, const u16 *cam2, const u16 *fill, const HfrField
 static int neighbour(int i, int dir)
 {
     for (int k = i + dir, steps = 0; k >= 0 && k < recCount() && steps < 3; k += dir, steps++) {
-        u32 a = recTimeMs(i), b = recTimeMs(k);
+        u32 a = recArrivalUs(i) / 1000, b = recArrivalUs(k) / 1000;
         if ((a > b ? a - b : b - a) > HA_NEAR_MS) return -1;
         if (!recCam(k)) return k;
     }
     return -1;
 }
 
-u8 *hfrComposeRec(int i, int *picW, int *picH)
+// Frame ready to be drawn
+struct HfrRows {
+    DrawJob d;
+    HfrField *fld;
+    int *cols;
+};
+
+HfrRows *hfrRowsBegin(int i, int *picW, int *picH)
 {
     const RecSetup *su = recSetup();
     const u16 *F = recLeft(i);
     if (!F) return NULL;
+    HfrRows *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
     *picH = su->h;
-    if (!recCam(i)) return hfrCompose(F, NULL, NULL, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
-
-    int p = neighbour(i, -1), n = neighbour(i, +1);
-    const u16 *fill = p >= 0 ? recLeft(p) : n >= 0 ? recLeft(n) : NULL;
-    if (!enabled || (p < 0 && n < 0)) return hfrCompose(NULL, F, fill, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
-
-    float f = 0.5f;
-    if (p >= 0 && n >= 0) {
-        u32 tp = recTimeUs(p), tn = recTimeUs(n), t = recTimeUs(i);
-        if (tn > tp) f = (float)(t - tp) / (float)(tn - tp);
-        if (f < 0.1f) f = 0.1f;
-        if (f > 0.9f) f = 0.9f;
+    bool ok;
+    if (!recCam(i)) ok = drawSetup(&r->d, F, NULL, NULL, NULL, su->w, su->h, &su->xf, su->outX0, su->outW, &r->cols);
+    else {
+        int p = neighbour(i, -1), n = neighbour(i, +1);
+        const u16 *fill = p >= 0 ? recLeft(p) : n >= 0 ? recLeft(n) : NULL;
+        bool measured = false;
+        if (enabled && (p >= 0 || n >= 0)) {
+            float f = 0.5f;
+            if (p >= 0 && n >= 0) {
+                u32 tp = recArrivalUs(p), tn = recArrivalUs(n), t = recArrivalUs(i);
+                if (tn > tp) f = (float)(t - tp) / (float)(tn - tp);
+                if (f < 0.1f) f = 0.1f;
+                if (f > 0.9f) f = 0.9f;
+            }
+            r->fld = malloc(sizeof *r->fld);
+            refInit();
+            measured = r->fld && hfrMeasure(F, p >= 0 ? recLeft(p) : NULL, p, n >= 0 ? recLeft(n) : NULL, n, f, su->w, su->h, &su->xf, r->fld);
+        }
+        ok = drawSetup(&r->d, NULL, F, fill, measured ? r->fld : NULL, su->w, su->h, &su->xf, su->outX0, su->outW, &r->cols);
     }
-    HfrField *fld = malloc(sizeof *fld);
-    bool ok = fld && hfrMeasure(F, p >= 0 ? recLeft(p) : NULL, n >= 0 ? recLeft(n) : NULL, f, su->w, su->h, &su->xf, fld);
-    u8 *rgb = hfrCompose(NULL, F, fill, ok ? fld : NULL, su->w, su->h, &su->xf, su->outX0, su->outW, picW, NULL, NULL);
-    free(fld);
+    if (!ok) { hfrRowsEnd(r); return NULL; }
+    *picW = r->d.ew;
+    return r;
+}
+
+void hfrRowsDraw(const HfrRows *r, int y0, int y1, u8 *out) { drawBand(&r->d, y0, y1, out); }
+
+void hfrRowsEnd(HfrRows *r)
+{
+    if (!r) return;
+    free(r->cols);
+    free(r->fld);
+    free(r);
+}
+
+u8 *hfrComposeRec(int i, int *picW, int *picH)
+{
+    HfrRows *r = hfrRowsBegin(i, picW, picH);
+    if (!r) return NULL;
+    u8 *rgb = malloc((size_t)r->d.ew * r->d.h * 3);
+    if (rgb) {
+        r->d.rgb = rgb;
+        parallelFor(r->d.h, 8, drawRows, &r->d);
+    }
+    hfrRowsEnd(r);
     return rgb;
 }

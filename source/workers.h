@@ -34,6 +34,8 @@ bool workersHasCore(int core);
 // Split work into chunks ad spread over threads
 typedef void (*RangeFn)(int start, int end, int slot, void *arg);
 void parallelFor(int n, int minChunk, RangeFn fn, void *arg);
+// Limit the calling thread's parallelFor to selected cores
+void workersAllow(u32 coreMask);
 
 
 // Run  fn(arg) on fastest idle core

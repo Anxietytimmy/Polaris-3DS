@@ -107,7 +107,9 @@ void workersInit(void)
         w->core = core;
         LightEvent_Init(&w->go, RESET_ONESHOT);
         LightEvent_Init(&w->done, RESET_STICKY);
-        w->thread = threadCreate(workerMain, w, 16 * 1024, prio, core, false);
+        // on C1/C3 set the lowest priority for workers to ensure the OS doesn't fight us
+        s32 wp = (core == 1 || core == 3) ? 0x3F : prio;
+        w->thread = threadCreate(workerMain, w, 16 * 1024, wp, core, false);
         // If threads aren't allowed on the core, skip.
         if (w->thread) numWorkers++;   
     }
@@ -147,6 +149,10 @@ static void dispatch(Worker *w, int mode)
     LightEvent_Signal(&w->go);
 }
 
+// Cores avalible for parallelFor
+static __thread u32 allowMask = 0xFFFFFFFFu;
+void workersAllow(u32 coreMask) { allowMask = coreMask; }
+
 void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
 {
     if (n <= 0) return;
@@ -161,19 +167,22 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
     Worker *help[WORKERS_MAX];
     int nh = 0;
     for (int i = 0; i < numWorkers; i++)
-        if (tryClaim(&workers[i])) help[nh++] = &workers[i];
+        if (((allowMask >> workers[i].core) & 1u) && tryClaim(&workers[i])) help[nh++] = &workers[i];
     if (nh == 0) {
         __atomic_store_n(&jobLock, 0, __ATOMIC_RELEASE);
         fn(0, n, 0, arg);
         return;
     }
 
-    // 4 Chunks per thread as a minimum
-    int chunk = n / ((nh + 1) * 4);
+    // 8 Chunks per thread as a minimum to reduce stalls
+    int chunk = n / ((nh + 1) * 8);
     if (chunk < minChunk) chunk = minChunk;
     job.fn = fn; job.arg = arg; job.n = n; job.chunk = chunk; job.next = 0;
 
-    for (int i = 0; i < nh; i++) dispatch(help[i], 1);
+    // Helpers on other cores
+    int me = svcGetProcessorID();
+    for (int i = 0; i < nh; i++) if (help[i]->core != me) dispatch(help[i], 1);
+    for (int i = 0; i < nh; i++) if (help[i]->core == me) dispatch(help[i], 1);
     // Get the main thread to also help out, then free for the next call
     runChunks(0);                                   
     for (int i = 0; i < nh; i++) {

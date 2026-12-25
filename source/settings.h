@@ -185,6 +185,22 @@ static inline u32 usad8(u32 a, u32 b, u32 acc)
     return acc;
 }
 static inline u32 load32(const void *p) { u32 v; __builtin_memcpy(&v, p, 4); return v; }
+// uqsub8: a - b per byte, stopping at 0
+static inline u32 uqsub8(u32 a, u32 b)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    u32 r;
+    __asm__("uqsub8 %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    u32 r = 0;
+    for (int k = 0; k < 32; k += 8) {
+        int d = (int)((a >> k) & 255) - (int)((b >> k) & 255);
+        r |= (u32)(d > 0 ? d : 0) << k;
+    }
+    return r;
+#endif
+}
 
 // Sum of |a - b| over n bytes
 static inline u32 sadRow(const u8 *a, const u8 *b, int n)

@@ -1060,6 +1060,7 @@ int main(void)
         if (kind[which] == 0) {                
             STEP("buffer error, port %d", port[which], 0);
             svcClearEvent(errEvent[port[which]]);
+            gifCamTrouble();
             if (s.mode == MODE_HFR) hfrBufferError();
             // Restart if enough errors are reached.
             if (++camErrors >= CAM_ERRORS_RESTART) {
@@ -1068,7 +1069,8 @@ int main(void)
                 camRestarts++;
                 camErrors = 0;
                 restartStream(&s);
-            } else if (isDual(&s)) recoverBoth(&s);
+            // Restart only one camera in HFR
+            } else if (isDual(&s) && s.mode != MODE_HFR) recoverBoth(&s);
             else recoverPort(&s, port[which]);
 
             continue;
@@ -1164,6 +1166,10 @@ int main(void)
             u64 nowMs = osGetTime();
             if (!recActive() || nowMs - recMsgMs >= REC_MSG_MS) {
                 recStatusText(alignMsg, sizeof alignMsg);
+                // Live GIF backing off for the cameras
+                int duty = gifLiveDuty();
+                size_t l = strlen(alignMsg);
+                if (duty < 100 && l < sizeof alignMsg) snprintf(alignMsg + l, sizeof alignMsg - l, "  GIF %d%%", duty);
                 recMsgMs = nowMs;
             }
 

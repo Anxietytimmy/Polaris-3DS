@@ -9,6 +9,8 @@
 #include "thumbs.h"
 #include "postfx.h"
 #include "hfralign.h"
+#include "workers.h"
+#include "px565.h"
 
 // Save frames written into RAM as a GIF
 
@@ -27,18 +29,32 @@ static Thread gifThread = NULL;
 static volatile int gifState = GIF_IDLE;
 static volatile bool gifStop = false;
 static bool gifLiveJob = false;
+// Buffer errors, time GIF recording can functino
+static volatile u32 camTrouble;
+static volatile int liveDuty = 100;
+void gifCamTrouble(void) { __atomic_add_fetch(&camTrouble, 1, __ATOMIC_RELAXED); }
+// total time gif work is done while recording
+int gifLiveDuty(void) { return gifLiveJob && gifState == GIF_BUSY ? liveDuty : 100; }
 static volatile int gifFrame = 0, gifFrames = 0, gifPart = 1, gifParts = 1, gifSeq = 0;
 static int gifNum;
 static bool gifHalf, gifFbSide;
 static PostOpts gifPost;
 static u32 gifBytes, gifMs;
 // Save stats
-static u32 gifTOpen, gifTFrames, gifTEncode, gifTWrite, gifTClose;
+static u32 gifTOpen, gifTFrames, gifTQuant, gifTEncode, gifTWrite, gifTClose;
 static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
 static char gifName[24];
+// But why tho
+static char gifWhy[40];
+static void gifFail(const char *why, int frame)
+{
+    if (gifWhy[0]) return;
+    if (frame >= 0) snprintf(gifWhy, sizeof gifWhy, "%s, frame %d", why, frame + 1);
+    else snprintf(gifWhy, sizeof gifWhy, "%s", why);
+}
 
 // Palette
-// P = in use frame
+//  P = in use frame
 typedef struct {
     u8 pal[256][3];
     int n;
@@ -148,7 +164,8 @@ static void buildPalette(const u32 *hist, u16 *cols)
     memset(P->lut, 0xFF, sizeof P->lut);
 }
 
-static inline u8 nearest(int key)
+// Run once per color 
+static __attribute__((noinline)) u8 nearestSlow(int key)
 {
     u8 v = P->lut[key];
     if (v != 0xFF) return v;
@@ -163,32 +180,113 @@ static inline u8 nearest(int key)
     return (u8)best;
 }
 
+// Save with 2 threads.
+// One builds data while the other writes in 256kb chunks on SD
+
+// SD writer
+#define GIF_POOL_MAX 4
+typedef struct { FILE *f; u8 *p; size_t n; volatile bool *err; } WrReq;
+static struct {
+    Thread th;
+    LightLock lock;
+    CondVar cv;
+    u8 *mem, *free[GIF_POOL_MAX];
+    int nFree;
+    WrReq q[GIF_POOL_MAX];
+    int qn;
+    bool busy, quit, on;
+} wr;
+
+// Wait time on SD
+static u32 encStallMs;
+
+static void writerFn(void *arg)
+{
+    (void)arg;
+    LightLock_Lock(&wr.lock);
+    for (;;) {
+        while (!wr.qn && !wr.quit) CondVar_Wait(&wr.cv, &wr.lock);
+        if (!wr.qn) break;
+        WrReq r = wr.q[0];
+        wr.qn--;
+        memmove(wr.q, wr.q + 1, (size_t)wr.qn * sizeof r);
+        wr.busy = true;
+        LightLock_Unlock(&wr.lock);
+        u64 t0 = svcGetSystemTick();
+        bool bad = fwrite(r.p, 1, r.n, r.f) != r.n;
+        u32 ms = msSince(t0);
+        LightLock_Lock(&wr.lock);
+        gifTWrite += ms;
+        if (bad) { *r.err = true; gifFail("SD write error", -1); }
+        wr.free[wr.nFree++] = r.p;
+        wr.busy = false;
+        CondVar_Broadcast(&wr.cv);
+    }
+    LightLock_Unlock(&wr.lock);
+}
+
+// Free buffer
+static u8 *wrGetBuf(void)
+{
+    u64 t0 = svcGetSystemTick();
+    LightLock_Lock(&wr.lock);
+    while (!wr.nFree) CondVar_Wait(&wr.cv, &wr.lock);
+    u8 *p = wr.free[--wr.nFree];
+    LightLock_Unlock(&wr.lock);
+    encStallMs += msSince(t0);
+    return p;
+}
+
+static void wrSubmit(FILE *f, u8 *p, size_t n, volatile bool *err)
+{
+    LightLock_Lock(&wr.lock);
+    if (n) wr.q[wr.qn++] = (WrReq){ f, p, n, err };
+    else wr.free[wr.nFree++] = p;
+    CondVar_Broadcast(&wr.cv);
+    LightLock_Unlock(&wr.lock);
+}
+
+// Queue on SD
+static void wrDrain(void)
+{
+    if (!wr.on) return;
+    LightLock_Lock(&wr.lock);
+    while (wr.qn || wr.busy) CondVar_Wait(&wr.cv, &wr.lock);
+    LightLock_Unlock(&wr.lock);
+}
+
 typedef struct {
     FILE *f;
-    u8 *buf;          
-    size_t len, total;
+    u8 *buf;            
+    bool ownBuf;
+    size_t len, total;  
     u8 blk[256];
-    int blkLen;
-    u32 bits;
-    int nBits;
-    bool err;
+    volatile bool err;
 } Out;
 
 static void outWrite(Out *o, const void *p, size_t n)
 {
     u64 t0 = svcGetSystemTick();
-    if (fwrite(p, 1, n, o->f) != n) o->err = true;
-    gifTWrite += msSince(t0);
+    if (fwrite(p, 1, n, o->f) != n) { o->err = true; gifFail("SD write error", -1); }
+    u32 ms = msSince(t0);
+    gifTWrite += ms;
+    encStallMs += ms;
     o->total += n;
 }
 static void outFlush(Out *o)
 {
-    if (o->len && !o->err) outWrite(o, o->buf, o->len);
+    if (!o->buf) return;
+    if (!o->ownBuf) {
+        wrSubmit(o->f, o->buf, o->err ? 0 : o->len, &o->err);
+        o->total += o->len;
+        o->buf = NULL;
+    } else if (o->len && !o->err) outWrite(o, o->buf, o->len);
     o->len = 0;
 }
 static void outBytes(Out *o, const void *p, size_t n)
 {
     if (o->err) return;
+    if (!o->buf && wr.on) { o->buf = wrGetBuf(); o->len = 0; }
     if (!o->buf) { outWrite(o, p, n); return; }
     const u8 *s = (const u8 *)p;
     while (n) {
@@ -196,72 +294,158 @@ static void outBytes(Out *o, const void *p, size_t n)
         if (k > n) k = n;
         memcpy(o->buf + o->len, s, k);
         o->len += k; s += k; n -= k;
-        if (o->len == GIF_BUF) outFlush(o);
+        if (o->len == GIF_BUF) {
+            outFlush(o);
+            if (n && !o->buf && wr.on) { o->buf = wrGetBuf(); o->len = 0; }
+            if (!o->buf && n) { outWrite(o, s, n); return; }
+        }
     }
 }
 static void outU16(Out *o, int v) { u8 b[2] = { (u8)v, (u8)(v >> 8) }; outBytes(o, b, 2); }
 
-static void flushBlk(Out *o)
+static void flushBlk(Out *o, int n)
 {
-    if (!o->blkLen) return;
-    u8 n = (u8)o->blkLen;
-    outBytes(o, &n, 1);
-    outBytes(o, o->blk, o->blkLen);
-    o->blkLen = 0;
+    if (!n) return;
+    u8 c = (u8)n;
+    outBytes(o, &c, 1);
+    outBytes(o, o->blk, (size_t)n);
 }
 
-static inline void putCode(Out *o, u32 code, int len)
+// Downsized to 2048 for bandwidth reasons. Because the N64 wasn't bad enough I guess.
+#define LZW_CODES 2048
+#define HSIZE (LZW_CODES * 2)
+// Frame strips, easier to split between cores
+#define LZW_STRIPS 8
+// One word per key/code, saves us a load
+static u32 hTabs[WORKERS_SLOTS][HSIZE];
+
+typedef struct {
+    const u8 *idx;
+    int stride, x0, y0, w, h, strips;
+    u8 *bits;
+    size_t off[LZW_STRIPS];
+    u32 nbits[LZW_STRIPS];
+} LzwJob;
+
+// Bit in local
+#define PUT(code) do {                                              \
+        bits |= (u32)(code) << nBits;                               \
+        nBits += len;                                               \
+        while (nBits >= 8) {                                        \
+            out[ob++] = (u8)bits;                                   \
+            bits >>= 8;                                             \
+            nBits -= 8;                                             \
+        }                                                           \
+    } while (0)
+
+static void lzwStrips(int s0, int s1, int slot, void *arg)
 {
-    o->bits |= code << o->nBits;
-    o->nBits += len;
-    while (o->nBits >= 8) {
-        o->blk[o->blkLen++] = (u8)o->bits;
-        o->bits >>= 8;
-        o->nBits -= 8;
-        if (o->blkLen == 255) flushBlk(o);
+    LzwJob *j = (LzwJob *)arg;
+    const u32 CLEAR = 256, EOI = 257;
+    u32 *hTab = hTabs[slot];
+    for (int s = s0; s < s1; s++) {
+        int ya = j->h * s / j->strips, yb = j->h * (s + 1) / j->strips;
+        u8 *out = j->bits + j->off[s];
+        size_t ob = 0;
+        u32 bits = 0;
+        int nBits = 0, len = 9, top = (int)EOI;
+        memset(hTab, 0, sizeof hTabs[0]);
+        if (s == 0) PUT(CLEAR);
+        u32 prefix = j->idx[(size_t)(j->y0 + ya) * j->stride + j->x0];
+        for (int y = ya; y < yb; y++) {
+            const u8 *row = j->idx + (size_t)(j->y0 + y) * j->stride + j->x0;
+            for (int x = y == ya ? 1 : 0; x < j->w; x++) {
+                u32 c = row[x];
+                u32 key = (prefix << 8) | c, e;
+                u32 hp = ((key + 1) * 2654435761u) >> (32 - 12);
+                while ((e = hTab[hp]) && (e >> 12) != key) hp = (hp + 1) & (HSIZE - 1);
+                if (e) { prefix = e & 0xFFF; continue; }
+                PUT(prefix);
+                hTab[hp] = (key << 12) | (u32)++top;
+                if (top >= (1 << len)) len++;
+                if (top == LZW_CODES - 1) {
+                    PUT(CLEAR);
+                    memset(hTab, 0, sizeof hTabs[0]);
+                    len = 9; top = (int)EOI;
+                }
+                prefix = c;
+            }
+        }
+        PUT(prefix);
+        if (s == j->strips - 1) PUT(EOI);
+        else {
+            // Decoding adds an entry, clear accordingly
+            if (top + 1 == (1 << len)) len++;
+            PUT(CLEAR);
+        }
+        j->nbits[s] = (u32)(ob * 8 + (size_t)nBits);
+        if (nBits) out[ob] = (u8)bits;
     }
 }
+#undef PUT
 
-#define HSIZE 8192
-// Changed to one word per entry, 32kb instead of 48
-static u32 hTab[HSIZE];
-
-static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h)
+// Sub blocks of 255 bytes
+typedef struct { Out *o; int n; } Blk;
+static inline void blkPut(Blk *b, u8 v)
 {
-    const int CLEAR = 256, EOI = 257;
-    int len = 9, top = EOI;
-    memset(hTab, 0, sizeof hTab);
-    o->bits = 0; o->nBits = 0; o->blkLen = 0;
+    b->o->blk[b->n++] = v;
+    if (b->n == 255) { flushBlk(b->o, 255); b->n = 0; }
+}
+
+// Join strips
+static void lzwJoin(Out *o, const LzwJob *j)
+{
     u8 minSize = 8;
     outBytes(o, &minSize, 1);
-    putCode(o, CLEAR, len);
-    int prefix = -1;
-    for (int y = 0; y < h; y++) {
-        const u8 *row = idx + (size_t)(y0 + y) * stride + x0;
-        for (int x = 0; x < w; x++) {
-            int c = row[x];
-            if (prefix < 0) { prefix = c; continue; }
-            u32 key = ((u32)prefix << 8) | (u32)c, e;
-            u32 hp = ((key + 1) * 2654435761u) >> 19;
-            while ((e = hTab[hp]) && (e >> 12) != key) hp = (hp + 1) & (HSIZE - 1);
-            if (e) { prefix = (int)(e & 0xFFF); continue; }
-            putCode(o, (u32)prefix, len);
-            hTab[hp] = (key << 12) | (u32)++top;
-            if (top >= (1 << len)) len++;
-            if (top == 4095) {
-                putCode(o, CLEAR, len);
-                memset(hTab, 0, sizeof hTab);
-                len = 9; top = EOI;
+    Blk b = { o, 0 };
+    u32 acc = 0;
+    int na = 0;
+    for (int s = 0; s < j->strips; s++) {
+        const u8 *p = j->bits + j->off[s];
+        size_t full = j->nbits[s] / 8;
+        int rem = (int)(j->nbits[s] % 8);
+        if (!na) {
+            // Byte align to run once
+            while (full) {
+                size_t k = (size_t)(255 - b.n);
+                if (k > full) k = full;
+                memcpy(o->blk + b.n, p, k);
+                b.n += (int)k; p += k; full -= k;
+                if (b.n == 255) { flushBlk(o, 255); b.n = 0; }
             }
-            prefix = c;
+        } else {
+            for (size_t k = 0; k < full; k++) {
+                acc |= (u32)p[k] << na;
+                blkPut(&b, (u8)acc);
+                acc >>= 8;
+            }
+            p += full;
+        }
+        if (rem) {
+            acc |= ((u32)*p & ((1u << rem) - 1)) << na;
+            na += rem;
+            if (na >= 8) { blkPut(&b, (u8)acc); acc >>= 8; na -= 8; }
         }
     }
-    if (prefix >= 0) putCode(o, (u32)prefix, len);
-    putCode(o, EOI, len);
-    if (o->nBits) { o->blk[o->blkLen++] = (u8)o->bits; o->bits = 0; o->nBits = 0; }
-    flushBlk(o);
+    if (na) blkPut(&b, (u8)acc);
+    flushBlk(o, b.n);
     u8 end = 0;
     outBytes(o, &end, 1);
+}
+
+// Handle worst case
+static size_t lzwCap(int pixels) { return (size_t)pixels * 3 / 2 + 16; }
+
+static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h, u8 *bits)
+{
+    LzwJob j = { idx, stride, x0, y0, w, h, h < LZW_STRIPS ? h : LZW_STRIPS, bits, { 0 }, { 0 } };
+    size_t at = 0;
+    for (int s = 0; s < j.strips; s++) {
+        j.off[s] = at;
+        at += lzwCap(w * (h * (s + 1) / j.strips - h * s / j.strips));
+    }
+    parallelFor(j.strips, 1, lzwStrips, &j);
+    lzwJoin(o, &j);
 }
 
 static const u8 BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
@@ -282,52 +466,130 @@ static void halve(u8 *rgb, int w, int h)
     }
 }
 
-// Pick one frame, then write in textured rectangle
-static void writeFrame(Out *o, const u8 *rgb, u8 *shown, u8 *idx, int w, int h, bool first, int delay)
+// Data for tonemapping
+typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; } FrameSrc;
+
+static void srcFree(FrameSrc *fs)
 {
+    free(fs->rgb);
+    hfrRowsEnd(fs->rows);
+    fs->rgb = NULL;
+    fs->rows = NULL;
+}
+
+// Rows per run, 640 wide bands < 8kB
+#define QUANT_BAND 4
+
+// Pick one frame, then write in textured rectangle
+// Colours are picked per row on all cores (rows don't depend on each other), the changed area is joined after
+typedef struct {
+    const u8 *rgb;
+    u8 *shown, *idx;
+    int w, *rowX;
+    bool first;
     int dith[16];
-    for (int i = 0; i < 16; i++) dith[i] = (BAYER[i] * 2 + 1) * GIF_DITHER / 32 - GIF_DITHER / 2;
-    if (!T5[287]) for (int v = 0; v < 288; v++) T5[v] = (u8)to5(v - 16);
-    int x0 = w, y0 = h, x1 = -1, y1 = -1;
-    for (int y = 0; y < h; y++) {
-        const int *dr = dith + (y & 3) * 4;
-        const u8 *p = rgb + (size_t)y * w * 3;
-        u8 *s = shown + (size_t)y * w * 3;
-        u8 *q = idx + (size_t)y * w;
+    const u16 *src;   
+    int stride, sx0;
+    const HfrRows *rows;  
+    u8 **band;
+} QuantJob;
+
+
+// Pixels as one word load, try to keep as many things in cache as possible
+static void quantRows(int y0, int y1, int slot, void *arg)
+{
+    const QuantJob *j = (const QuantJob *)arg;
+    const int w = j->w;
+    const bool first = j->first;
+    const u8 *lut = P->lut;
+    const u32 keep = 0x01010101u * GIF_KEEP;
+    u8 *band = j->rows ? j->band[slot] : NULL;
+    int bandY = y0, bandEnd = y0;
+    for (int y = y0; y < y1; y++) {
+        const int *dr = j->dith + (y & 3) * 4;
+        const u8 *t5s[4] = { T5 + 16 + dr[0], T5 + 16 + dr[1], T5 + 16 + dr[2], T5 + 16 + dr[3] };
+        const u8 *__restrict p = j->rgb ? j->rgb + (size_t)y * w * 3 : NULL;
+        if (band) {
+            // Avoid building a full frame
+            if (y >= bandEnd) {
+                bandY = y;
+                bandEnd = y + QUANT_BAND < y1 ? y + QUANT_BAND : y1;
+                hfrRowsDraw(j->rows, bandY, bandEnd, band);
+            }
+            p = band + (size_t)(y - bandY) * w * 3;
+        }
+        const u16 *__restrict sr = j->src ? j->src + (size_t)y * j->stride + j->sx0 : NULL;
+        u8 *__restrict s = j->shown + (size_t)y * w * 3;
+        u8 *__restrict q = j->idx + (size_t)y * w;
         int rx0 = w, rx1 = -1;
         for (int x = 0; x < w; x++, p += 3, s += 3) {
+            u32 pw;
+            // Same as camera data
+            if (sr) { u32 c = sr[x]; pw = E5[c >> 11] | (u32)E6[(c >> 5) & 63] << 8 | (u32)E5[c & 31] << 16; }
+            // Last pixel of row read
+            else if (x < w - 1) pw = load32(p);
+            else pw = p[0] | (u32)p[1] << 8 | (u32)p[2] << 16;
             if (!first) {
-                int d0 = p[0] - s[0], d1 = p[1] - s[1], d2 = p[2] - s[2];
-                if (d0 < 0) d0 = -d0;
-                if (d1 < 0) d1 = -d1;
-                if (d2 < 0) d2 = -d2;
-                if (d0 <= GIF_KEEP && d1 <= GIF_KEEP && d2 <= GIF_KEEP) { q[x] = GIF_TRANSP; continue; }
+                u32 sw = load32(s);
+                u32 d = uqsub8(pw, sw) | uqsub8(sw, pw);
+                if (!(uqsub8(d, keep) & 0xFFFFFFu)) { q[x] = GIF_TRANSP; continue; }
             }
-            s[0] = p[0]; s[1] = p[1]; s[2] = p[2];
-            const u8 *t5 = T5 + 16 + dr[x & 3];
-            int key = (t5[p[0]] << 10) | (t5[p[1]] << 5) | t5[p[2]];
-            q[x] = nearest(key);
+            u32 r = pw & 255, g = (pw >> 8) & 255, b = (pw >> 16) & 255;
+            s[0] = (u8)r; s[1] = (u8)g; s[2] = (u8)b;
+            const u8 *t5 = t5s[x & 3];
+            int key = (t5[r] << 10) | (t5[g] << 5) | t5[b];
+            // Make sure two cores write the same values
+            u8 v = lut[key];
+            q[x] = v != 0xFF ? v : nearestSlow(key);
             if (rx0 > x) rx0 = x;
             rx1 = x;
         }
-        if (rx1 >= 0) {
-            if (rx0 < x0) x0 = rx0;
-            if (rx1 > x1) x1 = rx1;
-            if (y0 > y) y0 = y;
-            y1 = y;
-        }
+        j->rowX[2 * y] = rx0;
+        j->rowX[2 * y + 1] = rx1;
     }
-    if (x1 < 0) { x0 = y0 = x1 = y1 = 0; idx[0] = GIF_TRANSP; }   
+}
 
+typedef struct { int x0, y0, x1, y1; } Rect4;
+
+// Color from RGB or 565 cam direct data
+static Rect4 quantFrame(const FrameSrc *fs, u8 *shown, u8 *idx, int *rowX, int w, int h, bool first)
+{
+    QuantJob j = { fs->rgb, shown, idx, w, rowX, first, { 0 }, fs->src, fs->stride, fs->x0, fs->rows, NULL };
+    // 1 band per worker slot
+    static u8 bandMem[WORKERS_SLOTS][((MAX_CAM_W * 3 * QUANT_BAND + 4) + 31) & ~31] __attribute__((aligned(32)));
+    u8 *bands[WORKERS_SLOTS];
+    if (fs->rows) {
+        for (int k = 0; k < WORKERS_SLOTS; k++) bands[k] = bandMem[k];
+        j.band = bands;
+    }
+    for (int i = 0; i < 16; i++) j.dith[i] = (BAYER[i] * 2 + 1) * GIF_DITHER / 32 - GIF_DITHER / 2;
+    if (!T5[287]) for (int v = 0; v < 288; v++) T5[v] = (u8)to5(v - 16);
+    parallelFor(h, 8, quantRows, &j);
+    Rect4 r = { w, h, -1, -1 };
+    for (int y = 0; y < h; y++) {
+        int rx0 = rowX[2 * y], rx1 = rowX[2 * y + 1];
+        if (rx1 < 0) continue;
+        if (rx0 < r.x0) r.x0 = rx0;
+        if (rx1 > r.x1) r.x1 = rx1;
+        if (r.y0 > y) r.y0 = y;
+        r.y1 = y;
+    }
+    if (r.x1 < 0) { r.x0 = r.y0 = r.x1 = r.y1 = 0; idx[0] = GIF_TRANSP; }
+    return r;
+}
+
+static void emitFrame(Out *o, const u8 *idx, int w, Rect4 r, int delay, u8 *bits)
+{
     u8 gce[8] = { 0x21, 0xF9, 4, (1 << 2) | 1, (u8)delay, (u8)(delay >> 8), GIF_TRANSP, 0 };
     outBytes(o, gce, sizeof gce);
     u8 sep = 0x2C;
     outBytes(o, &sep, 1);
-    outU16(o, x0); outU16(o, y0); outU16(o, x1 - x0 + 1); outU16(o, y1 - y0 + 1);
+    outU16(o, r.x0); outU16(o, r.y0); outU16(o, r.x1 - r.x0 + 1); outU16(o, r.y1 - r.y0 + 1);
     u8 flags = 0;
     outBytes(o, &flags, 1);
-    lzw(o, idx, w, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    lzw(o, idx, w, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, bits);
 }
+
 
 // Finished frame for GIF
 static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
@@ -341,7 +603,7 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
     } else {
         rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
     }
-    if (!rgb) return NULL;
+    if (!rgb) { gifFail("no RAM for frame", i); return NULL; }
     if (gifHalf) { 
         halve(rgb, *w, *h);
         *w /= 2;
@@ -349,9 +611,42 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
     }
     if (postActive(&gifPost) && !postProcess(rgb, *w, *h, &gifPost, NULL)) {
         free(rgb);
+        gifFail("no RAM for filters", i);
         return NULL;
     }
     return rgb;
+}
+
+// Source frame, avoid building it
+static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char **suffix)
+{
+    memset(fs, 0, sizeof *fs);
+    const RecSetup *su = recSetup();
+    if (!gifHalf && !postActive(&gifPost)) {
+        const u16 *L = recLeft(i), *R = recRight(i);
+        int m = su->mode;
+        if (m == MODE_HFR && L && !recCam(i) && su->outX0 >= 0 && su->outW <= su->w && su->outW > su->outX0) {
+            fs->src = L; fs->stride = su->w; fs->x0 = su->outX0;
+            *w = su->outW - su->outX0; *h = su->h; *suffix = "_HFR";
+            return true;
+        }
+        // Measure cam2 in HFR
+        if (m == MODE_HFR && L) {
+            *suffix = "_HFR";
+            fs->rows = hfrRowsBegin(i, w, h);
+            if (!fs->rows) gifFail("no RAM for frame", i);
+            return fs->rows != NULL;
+        }
+        if (m != MODE_HFR && L && !((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) {
+            bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
+            fs->src = two && part ? R : L; fs->stride = su->w; fs->x0 = 0;
+            *w = su->w; *h = su->h;
+            *suffix = two ? (part ? (m == MODE_FB ? "_F" : "_R") : (m == MODE_FB ? "_B" : "_L")) : "";
+            return true;
+        }
+    }
+    fs->rgb = buildFrame(part, i, w, h, suffix);
+    return fs->rgb != NULL;
 }
 
 // Frame delays
@@ -379,14 +674,43 @@ static void makeDelays(u16 *d, int n)
 typedef struct {
     Out o;
     Pal *pal;
-    u8 *shown, *idx;
+    u8 *shown, *idx, *bits;
+    int *rowX;
     int w, h;
     char path[64], tmp[72];
-    u32 *dlyAt;         // offset of recorded delay
     bool open;
 } GifFile;
 
-// Handle tmp gifs
+static s32 gifMainPrio = 0x30;
+
+// Start writer + one SD buffer
+static void pipeStart(int files)
+{
+    memset(&wr, 0, sizeof wr);
+    LightLock_Init(&wr.lock); CondVar_Init(&wr.cv);
+    encStallMs = 0;
+    int nb = files + 1;
+    if (nb > GIF_POOL_MAX) nb = GIF_POOL_MAX;
+    wr.mem = malloc((size_t)nb * GIF_BUF);
+    if (!wr.mem) return;
+    for (int k = 0; k < nb; k++) wr.free[wr.nFree++] = wr.mem + (size_t)k * GIF_BUF;
+    // Go ahead of main to free write buffers as soon as possible
+    s32 prio = gifMainPrio - 1 < 0x18 ? 0x18 : gifMainPrio - 1;
+    wr.th = threadCreate(writerFn, NULL, 16 * 1024, prio, -2, false);
+    wr.on = wr.th != NULL;
+    if (!wr.on) { free(wr.mem); wr.mem = NULL; }
+}
+
+static void pipeStop(void)
+{
+    if (wr.th) {
+        LightLock_Lock(&wr.lock); wr.quit = true; CondVar_Broadcast(&wr.cv); LightLock_Unlock(&wr.lock);
+        threadJoin(wr.th, U64_MAX); threadFree(wr.th);
+    }
+    free(wr.mem);
+    memset(&wr, 0, sizeof wr);
+}
+
 static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h, const char *suffix, bool live)
 {
     memset(g, 0, sizeof *g);
@@ -396,16 +720,27 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
     if (part == 0) snprintf(gifName, sizeof gifName, "POL_%04d%s.gif", gifNum, suffix);
     else snprintf(gifName, sizeof gifName, "POL_%04d_%c/%s.gif", gifNum, gifName[9], suffix + 1);   // POL_0001_B/F.gif
     thumbsAddRGB(g->path + sizeof(PHOTO_DIR "/") - 1, rgb0, w, h);
-    g->shown = malloc((size_t)w * h * 3);
+    g->shown = malloc((size_t)w * h * 3 + 4);
     g->idx = malloc((size_t)w * h);
-    u8 *obuf = malloc(GIF_BUF);
+    g->bits = malloc(lzwCap(w * h) + LZW_STRIPS * 16);
+    g->rowX = malloc((size_t)h * 2 * sizeof(int));
+    bool ok = g->shown && g->idx && g->bits && g->rowX;
+    if (!wr.on && ok) {
+        g->o.buf = malloc(GIF_BUF);
+        g->o.ownBuf = g->o.buf != NULL;
+    }
     u64 t0 = svcGetSystemTick();
-    FILE *f = (g->shown && g->idx) ? fopen(g->tmp, "wb") : NULL;
+    FILE *f = ok ? fopen(g->tmp, "wb") : NULL;
     gifTOpen += msSince(t0);
-    if (!f) { free(g->shown); free(g->idx); free(obuf); g->shown = g->idx = NULL; return false; }
+    if (!ok) gifFail("no RAM for GIF buffers", -1);
+    else if (!f) gifFail("can't create file", -1);
+    if (!f) {
+        free(g->shown); free(g->idx); free(g->bits); free(g->rowX); free(g->o.ownBuf ? g->o.buf : NULL);
+        memset(g, 0, sizeof *g);
+        return false;
+    }
     setvbuf(f, NULL, _IONBF, 0);
     g->o.f = f;
-    g->o.buf = obuf;
     g->open = true;
 
     Out *o = &g->o;
@@ -419,42 +754,37 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
     return true;
 }
 
-static void gifPut(GifFile *g, int i, const u8 *rgb, int delay)
+// Get colors and compress
+static void gifPut(GifFile *g, int i, const FrameSrc *fs, int delay)
 {
-    // Delay at 4B in CTRL block
-    if (g->dlyAt) g->dlyAt[i] = (u32)(g->o.total + g->o.len + 4);
     P = g->pal;
-    u32 wr = gifTWrite;
     u64 t0 = svcGetSystemTick();
-    writeFrame(&g->o, rgb, g->shown, g->idx, g->w, g->h, i == 0, delay);
-    gifTEncode += msSince(t0) - (gifTWrite - wr);
-}
-
-// Change delays even if they're already written
-static void gifPatchDelay(GifFile *g, int i, u16 d)
-{
-    u32 at = g->dlyAt[i];
-    u8 b[2] = { (u8)d, (u8)(d >> 8) };
-    if (g->o.buf && at >= g->o.total) { memcpy(g->o.buf + (at - g->o.total), b, 2); return; }
-    u64 t0 = svcGetSystemTick();
-    if (fseek(g->o.f, (long)at, SEEK_SET) != 0 || fwrite(b, 1, 2, g->o.f) != 2) g->o.err = true;
-    gifTWrite += msSince(t0);
+    Rect4 r = quantFrame(fs, g->shown, g->idx, g->rowX, g->w, g->h, i == 0);
+    gifTQuant += msSince(t0);
+    t0 = svcGetSystemTick();
+    u32 stall = encStallMs;
+    emitFrame(&g->o, g->idx, g->w, r, delay, g->bits);
+    gifTEncode += msSince(t0) - (encStallMs - stall);
 }
 
 static bool gifClose(GifFile *g, bool good)
 {
-    if (!g->open) { free(g->dlyAt); return false; }
+    if (!g->open) return false;
     Out *o = &g->o;
+    wrDrain();
     if (fseek(o->f, 0, SEEK_END) != 0) o->err = true;
     u8 trailer = 0x3B;
     outBytes(o, &trailer, 1);
     outFlush(o);
+    wrDrain();
     good = good && !o->err;
     u64 t0 = svcGetSystemTick();
-    if (fclose(o->f) != 0) good = false;
-    if (good && strcmp(g->tmp, g->path) && rename(g->tmp, g->path) != 0) good = false;
+    if (fclose(o->f) != 0) { good = false; gifFail("SD close error", -1); }
+    if (good && strcmp(g->tmp, g->path) && rename(g->tmp, g->path) != 0) { good = false; gifFail("rename failed", -1); }
     gifTClose += msSince(t0);
-    free(o->buf); free(g->shown); free(g->idx); free(g->dlyAt);
+    if (o->ownBuf) free(o->buf);
+    else if (o->buf) wrSubmit(NULL, o->buf, 0, NULL);
+    free(g->shown); free(g->idx); free(g->bits); free(g->rowX);
     if (!good) remove(g->tmp);
     else gifBytes += (u32)o->total;
     g->open = false;
@@ -476,16 +806,17 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
     for (int i = 0; i < n && good && !g.o.err; i++) {
         if (gifStop) { good = false; break; }
         gifFrame = i + 1;
+        FrameSrc fs = { rgb, NULL, 0, 0, NULL };
+        rgb = NULL;
         if (i > 0) {
             int fw, fh;
             t0 = svcGetSystemTick();
-            rgb = buildFrame(part, i, &fw, &fh, &suffix);
+            bool got = frameSrc(part, i, &fs, &fw, &fh, &suffix);
             gifTFrames += msSince(t0);
-            if (!rgb) { good = false; break; }
+            if (!got) { good = false; break; }
         }
-        gifPut(&g, i, rgb, delays[i]);
-        free(rgb);
-        rgb = NULL;
+        gifPut(&g, i, &fs, delays[i]);
+        srcFree(&fs);
     }
     free(rgb);
     return gifClose(&g, good);
@@ -505,6 +836,7 @@ static void gifWorker(void *arg)
     bool ok = n > 0 && delays && hist && cols && pal;
     if (ok) makeDelays(delays, n);
     P = pal;
+    pipeStart(1);
 
     for (int part = 0; ok && part < gifParts; part++) {
         gifPart = part + 1;
@@ -535,12 +867,13 @@ static void gifWorker(void *arg)
         buildPalette(hist, cols);
         ok = writeGif(part, pal, delays, n);
     }
+    pipeStop();
     free(delays); free(hist); free(cols); free(pal);
     gifMs = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
     gifState = ok ? GIF_DONE : gifStop ? GIF_STOPPED : GIF_FAILED;
 }
 
-// Encode GIFs as they're recorded. 
+// Frame i out once appropriate frames are ahead of it
 static bool liveReady(int i, int look, bool *done)
 {
     for (;;) {
@@ -551,6 +884,29 @@ static bool liveReady(int i, int look, bool *done)
         if (fin && sc >= n) { *done = i >= n; return !*done; }
         if (sc > i + look) return true;
         svcSleepThread(2 * 1000000LL);
+    }
+}
+
+// Assuming threads have not cleared memory correctly, wait a bit before stopping
+static bool liveSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char **suffix)
+{
+    bool clean = !gifWhy[0];
+    for (int tries = 0; ; tries++) {
+        if (frameSrc(part, i, fs, w, h, suffix)) return true;
+        if (gifStop || tries >= 300) return false;
+        if (clean) gifWhy[0] = '\0';   
+        svcSleepThread(10 * 1000000LL);
+    }
+}
+
+static u8 *liveBuild(int part, int i, int *w, int *h, const char **suffix)
+{
+    bool clean = !gifWhy[0];
+    for (int tries = 0; ; tries++) {
+        u8 *rgb = buildFrame(part, i, w, h, suffix);
+        if (rgb || gifStop || tries >= 300) return rgb;
+        if (clean) gifWhy[0] = '\0';
+        svcSleepThread(10 * 1000000LL);
     }
 }
 
@@ -565,15 +921,21 @@ static void liveWorker(void *arg)
     GifFile *gf = calloc((size_t)parts, sizeof *gf);
     u32 *hist = malloc(32768 * sizeof(u32));
     u16 *cols = malloc(32768 * sizeof(u16));
-    u16 *dly = malloc(REC_MAX_FRAMES * sizeof(u16));
+    // Cam CLK fit, refresh every 32 frames
+    u32 *est = hfr ? malloc(REC_MAX_FRAMES * sizeof(u32)) : NULL;
+    int estN = 0;
+    bool estOk = false;
     u8 *rgb0[2] = { NULL, NULL };
-    bool ok = pals && gf && hist && cols && dly;
+    bool ok = pals && gf && hist && cols && (!hfr || est);
+    if (!ok) gifFail("no RAM to start", -1);
+    pipeStart(parts);
 
     // Palette from the first frames
     int n0 = 0;
     if (ok && liveReady(PAL_FRAMES_LIVE - 1, 0, &done)) n0 = PAL_FRAMES_LIVE;
     else if (ok && !gifStop) n0 = recCount();
     if (n0 > PAL_FRAMES_LIVE) n0 = PAL_FRAMES_LIVE;
+    if (ok && n0 <= 0 && !gifStop) gifFail("no frames", -1);
     ok = ok && n0 > 0;
     done = false;
     for (int part = 0; ok && part < parts; part++) {
@@ -584,7 +946,7 @@ static void liveWorker(void *arg)
             for (int i = 0; ok && i < n0; i += 2) {
                 int w, h;
                 const char *suffix;
-                u8 *rgb = buildFrame(part, i, &w, &h, &suffix);
+                u8 *rgb = liveBuild(part, i, &w, &h, &suffix);
                 if (!rgb) { ok = false; break; }
                 histAddRGB(hist, rgb, w, h);
                 free(rgb);
@@ -605,63 +967,83 @@ static void liveWorker(void *arg)
         int w, h;
         const char *suffix;
         u64 tf = svcGetSystemTick();
-        rgb0[part] = buildFrame(part, 0, &w, &h, &suffix);
+        rgb0[part] = liveBuild(part, 0, &w, &h, &suffix);
         gifTFrames += msSince(tf);
         ok = rgb0[part] && gifOpen(&gf[part], part, &pals[part], rgb0[part], w, h, suffix, true);
-        if (ok && hfr) ok = (gf[part].dlyAt = malloc(REC_MAX_FRAMES * sizeof(u32))) != NULL;
+        if (!ok) gifFail("no RAM for GIF buffers", -1);
     }
 
-    // Frame delay data
+    // Frames, same delays as makeDelays one frame at a time
     u32 shownCs = 0;
     int i = 0;
+    // Wait a bit since writing + saving is too bandwidth intensive for the 3DS, because nintendo thought the DS's memory issues were funny
+    u32 seenTrouble = camTrouble;
+    u64 calmSince = svcGetSystemTick();
+    liveDuty = 100;
     while (ok && liveReady(i, look, &done)) {
+        u64 workStart = svcGetSystemTick();
+        // On N3DS, recording is on C0/2. Once its done then encode on all cores
+        workersAllow(recActive() ? (1u << 0) | (1u << 2) : ~0u);
         int n = recCount();
         u32 avg = n > 1 ? recTimeUs(n - 1) / (u32)(n - 1) : 100000;
         u32 endUs = i + 1 < n ? recTimeUs(i + 1) : recTimeUs(n - 1) + avg;
+        // HFR recording camera clk used so far instead of final while recording
+        if (hfr && !recFinal() && i + 1 < n) {
+            // Refresh every 32 frames, 4 if holding close
+            if (!estOk || n - estN >= 32 || (i + 1 >= estN && n - estN >= 4)) { estOk = recSnapPreview(n, est); estN = n; }
+            endUs = estOk && i + 1 < estN ? est[i + 1] : recArrivalUs(i + 1);
+        }
         int dl = (int)((endUs + 5000) / 10000) - (int)shownCs;
         if (dl < minCs) dl = minCs;
         if (dl > 65535) dl = 65535;
         shownCs += (u32)dl;
-        dly[i] = (u16)dl;
         for (int part = 0; ok && part < parts; part++) {
-            u8 *rgb = rgb0[part];
+            FrameSrc fs = { rgb0[part], NULL, 0, 0, NULL };
             rgb0[part] = NULL;
-            if (!rgb) {
+            if (!fs.rgb) {
                 int fw, fh;
                 const char *suffix;
                 u64 tf = svcGetSystemTick();
-                rgb = buildFrame(part, i, &fw, &fh, &suffix);
+                bool got = liveSrc(part, i, &fs, &fw, &fh, &suffix);
                 gifTFrames += msSince(tf);
+                if (!got) { ok = false; break; }
             }
-            if (!rgb) { ok = false; break; }
-            gifPut(&gf[part], i, rgb, dl);
-            free(rgb);
-            if (gf[part].o.err) ok = false;
+            gifPut(&gf[part], i, &fs, dl);
+            srcFree(&fs);
+            if (gf[part].o.err) { ok = false; gifFail("SD write error", i); }
         }
         i++;
         gifFrame = i;
         recConsume(hfr ? (i > 3 ? i - 3 : 0) : i);
-    }
-    ok = ok && done;
 
-    // HFR handles these differently, delays are based off CLK. 
-    // Patch delays already written
-    if (ok && hfr && i > 0) {
-        u16 *fd = malloc((size_t)i * sizeof(u16));
-        if (fd) {
-            makeDelays(fd, i);
-            for (int k = 0; k < i; k++)
-                if (fd[k] != dly[k]) for (int part = 0; part < parts; part++) gifPatchDelay(&gf[part], k, fd[k]);
-            free(fd);
+        u64 now = svcGetSystemTick();
+        u32 tr = camTrouble;
+        if (tr != seenTrouble) {
+            seenTrouble = tr;
+            liveDuty = liveDuty > 20 ? liveDuty / 2 : 10;
+            calmSince = now;
+        } else if (now - calmSince > (u64)SYSCLOCK_ARM11 && liveDuty < 100) {
+            liveDuty = liveDuty + 10 > 100 ? 100 : liveDuty + 10;
+            calmSince = now;
+        }
+        if (recActive() && liveDuty < 100) {
+            // Rest so work is liveDuty% of the time
+            u64 rest = (now - workStart) * (u64)(100 - liveDuty) / (u64)liveDuty;
+            u64 cap = (u64)SYSCLOCK_ARM11 / 5;
+            if (rest > cap) rest = cap;
+            svcSleepThread((s64)(rest * 1000000000ULL / SYSCLOCK_ARM11));
         }
     }
+    ok = ok && done;
+    workersAllow(~0u);
+
     for (int part = 0; gf && part < parts; part++) {
         free(rgb0[part]);
         if (!gifClose(&gf[part], ok)) ok = false;
     }
-    // clear
+    pipeStop();
     recConsume(recCount());
-    free(pals); free(gf); free(hist); free(cols); free(dly);
+    free(pals); free(gf); free(hist); free(cols); free(est);
     gifMs = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
     gifState = ok ? GIF_DONE : gifStop ? GIF_STOPPED : GIF_FAILED;
 }
@@ -687,19 +1069,19 @@ static bool startJob(const Settings *s, ThreadFunc fn)
     gifStop = false;
     gifPart = 1; gifFrame = 0; gifFrames = recCount();
     gifBytes = 0; gifMs = 0;
-    gifTOpen = gifTFrames = gifTEncode = gifTWrite = gifTClose = 0;
+    gifTOpen = gifTFrames = gifTQuant = gifTEncode = gifTWrite = gifTClose = 0;
     gifName[0] = '\0';
+    gifWhy[0] = '\0';
     gifSeq++;
     gifState = GIF_BUSY;
 
     // Handles about the same as the photo worker
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    gifMainPrio = prio;
     if (prio < 0x3F) prio++;
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    if (n3ds) gifThread = threadCreate(fn, NULL, 32 * 1024, prio, 2, false);
-    if (!gifThread) gifThread = threadCreate(fn, NULL, 32 * 1024, prio, -2, false);
+    // C0 included in work
+    gifThread = threadCreate(fn, NULL, 32 * 1024, prio, -2, false);
     return gifThread != NULL;
 }
 
@@ -747,8 +1129,8 @@ void gifTimingText(char *out, size_t n)
     if (!n) return;
     out[0] = '\0';
     if (gifState != GIF_DONE && gifState != GIF_FAILED && gifState != GIF_STOPPED) return;
-    snprintf(out, n, "GIF ms: frames %lu encode %lu\nGIF ms: open %lu wr %lu close %lu\n",
-             (unsigned long)gifTFrames, (unsigned long)gifTEncode,
+    snprintf(out, n, "GIF ms: frames %lu colours %lu lzw %lu\nGIF ms: open %lu wr %lu close %lu\n",
+             (unsigned long)gifTFrames, (unsigned long)gifTQuant, (unsigned long)gifTEncode,
              (unsigned long)gifTOpen, (unsigned long)gifTWrite, (unsigned long)gifTClose);
 }
 
@@ -759,6 +1141,7 @@ void gifStatusText(char *out, size_t n)
     switch (gifState) {
     case GIF_BUSY:
         if (gifFrame == 0) snprintf(out, n, "GIF%s: picking colours...", part);
+        else if (gifLiveJob && recActive() && liveDuty < 100) snprintf(out, n, "Live GIF: frame %d / %d (%d%%)", gifFrame, gifFrames, liveDuty);
         else if (gifLiveJob) snprintf(out, n, "Live GIF: frame %d / %d%s", gifFrame, gifFrames, recActive() ? "" : " (finishing)");
         else snprintf(out, n, "GIF%s: frame %d / %d", part, gifFrame, gifFrames);
         break;
@@ -769,7 +1152,10 @@ void gifStatusText(char *out, size_t n)
                  (unsigned long)(gifMs / 1000), (unsigned long)(gifMs % 1000 / 100));
         break;
     }
-    case GIF_FAILED:  snprintf(out, n, "GIF save failed"); break;
+    case GIF_FAILED:
+        if (gifWhy[0]) snprintf(out, n, "GIF failed: %s", gifWhy);
+        else snprintf(out, n, "GIF save failed");
+        break;
     case GIF_STOPPED: snprintf(out, n, "GIF stopped at frame %d / %d", gifFrame, gifFrames); break;
     default: if (n) out[0] = '\0'; break;
     }
