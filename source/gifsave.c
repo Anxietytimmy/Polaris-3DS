@@ -445,6 +445,7 @@ static bool lzwSmall(void)
         bool n3ds = false;
         APT_CheckNew3DS(&n3ds);
         small = GIF_LZW_SMALL_O3DS && !n3ds;
+    }
     return small;
 }
 
