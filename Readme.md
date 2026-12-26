@@ -276,3 +276,12 @@
 - 18.4MB + 107.1MB (N3DS 124MB)
 - 53.2MB + 127.7MB (N3DS 172MB)
 - Linear memory breaks above 128MB normally, so its the most we can get for now.
+- A table showing total frames at maximum resolution per mode is shown below
+
+
+
+| Mode| 64MB | 80MB | 124MB | 172MB |
+| --- | --- | --- | --- | --- |
+| Single | 74 | 100 | 176 | 267 |
+| live GIF | 116 | 174 | Indefinite | Indefinite |
+
