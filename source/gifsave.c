@@ -17,6 +17,15 @@
 #define GIF_TRANSP 255
 #define GIF_KEEP 16
 #define GIF_DITHER 24
+// Bullshit with A11, PT insomnia
+// Its got no prefetcher, so fuck it, we get 128 bytes ahead instead, speeds up by about 3%
+#ifndef GIF_PLD
+#define GIF_PLD 1
+#endif
+#ifndef GIF_PLD_LZW
+#define GIF_PLD_LZW 0
+#endif
+#define PF_AHEAD 128
 // Buffered bytes before writes
 #define GIF_BUF (256 * 1024)
 #define PAL_FRAMES 64
@@ -332,6 +341,10 @@ static void flushBlk(Out *o, int n)
 #define LZW_STRIPS 8
 // One word per key/code, saves us a load
 static u32 hTabs[WORKERS_SLOTS][HSIZE];
+// On O3DS, use a smaller LZW code size to keep more data in cache
+#ifndef GIF_LZW_SMALL_O3DS
+#define GIF_LZW_SMALL_O3DS 1
+#endif
 
 typedef struct {
     const u8 *idx;
@@ -342,61 +355,98 @@ typedef struct {
 } LzwJob;
 
 // Bit in local
-#define PUT(code) do {                                              \
+#define PUT(code, n) do {                                           \
         bits |= (u32)(code) << nBits;                               \
-        nBits += len;                                               \
-        while (nBits >= 8) {                                        \
-            out[ob++] = (u8)bits;                                   \
-            bits >>= 8;                                             \
-            nBits -= 8;                                             \
-        }                                                           \
+        nBits += (n);                                               \
+        u16 two_ = (u16)bits;                                       \
+        __builtin_memcpy(op, &two_, 2);                             \
+        op += nBits >> 3;                                           \
+        bits >>= nBits & ~7;                                        \
+        nBits &= 7;                                                 \
     } while (0)
 
-static void lzwStrips(int s0, int s1, int slot, void *arg)
+// Code width = bit length most recent
+static inline int codeLen(int top) { return 32 - __builtin_clz((u32)top); }
+
+// Either 2048 or 1024.
+static inline __attribute__((always_inline)) void lzwStripsT(int s0, int s1, int slot, void *arg, const int codes)
 {
     LzwJob *j = (LzwJob *)arg;
+    // Hash to ensure prefixes don't overflow
+    const u32 hsize = (u32)codes * 2;
+    const int sh = codes == LZW_CODES ? 4 : 3;
     const u32 CLEAR = 256, EOI = 257;
     u32 *hTab = hTabs[slot];
     for (int s = s0; s < s1; s++) {
         int ya = j->h * s / j->strips, yb = j->h * (s + 1) / j->strips;
-        u8 *out = j->bits + j->off[s];
-        size_t ob = 0;
+        u8 *out = j->bits + j->off[s], *op = out;
         u32 bits = 0;
-        int nBits = 0, len = 9, top = (int)EOI;
-        memset(hTab, 0, sizeof hTabs[0]);
-        if (s == 0) PUT(CLEAR);
+        int nBits = 0, top = (int)EOI;
+        memset(hTab, 0, hsize * sizeof(u32));
+        if (s == 0) PUT(CLEAR, 9);
         u32 prefix = j->idx[(size_t)(j->y0 + ya) * j->stride + j->x0];
         for (int y = ya; y < yb; y++) {
             const u8 *row = j->idx + (size_t)(j->y0 + y) * j->stride + j->x0;
-            for (int x = y == ya ? 1 : 0; x < j->w; x++) {
-                u32 c = row[x];
-                u32 key = (prefix << 8) | c, e;
-                u32 hp = ((key + 1) * 2654435761u) >> (32 - 12);
-                while ((e = hTab[hp]) && (e >> 12) != key) hp = (hp + 1) & (HSIZE - 1);
-                if (e) { prefix = e & 0xFFF; continue; }
-                PUT(prefix);
-                hTab[hp] = (key << 12) | (u32)++top;
-                if (top >= (1 << len)) len++;
-                if (top == LZW_CODES - 1) {
-                    PUT(CLEAR);
-                    memset(hTab, 0, sizeof hTabs[0]);
-                    len = 9; top = (int)EOI;
+            const u8 *px = row + (y == ya ? 1 : 0), *end = row + j->w;
+            if (px >= end) continue;
+            // Bullshit with A11, hell
+            // Its in order, so we load pixels a step early
+            u32 c = *px;
+            for (;;) {
+                const u8 *nx = px + 1;
+                u32 cNext = *nx;   
+                if (GIF_PLD_LZW) __builtin_prefetch(nx + 64);
+                u32 ks = prefix << 20 | c << 12, e;
+                u32 hp = prefix ^ (c << sh);
+                for (;;) {
+                    e = hTab[hp];
+                    if (!e || (e << 12) == ks) break;
+                    hp = (hp + 1) & ~hsize;
                 }
-                prefix = c;
+                if (e) prefix = e >> 20;
+                else {
+                    PUT(prefix, codeLen(top));
+                    hTab[hp] = (u32)++top << 20 | ks >> 12;
+                    // top + 1 == codes
+                    if ((top + 1) & codes) {
+                        PUT(CLEAR, codeLen(top));
+                        memset(hTab, 0, hsize * sizeof(u32));
+                        top = (int)EOI;
+                    }
+                    prefix = c;
+                }
+                if (nx >= end) break;
+                px = nx;
+                c = cNext;
             }
         }
-        PUT(prefix);
-        if (s == j->strips - 1) PUT(EOI);
+        PUT(prefix, codeLen(top));
+        if (s == j->strips - 1) PUT(EOI, codeLen(top));
         else {
             // Decoding adds an entry, clear accordingly
+            int len = codeLen(top);
             if (top + 1 == (1 << len)) len++;
-            PUT(CLEAR);
+            PUT(CLEAR, len);
         }
-        j->nbits[s] = (u32)(ob * 8 + (size_t)nBits);
-        if (nBits) out[ob] = (u8)bits;
+        j->nbits[s] = (u32)((size_t)(op - out) * 8 + (size_t)nBits);
+        if (nBits) *op = (u8)bits;
     }
 }
 #undef PUT
+
+static void lzwStrips(int s0, int s1, int slot, void *arg) { lzwStripsT(s0, s1, slot, arg, LZW_CODES); }
+static void lzwStripsSmall(int s0, int s1, int slot, void *arg) { lzwStripsT(s0, s1, slot, arg, LZW_CODES / 2); }
+
+// Smaller dictionary on O3DS
+static bool lzwSmall(void)
+{
+    static int small = -1;
+    if (small < 0) {
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        small = GIF_LZW_SMALL_O3DS && !n3ds;
+    return small;
+}
 
 // Sub blocks of 255 bytes
 typedef struct { Out *o; int n; } Blk;
@@ -458,7 +508,7 @@ static void lzw(Out *o, const u8 *idx, int stride, int x0, int y0, int w, int h,
         j.off[s] = at;
         at += lzwCap(w * (h * (s + 1) / j.strips - h * s / j.strips));
     }
-    parallelFor(j.strips, 1, lzwStrips, &j);
+    parallelFor(j.strips, 1, lzwSmall() ? lzwStripsSmall : lzwStrips, &j);
     lzwJoin(o, &j);
 }
 
@@ -510,54 +560,149 @@ typedef struct {
     bool s565;   
 } QuantJob;
 
+// More in order memes. 
+// Row in 4 passes, one per dither column to keep it in L1
+static u32 W565[512];
+static void w565Init(void)
+{
+    for (int v = 0; v < 256; v++) {
+        int gh = v & 7, gl = v >> 5;
+        W565[v] = E5[v >> 3] | (u32)((gh << 5) | (gh >> 1)) << 8;
+        W565[256 + v] = (u32)(gl << 2) << 8 | (u32)E5[v & 31] << 16;
+    }
+}
+static inline u32 widen565(const u32 *th, const u32 *tl, u32 c) { return th[c >> 8] | tl[c & 255]; }
+
+// Byte 1 of a word in one instruction
+static inline u32 byte1(u32 v)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    u32 r;
+    __asm__("uxtb %0, %1, ror #8" : "=r"(r) : "r"(v));
+    return r;
+#else
+    return (v >> 8) & 255;
+#endif
+}
 
 // Pixels as one word load, try to keep as many things in cache as possible
 // 565 used to display, saves bandwidth
-static void quantRow565(const QuantJob *j, int y, const u16 *__restrict sr, const u8 *__restrict p, const u8 *const t5s[4], const u8 *lut, u32 keep)
+// n pixels 4 apart 
+static inline __attribute__((always_inline)) void quantPass(int n, const u16 *__restrict sr, const u8 *__restrict p, void *__restrict shown,
+    u8 *__restrict q, const u8 *t5, const u8 *lut, bool src565, bool sh565, bool first, bool bytewise, bool pf)
 {
-    const int w = j->w;
-    u16 *__restrict s = (u16 *)j->shown + (size_t)y * w;
-    u8 *__restrict q = j->idx + (size_t)y * w;
-    int rx0 = w, rx1 = -1;
-    for (int x = 0; x < w; x++, p += 3) {
-        u32 pw, c;
-        if (sr) { c = sr[x]; pw = E5[c >> 11] | (u32)E6[(c >> 5) & 63] << 8 | (u32)E5[c & 31] << 16; }
+    const u32 keep = 0x01010101u * GIF_KEEP;
+    // Table halves in registers
+    const u32 *th = W565, *tl = W565 + 256;
+    __asm__("" : "+r"(th), "+r"(tl));
+    u16 *s16 = (u16 *)shown;
+    u8 *s8 = (u8 *)shown;
+    // Load cam pixels early to avoid waiting
+    u32 cNext = src565 && n > 0 ? *sr : 0;
+    for (; n > 0; n--, q += 4) {
+        u32 pw, c = 0;
+        if (GIF_PLD && pf) {
+            if (src565) __builtin_prefetch((const u8 *)sr + PF_AHEAD);
+            else __builtin_prefetch(p + PF_AHEAD + PF_AHEAD / 2);   // 3 bytes a pixel
+            if (!first) __builtin_prefetch(sh565 ? (const u8 *)s16 + PF_AHEAD : s8 + PF_AHEAD + PF_AHEAD / 2);
+        }
+        // Same as camera data
+        if (src565) {
+            c = cNext;
+            sr += 4;
+            if (n > 1) cNext = *sr;
+            pw = widen565(th, tl, c);
+        }
         else {
+            // Last pixel of row read
+            pw = bytewise ? (p[0] | (u32)p[1] << 8 | (u32)p[2] << 16) : load32(p);
             // RGB from frame 0
-            pw = p[0] | (u32)p[1] << 8 | (u32)p[2] << 16;
-            c = (u32)(p[0] >> 3) << 11 | (u32)(p[1] >> 2) << 5 | (p[2] >> 3);
+            if (sh565) c = (u32)(p[0] >> 3) << 11 | (u32)(p[1] >> 2) << 5 | (p[2] >> 3);
+            p += 12;
         }
-        if (!j->first) {
-            u32 o = s[x];
-            u32 sw = E5[o >> 11] | (u32)E6[(o >> 5) & 63] << 8 | (u32)E5[o & 31] << 16;
+        if (!first) {
+            u32 sw = sh565 ? widen565(th, tl, *s16) : load32(s8);
             u32 d = uqsub8(pw, sw) | uqsub8(sw, pw);
-            if (!(uqsub8(d, keep) & 0xFFFFFFu)) { q[x] = GIF_TRANSP; continue; }
+            if (!(uqsub8(d, keep) & 0xFFFFFFu)) {
+                *q = GIF_TRANSP;
+                if (sh565) s16 += 4; else s8 += 12;
+                continue;
+            }
         }
-        u32 r = pw & 255, g = (pw >> 8) & 255, b = (pw >> 16) & 255;
-        s[x] = (u16)c;
-        const u8 *t5 = t5s[x & 3];
-        int key = (t5[r] << 10) | (t5[g] << 5) | t5[b];
+        u32 r = pw & 255, g = byte1(pw), b = src565 ? pw >> 16 : (pw >> 16) & 255;
+        if (sh565) { *s16 = (u16)c; s16 += 4; }
+        else { s8[0] = (u8)r; s8[1] = (u8)g; s8[2] = (u8)b; s8 += 12; }
+        u32 key = (u32)t5[r] << 10 | (u32)t5[g] << 5 | t5[b];
+        // Make sure two cores write the same values
         u8 v = lut[key];
-        q[x] = v != 0xFF ? v : nearestSlow(key);
-        if (rx0 > x) rx0 = x;
-        rx1 = x;
+        *q = v != 0xFF ? v : nearestSlow((int)key);
     }
-    j->rowX[2 * y] = rx0;
-    j->rowX[2 * y + 1] = rx1;
+}
+
+// First and last changed pixel of a finished row
+static void rowSpan(const u8 *q, int w, int *rx0, int *rx1)
+{
+    int a = 0, b = w - 1;
+    while (a < w && ((uintptr_t)(q + a) & 3) && q[a] == GIF_TRANSP) a++;
+    if (a < w && !((uintptr_t)(q + a) & 3)) while (a + 4 <= w && load32(q + a) == 0xFFFFFFFFu) a += 4;
+    while (a < w && q[a] == GIF_TRANSP) a++;
+    if (a == w) { *rx0 = w; *rx1 = -1; return; }
+    while (b > a && ((uintptr_t)(q + b + 1) & 3) && q[b] == GIF_TRANSP) b--;
+    if (!((uintptr_t)(q + b + 1) & 3)) while (b - 4 >= a && load32(q + b - 3) == 0xFFFFFFFFu) b -= 4;
+    while (b > a && q[b] == GIF_TRANSP) b--;
+    *rx0 = a; *rx1 = b;
+}
+
+// 4 dither columns
+static void quantRow(const QuantJob *j, int y, const u16 *sr, const u8 *p, const u8 *lut)
+{
+    // Prefetch flag as a constant
+    #define QP(...) (ph == 0 ? quantPass(__VA_ARGS__, true) : quantPass(__VA_ARGS__, false))
+    const int w = j->w;
+    const int *dr = j->dith + (y & 3) * 4;
+    const bool first = j->first, sh = j->s565;
+    void *shown = sh ? (void *)((u16 *)j->shown + (size_t)y * w) : (void *)(j->shown + (size_t)y * w * 3);
+    u8 *q = j->idx + (size_t)y * w;
+    for (int ph = 0; ph < 4 && ph < w; ph++) {
+        int n = (w - ph + 3) / 4;
+        const u8 *t5 = T5 + 16 + dr[ph];
+        void *s0 = sh ? (void *)((u16 *)shown + ph) : (void *)((u8 *)shown + ph * 3);
+        if (sr) {
+            if (sh) QP(n, sr + ph, NULL, s0, q + ph, t5, lut, true, true, false, false);
+            else if (first) QP(n, sr + ph, NULL, s0, q + ph, t5, lut, true, false, true, false);
+            else QP(n, sr + ph, NULL, s0, q + ph, t5, lut, true, false, false, false);
+            continue;
+        }
+        // Passes holding the final pixel done one byte at a time
+        bool last = (w - 1 - ph) % 4 == 0;
+        int nw = last ? n - 1 : n;
+        const u8 *pp = p + ph * 3;
+        if (sh) {
+            if (first) QP(nw, NULL, pp, s0, q + ph, t5, lut, false, true, true, false);
+            else QP(nw, NULL, pp, s0, q + ph, t5, lut, false, true, false, false);
+        } else {
+            if (first) QP(nw, NULL, pp, s0, q + ph, t5, lut, false, false, true, false);
+            else QP(nw, NULL, pp, s0, q + ph, t5, lut, false, false, false, false);
+        }
+        if (last) {
+            int x = w - 1;
+            void *sx = sh ? (void *)((u16 *)shown + x) : (void *)((u8 *)shown + x * 3);
+            if (sh) quantPass(1, NULL, p + x * 3, sx, q + x, t5, lut, false, true, first, true, false);
+            else quantPass(1, NULL, p + x * 3, sx, q + x, t5, lut, false, false, first, true, false);
+        }
+    }
+    rowSpan(q, w, &j->rowX[2 * y], &j->rowX[2 * y + 1]);
+    #undef QP
 }
 
 static void quantRows(int y0, int y1, int slot, void *arg)
 {
     const QuantJob *j = (const QuantJob *)arg;
     const int w = j->w;
-    const bool first = j->first;
     const u8 *lut = P->lut;
-    const u32 keep = 0x01010101u * GIF_KEEP;
     u8 *band = j->rows ? j->band[slot] : NULL;
     int bandY = y0, bandEnd = y0;
     for (int y = y0; y < y1; y++) {
-        const int *dr = j->dith + (y & 3) * 4;
-        const u8 *t5s[4] = { T5 + 16 + dr[0], T5 + 16 + dr[1], T5 + 16 + dr[2], T5 + 16 + dr[3] };
         const u8 *__restrict p = j->rgb ? j->rgb + (size_t)y * w * 3 : NULL;
         if (band) {
             // Avoid building a full frame
@@ -569,34 +714,7 @@ static void quantRows(int y0, int y1, int slot, void *arg)
             p = band + (size_t)(y - bandY) * w * 3;
         }
         const u16 *__restrict sr = j->src ? j->src + (size_t)y * j->stride + j->sx0 : NULL;
-        if (j->s565) { quantRow565(j, y, sr, p, t5s, lut, keep); continue; }
-        u8 *__restrict s = j->shown + (size_t)y * w * 3;
-        u8 *__restrict q = j->idx + (size_t)y * w;
-        int rx0 = w, rx1 = -1;
-        for (int x = 0; x < w; x++, p += 3, s += 3) {
-            u32 pw;
-            // Same as camera data
-            if (sr) { u32 c = sr[x]; pw = E5[c >> 11] | (u32)E6[(c >> 5) & 63] << 8 | (u32)E5[c & 31] << 16; }
-            // Last pixel of row read
-            else if (x < w - 1) pw = load32(p);
-            else pw = p[0] | (u32)p[1] << 8 | (u32)p[2] << 16;
-            if (!first) {
-                u32 sw = load32(s);
-                u32 d = uqsub8(pw, sw) | uqsub8(sw, pw);
-                if (!(uqsub8(d, keep) & 0xFFFFFFu)) { q[x] = GIF_TRANSP; continue; }
-            }
-            u32 r = pw & 255, g = (pw >> 8) & 255, b = (pw >> 16) & 255;
-            s[0] = (u8)r; s[1] = (u8)g; s[2] = (u8)b;
-            const u8 *t5 = t5s[x & 3];
-            int key = (t5[r] << 10) | (t5[g] << 5) | t5[b];
-            // Make sure two cores write the same values
-            u8 v = lut[key];
-            q[x] = v != 0xFF ? v : nearestSlow(key);
-            if (rx0 > x) rx0 = x;
-            rx1 = x;
-        }
-        j->rowX[2 * y] = rx0;
-        j->rowX[2 * y + 1] = rx1;
+        quantRow(j, y, sr, p, lut);
     }
 }
 
@@ -615,6 +733,7 @@ static Rect4 quantFrame(const FrameSrc *fs, u8 *shown, bool s565, u8 *idx, int *
     }
     for (int i = 0; i < 16; i++) j.dith[i] = (BAYER[i] * 2 + 1) * GIF_DITHER / 32 - GIF_DITHER / 2;
     if (!T5[287]) for (int v = 0; v < 288; v++) T5[v] = (u8)to5(v - 16);
+    if (!W565[511]) w565Init();
     parallelFor(h, 8, quantRows, &j);
     Rect4 r = { w, h, -1, -1 };
     for (int y = 0; y < h; y++) {
@@ -797,7 +916,8 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
         }
     }
     g->shown = malloc((size_t)w * h * (g->s565 ? 2 : 3) + 4);
-    g->idx = malloc((size_t)w * h);
+    // LZW after last pixel
+    g->idx = malloc((size_t)w * h + 4);
     g->bits = malloc(lzwCap(w * h) + LZW_STRIPS * 16);
     g->rowX = malloc((size_t)h * 2 * sizeof(int));
     bool ok = g->shown && g->idx && g->bits && g->rowX;

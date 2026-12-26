@@ -403,6 +403,7 @@ static void drawIndicators(const Settings *s, float px)
 
 // Battery icons
 static int battPct = -1;
+bool renderCanWide(void) { return canWide; }
 void renderSetBattery(int pct) { battPct = pct > 100 ? 100 : pct; }
 
 static const char *const GLYPH[11][5] = {
@@ -450,15 +451,16 @@ static void artRows(const char *const *rows, int n, float x, float y, float px, 
 }
 
 // One slash, text x x0, 1 px in 800
-static void drawSlash(float iconX, int x0, float sy, float px, u32 rgb)
+// sx0 is screen resolution
+static void drawSlash(float iconX, int sx0, float sy, float px, u32 rgb)
 {
     for (int r = 0; r < 9; r++) {
         if (px > 1.5f) {
-            int sx = 2 * x0 + 8 - r;
+            int sx = sx0 + 8 - r;
             if (sx < 2 * BOX_X0 || sx > 2 * BOX_X1 + 1) continue;
             quad(iconX * px + sx, sy + r, 1.0f, 1.0f, rgb);
         } else {
-            int ax = x0 + (int)(strchr(CH_SLASH[r], '#') - CH_SLASH[r]);
+            int ax = sx0 + (int)(strchr(CH_SLASH[r], '#') - CH_SLASH[r]);
             if (ax < BOX_X0 || ax > BOX_X1) continue;
             quad((iconX + ax) * px, sy + r, px, 1.0f, rgb);
         }
@@ -500,7 +502,10 @@ static void drawBattery(float px)
     C3D_ImmDrawEnd();
     for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + CH_W, px, 0xF2F2F2, DIGIT_CELL);
     // Show charge slashes
-    int lit = (battPct * BATT_SLASHES + 50) / 100;
+    // When using 800px, slashes are 1px wide
+    bool wide = px > 1.5f;
+    int count = wide ? 2 * BATT_SLASHES : BATT_SLASHES, sx0 = wide ? 2 * SLASH_X0 : SLASH_X0;
+    int lit = (battPct * count + 50) / 100;
     if (battPct > 0 && lit < 1) lit = 1;
     u32 fill = battPct <= 10 ? 0xFF5050 : battPct <= 20 ? 0xFFA000 : 0x50D050;
     for (int r = 0; r < 3; r++)
@@ -509,8 +514,10 @@ static void drawBattery(float px)
             if (gl) artRows(gl, 5, iconX + c * CH_W, y + r * CH_W, px, 0xF2F2F2, 1.0f);
         }
     // Half slashes for gap filling
-    int k0 = lit > 0 ? -1 : 0, k1 = lit >= BATT_SLASHES ? BATT_SLASHES + 1 : lit;
-    for (int k = k0; k < k1; k++) drawSlash(iconX, SLASH_X0 + k * SLASH_STEP, y + CH_W, px, fill);
+    // Fill 800px space 
+    int extra = wide ? 3 : 1;
+    int k0 = lit > 0 ? -extra : 0, k1 = lit >= count ? count + extra : lit;
+    for (int k = k0; k < k1; k++) drawSlash(iconX, sx0 + k * SLASH_STEP, y + CH_W, px, fill);
 }
 
 
@@ -1116,9 +1123,6 @@ void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *ha
     C3D_SyncDisplayTransfer((u32 *)half, hd, (u32 *)tmp, hd, DS_TO_TILED);
     C3D_SyncDisplayTransfer((u32 *)tmp, hd, (u32 *)out, hd, DS_SHRINK);
 }
-
-
-
 
 bool renderStereoOn(void) { return stereoOn; }
 

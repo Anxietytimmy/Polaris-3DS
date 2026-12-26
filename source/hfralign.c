@@ -27,6 +27,15 @@
 #define HA_NEAR_MS 45     // Discard threshold 
 #define HA_MAX_LOW (256 * 192)
 
+// Try a small window to align, faster than searching almost everything before
+#ifndef HFR_SEEDED
+#define HFR_SEEDED 1
+#endif
+#define HA_SEED_RX 4
+#define HA_SEED_RY 2
+#define HA_REFRESH 8
+#define HA_SEED_NEAR 4    // only seed from a measurement of a cam2 frame at most this many frames away
+
 static bool enabled = true;
 static void refInit(void);
 void hfrAlignEnable(bool on) { enabled = on; refInit(); }
@@ -50,6 +59,17 @@ static void geoInit(Geo *g, int w, int h)
 // ds x ds box average of (2R + G + B) / 4, 0..255
 typedef struct { const u16 *src; const Geo *g; u8 *dst; } LumaJob;
 
+// 2R + G + B of 565
+static u32 LUMA[512];
+static void lumaInit(void)
+{
+    for (int v = 0; v < 256; v++) {
+        int gh = v & 7, gl = v >> 5;
+        LUMA[v] = 2u * E5[v >> 3] + (u32)((gh << 5) | (gh >> 1));
+        LUMA[256 + v] = (u32)(gl << 2) + E5[v & 31];
+    }
+}
+
 static void lumaRows(int y0, int y1, int slot, void *arg)
 {
     (void)slot;
@@ -59,12 +79,13 @@ static void lumaRows(int y0, int y1, int slot, void *arg)
     u8 *dst = lj->dst;
     int ds = g->ds;
     u32 m = recip31((u32)(ds * ds * 4));
+    const u32 *lh = LUMA, *ll = LUMA + 256;
     for (int y = y0; y < y1; y++)
         for (int x = 0; x < g->sw; x++) {
             u32 acc = 0;
             for (int j = 0; j < ds; j++) {
                 const u16 *p = src + (size_t)(y * ds + j) * g->w + x * ds;
-                for (int i = 0; i < ds; i++) { u16 c = p[i]; acc += 2u * E5[c >> 11] + E6[(c >> 5) & 63] + E5[c & 31]; }
+                for (int i = 0; i < ds; i++) { u32 c = p[i]; acc += lh[c >> 8] + ll[c & 255]; }
             }
             dst[y * g->sw + x] = (u8)mulDiv(acc, m);
         }
@@ -72,6 +93,9 @@ static void lumaRows(int y0, int y1, int slot, void *arg)
 
 static void lumaLow(const u16 *src, const Geo *g, u8 *dst)
 {
+    // Barriers to handle building frames on 2 threads
+    static volatile int ready;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { lumaInit(); __atomic_store_n(&ready, 1, __ATOMIC_RELEASE); }
     LumaJob j = { src, g, dst };
     parallelFor(g->sh, 4, lumaRows, &j);
 }
@@ -86,15 +110,15 @@ static void invert(const Affine *m, Inv *v)
     v->tx = m->tx; v->ty = m->ty;
 }
 
-// Camera 2 low res luma, resampled into cam1
-static void warpLow(const u8 *r2, const Geo *g, const Inv *v, u8 *dst)
+// Cam 2 low res luma -> cam1
+static inline __attribute__((always_inline)) void warpLowT(const u8 *r2, const Geo *g, const Inv *v, u8 *dst, bool pow2)
 {
-    float ds = (float)g->ds;
+    float ds = (float)g->ds, rds = 1.0f / ds;
     for (int b = 0; b < g->sh; b++)
         for (int a = 0; a < g->sw; a++) {
             float px = (a + 0.5f) * ds - 0.5f - v->tx, py = (b + 0.5f) * ds - 0.5f - v->ty;
-            float qx = (v->ia * px + v->ib * py + 0.5f) / ds - 0.5f;
-            float qy = (v->ic * px + v->id * py + 0.5f) / ds - 0.5f;
+            float qx = pow2 ? (v->ia * px + v->ib * py + 0.5f) * rds - 0.5f : (v->ia * px + v->ib * py + 0.5f) / ds - 0.5f;
+            float qy = pow2 ? (v->ic * px + v->id * py + 0.5f) * rds - 0.5f : (v->ic * px + v->id * py + 0.5f) / ds - 0.5f;
             if (qx < 0.0f) qx = 0.0f;
             if (qy < 0.0f) qy = 0.0f;
             if (qx > g->sw - 1.001f) qx = g->sw - 1.001f;
@@ -106,6 +130,12 @@ static void warpLow(const u8 *r2, const Geo *g, const Inv *v, u8 *dst)
             float top = p[0] + (p[x1] - p[0]) * fx, bot = p[y1] + (p[y1 + x1] - p[y1]) * fx;
             dst[b * g->sw + a] = (u8)(top + (bot - top) * fy + 0.5f);
         }
+}
+
+static void warpLow(const u8 *r2, const Geo *g, const Inv *v, u8 *dst)
+{
+    if (!(g->ds & (g->ds - 1))) warpLowT(r2, g, v, dst, true);
+    else warpLowT(r2, g, v, dst, false);
 }
 
 // Keep only detail
@@ -148,15 +178,36 @@ static float parabola(u32 cm, u32 c0, u32 cp)
     return o < -0.5f ? -0.5f : o > 0.5f ? 0.5f : o;
 }
 
+// Coarse result per node,
+typedef struct {
+    s8 bx[HA_MAX_NODES], by[HA_MAX_NODES];
+    u32 mean[HA_MAX_NODES];   
+    bool ok[HA_MAX_NODES];
+} Seed;
+
 // Low res per block shifts, as A(x) ~ B(x + s)
 typedef struct {
     const u8 *A, *B, *Ah, *Bh;
     const Geo *g;
     float *dx, *dy;
     bool *ok;
+    const Seed *seedIn;   // NULL =  full search everywhere
+    Seed *seedOut;
+    u32 phase;            // nodes which search the entire thing
 } BlockJob;
 
 #define NO_COST 0xFFFFFFFFu
+
+// 8x8 SAD at 1/2 res
+static inline u32 coarseCost(const u32 *ref, const u8 *b, int hw)
+{
+    u32 c0 = 0, c1 = 0;
+    for (int y = 0; y < 8; y++, b += hw) {
+        c0 = usad8(ref[2 * y], load32(b), c0);
+        c1 = usad8(ref[2 * y + 1], load32(b + 4), c1);
+    }
+    return c0 + c1;
+}
 
 static void blockRows(int j0, int j1, int slot, void *arg)
 {
@@ -169,6 +220,7 @@ static void blockRows(int j0, int j1, int slot, void *arg)
         for (int i = 0; i < g->gw; i++) {
             int k = j * g->gw + i;
             bj->ok[k] = false;
+            bj->seedOut->ok[k] = false;
             int cx = HA_HALF + i * HA_STEP, cy = HA_HALF + j * HA_STEP;   // node, low res
             int bx0 = cx - HA_HALF, by0 = cy - HA_HALF;
 
@@ -195,13 +247,70 @@ static void blockRows(int j0, int j1, int slot, void *arg)
                 ref[2 * y] = load32(a);
                 ref[2 * y + 1] = load32(a + 4);
             }
-            for (int yy = 0; yy < NY; yy++) {
-                int sy = yy - HA_COARSE_RY;
-                for (int xx = 0; xx < NX; xx++) {
-                    int sx = xx - HA_COARSE_RX;
-                    int wx = hx0 + sx, wy = hy0 + sy;
-                    if (wx < 0 || wy < 0 || wx + CB > hw || wy + CB > hh) continue;
-                    const u8 *b = bj->Bh + wy * hw + wx;
+            // shift within ranges, fastest one used
+            int sxLo = -HA_COARSE_RX, sxHi = HA_COARSE_RX, syLo = -HA_COARSE_RY, syHi = HA_COARSE_RY;
+            if (hx0 + sxLo < 0) sxLo = -hx0;
+            if (hx0 + sxHi + CB > hw) sxHi = hw - CB - hx0;
+            if (hy0 + syLo < 0) syLo = -hy0;
+            if (hy0 + syHi + CB > hh) syHi = hh - CB - hy0;
+            int fullCount = (sxHi - sxLo + 1) * (syHi - syLo + 1);
+            if (fullCount < NX * NY / 3) continue;
+
+            // Seeded first
+            const Seed *sd = bj->seedIn;
+            bool seeded = false;
+            u32 meanCost = 0;
+            if (sd && sd->ok[k] && ((u32)k + bj->phase) % HA_REFRESH != 0) {
+                int cand[2][2], nc = 0;
+                cand[nc][0] = sd->bx[k]; cand[nc][1] = sd->by[k]; nc++;
+                const Seed *so = bj->seedOut;
+                if (i > 0 && so->ok[k - 1] && (so->bx[k - 1] != sd->bx[k] || so->by[k - 1] != sd->by[k])) {
+                    cand[nc][0] = so->bx[k - 1]; cand[nc][1] = so->by[k - 1]; nc++;
+                }
+                u32 sb = NO_COST; int sbx = 0, sby = 0; bool inside = false;
+                for (int c = 0; c < nc; c++) {
+                    int xa = cand[c][0] - HA_SEED_RX, xb = cand[c][0] + HA_SEED_RX;
+                    int ya = cand[c][1] - HA_SEED_RY, yb = cand[c][1] + HA_SEED_RY;
+                    if (xa < sxLo) xa = sxLo;
+                    if (xb > sxHi) xb = sxHi;
+                    if (ya < syLo) ya = syLo;
+                    if (yb > syHi) yb = syHi;
+                    for (int sy = ya; sy <= yb; sy++) {
+                        const u8 *brow = bj->Bh + (hy0 + sy) * hw + hx0;
+                        for (int sx = xa; sx <= xb; sx++) {
+                            u32 cc = coarseCost(ref, brow + sx, hw);
+                            if (cc < sb) { sb = cc; sbx = sx; sby = sy; inside = sx > xa && sx < xb && sy > ya && sy < yb; }
+                        }
+                    }
+                }
+                if (inside && (float)sb <= HA_CONF * (float)sd->mean[k]) {
+                    best = sb; bx = sbx; by = sby;
+                    meanCost = sd->mean[k];
+                    seeded = true;
+                }
+            }
+
+            if (!seeded) {
+            for (int sy = syLo; sy <= syHi; sy++) {
+                const u8 *brow = bj->Bh + (hy0 + sy) * hw + hx0;
+                int sx = sxLo;
+                for (; sx < sxHi; sx += 2) {
+                    const u8 *b = brow + sx;
+                    u32 a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+                    for (int y = 0; y < CB; y++, b += hw) {
+                        u32 r0 = ref[2 * y], r1 = ref[2 * y + 1];
+                        a0 = usad8(r0, load32(b), a0);
+                        a1 = usad8(r1, load32(b + 4), a1);
+                        b0 = usad8(r0, load32(b + 1), b0);
+                        b1 = usad8(r1, load32(b + 5), b1);
+                    }
+                    u32 ca = a0 + a1, cb = b0 + b1;
+                    total += ca + cb; count += 2;
+                    if (ca < best) { best = ca; bx = sx; by = sy; }
+                    if (cb < best) { best = cb; bx = sx + 1; by = sy; }
+                }
+                if (sx == sxHi) {
+                    const u8 *b = brow + sx;
                     u32 c0 = 0, c1 = 0;
                     for (int y = 0; y < CB; y++, b += hw) {
                         c0 = usad8(ref[2 * y], load32(b), c0);
@@ -213,7 +322,13 @@ static void blockRows(int j0, int j1, int slot, void *arg)
                 }
             }
             if (count < NX * NY / 3 || (float)best > HA_CONF * (float)total / count) continue;
+            meanCost = (u32)(total / (u64)count);
+            }
             if (bx == -HA_COARSE_RX || bx == HA_COARSE_RX) continue;
+            bj->seedOut->bx[k] = (s8)bx;
+            bj->seedOut->by[k] = (s8)by;
+            bj->seedOut->mean[k] = meanCost;
+            bj->seedOut->ok[k] = true;
 
             // Fine ie 12x12, low res +/-2, 2x coarse shift
             u32 cost[5][5];
@@ -306,7 +421,9 @@ typedef struct {
     u16 *sums;
     float dx[HA_MAX_NODES], dy[HA_MAX_NODES], tmp[HA_MAX_NODES];
     bool ok[HA_MAX_NODES];
+    Seed seedIn, seedOut;
 } Work;
+
 
 // Cam 1 reference, between 2 cam2 frames
 #define REF_CACHE 2
@@ -353,8 +470,34 @@ static void refPut(int idx, const u16 *ptr, const Geo *g, const u8 *A, const u8 
     LightLock_Unlock(&refLock);
 }
 
+// Last measurement's coarse results.
+static Seed seedStore;
+static struct { bool valid; u32 serial; int cam2, gw, gh; } seedKey;
+static u32 seedPhase;
+
+static bool seedTake(int cam2, const Geo *g, Seed *out)
+{
+    bool ok = false;
+    LightLock_Lock(&refLock);
+    if (seedKey.valid && seedKey.serial == recSerial() && seedKey.gw == g->gw && seedKey.gh == g->gh &&
+        abs(cam2 - seedKey.cam2) <= HA_SEED_NEAR) {
+        memcpy(out, &seedStore, sizeof *out);
+        ok = true;
+    }
+    LightLock_Unlock(&refLock);
+    return ok;
+}
+
+static void seedKeep(int cam2, const Geo *g, const Seed *in)
+{
+    LightLock_Lock(&refLock);
+    memcpy(&seedStore, in, sizeof seedStore);
+    seedKey.valid = true; seedKey.serial = recSerial(); seedKey.cam2 = cam2; seedKey.gw = g->gw; seedKey.gh = g->gh;
+    LightLock_Unlock(&refLock);
+}
+
 // Shift field of cam2 against cam1 reference
-static void measure(Work *w, const Geo *g, const u16 *ref, int idx, float *dx, float *dy)
+static void measure(Work *w, const Geo *g, const u16 *ref, int idx, int cam2, float *dx, float *dy)
 {
     int n = g->gw * g->gh;
     if (!refGet(idx, ref, g, w->A, w->Ah)) {
@@ -363,8 +506,11 @@ static void measure(Work *w, const Geo *g, const u16 *ref, int idx, float *dx, f
         halve8(w->A, g->sw, g->sh, w->Ah);
         refPut(idx, ref, g, w->A, w->Ah);
     }
-    BlockJob bj = { w->A, w->B, w->Ah, w->Bh, g, w->dx, w->dy, w->ok };
+    bool haveSeed = HFR_SEEDED && seedTake(cam2, g, &w->seedIn);
+    BlockJob bj = { w->A, w->B, w->Ah, w->Bh, g, w->dx, w->dy, w->ok, haveSeed ? &w->seedIn : NULL, &w->seedOut,
+                    __atomic_fetch_add(&seedPhase, 1, __ATOMIC_RELAXED) };
     parallelFor(g->gh, 2, blockRows, &bj);
+    seedKeep(cam2, g, &w->seedOut);
 #ifdef HA_DEBUG
     { int v = 0; for (int k = 0; k < n; k++) v += w->ok[k]; fprintf(stderr, "valid %d/%d\n", v, n); }
 #endif
@@ -376,7 +522,7 @@ static void measure(Work *w, const Geo *g, const u16 *ref, int idx, float *dx, f
 }
 
 // Grid for Cam2 frame, from cam1 frames
-static bool hfrMeasure(const u16 *cam2, const u16 *prev, int pi, const u16 *next, int ni, float f, int w, int h, const Affine *xf, HfrField *out)
+static bool hfrMeasure(const u16 *cam2, int ci, const u16 *prev, int pi, const u16 *next, int ni, float f, int w, int h, const Affine *xf, HfrField *out)
 {
     Geo g;
     geoInit(&g, w, h);
@@ -400,8 +546,8 @@ static bool hfrMeasure(const u16 *cam2, const u16 *prev, int pi, const u16 *next
     highPass(wk->B, g.sw, g.sh, sums);
     halve8(wk->B, g.sw, g.sh, wk->Bh);
 
-    if (prev) measure(wk, &g, prev, pi, px, py);
-    if (next) measure(wk, &g, next, ni, nx, ny);
+    if (prev) measure(wk, &g, prev, pi, ci, px, py);
+    if (next) measure(wk, &g, next, ni, ci, nx, ny);
     if (!prev) { f = 1.0f; px = nx; py = ny; }
     if (!next) { f = 0.0f; nx = px; ny = py; }
 
@@ -462,7 +608,48 @@ static inline bool warpPixel(const u16 *img, int w, int h, s64 u, s64 v, u8 *o)
     return true;
 }
 
-// Rows y0..y1-1 into out (out is row y0)
+// In order god nintendo WHY
+// only use warpPixel on edges, and if pixels are within cam2 then don't
+#ifndef HFR_PLD
+#define HFR_PLD 1
+#endif
+static u8 G6[2048];
+static void g6Init(void) { for (int i = 0; i < 2048; i++) G6[i] = E6[i & 63]; }
+
+static inline __attribute__((always_inline)) void warpSpanFast(const u16 *cam2, int w, s64 u, s64 v, s64 stepU, s64 stepV, int n, u8 *o)
+{
+    // 2x2 pixels
+    u32 q[SPAN][3];
+    if (HFR_PLD) {
+        const u16 *r0 = cam2 + (s32)(v >> 32) * w + (s32)(u >> 32);
+        __builtin_prefetch(r0 + 64);
+        __builtin_prefetch(r0 + w + 64);
+    }
+    for (int k = 0; k < n; k++, u += stepU, v += stepV) {
+        const u16 *r0 = cam2 + (s32)(v >> 32) * w + (s32)(u >> 32);
+        q[k][0] = load32(r0);
+        q[k][1] = load32(r0 + w);
+        q[k][2] = ((u32)u >> 21) | ((u32)v >> 21) << 16;
+    }
+    const u8 *e5 = E5, *g6 = G6;
+    for (int k = 0; k < n; k++, o += 3) {
+        u32 top = q[k][0], bot = q[k][1], fr = q[k][2];
+        u32 p00 = top & 0xFFFF, p10 = top >> 16, p01 = bot & 0xFFFF, p11 = bot >> 16;
+        s32 fx = (s32)(fr & 0xFFFF), fy = (s32)(fr >> 16);
+        s32 a, b, t, d;
+        a = e5[p00 >> 11]; b = e5[p10 >> 11]; t = (a << 11) + (b - a) * fx;
+        a = e5[p01 >> 11]; b = e5[p11 >> 11]; d = (a << 11) + (b - a) * fx;
+        o[0] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
+        a = g6[p00 >> 5]; b = g6[p10 >> 5]; t = (a << 11) + (b - a) * fx;
+        a = g6[p01 >> 5]; b = g6[p11 >> 5]; d = (a << 11) + (b - a) * fx;
+        o[1] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
+        a = e5[p00 & 31]; b = e5[p10 & 31]; t = (a << 11) + (b - a) * fx;
+        a = e5[p01 & 31]; b = e5[p11 & 31]; d = (a << 11) + (b - a) * fx;
+        o[2] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
+    }
+}
+
+// Rows y0..y1-1 into out
 static void drawBand(const DrawJob *d, int y0, int y1, u8 *out)
 {
     const HfrField *f = d->f;
@@ -516,6 +703,17 @@ static void drawBand(const DrawJob *d, int y0, int y1, u8 *out)
                     stepV += ((bv - av) * RECIP16[n - 1]) >> 16;
                 }
             }
+            // Whole span, 1st and last pixel
+            s64 lu = su + stepU * (n - 1), lv = sv + stepV * (n - 1);
+            const s64 maxU = (s64)(w - 1) << 32, maxV = (s64)(h - 1) << 32;
+            if (su >= 0 && lu >= 0 && sv >= 0 && lv >= 0 && su < maxU && lu < maxU && sv < maxV && lv < maxV) {
+                warpSpanFast(cam2, w, su, sv, stepU, stepV, n, o);
+                o += 3 * n;
+                x += n;
+                u += dU * n;
+                v += dV * n;
+                continue;
+            }
             for (int k = 0; k < n; k++, o += 3, su += stepU, sv += stepV) {
                 if (warpPixel(cam2, w, h, su, sv, o)) continue;
                 if (fl) row565(o, fl + x + k, 1);   // past camera 2's edge
@@ -552,6 +750,8 @@ static bool drawSetup(DrawJob *d, const u16 *cam1, const u16 *cam2, const u16 *f
     d->cam1 = cam1; d->cam2 = cam2; d->fill = fill; d->f = f; d->w = w; d->h = h; d->x0 = outX0; d->ew = ew;
     d->colI = *cols; d->colW = *cols ? *cols + ew + 1 : NULL; d->segEnd = *cols ? *cols + 2 * (ew + 1) : NULL;
     invXf(xf, &d->xf);
+    static volatile int g6Ready;
+    if (!__atomic_load_n(&g6Ready, __ATOMIC_ACQUIRE)) { g6Init(); __atomic_store_n(&g6Ready, 1, __ATOMIC_RELEASE); }
     if (f) {
         int *ci = *cols, *cw = *cols + ew + 1, *se = *cols + 2 * (ew + 1);
         for (int x = 0; x <= ew; x++) {
@@ -632,7 +832,7 @@ HfrRows *hfrRowsBegin(int i, int *picW, int *picH)
             }
             r->fld = malloc(sizeof *r->fld);
             refInit();
-            measured = r->fld && hfrMeasure(F, p >= 0 ? recLeft(p) : NULL, p, n >= 0 ? recLeft(n) : NULL, n, f, su->w, su->h, &su->xf, r->fld);
+            measured = r->fld && hfrMeasure(F, i, p >= 0 ? recLeft(p) : NULL, p, n >= 0 ? recLeft(n) : NULL, n, f, su->w, su->h, &su->xf, r->fld);
         }
         ok = drawSetup(&r->d, NULL, F, fill, measured ? r->fld : NULL, su->w, su->h, &su->xf, su->outX0, su->outW, &r->cols);
     }

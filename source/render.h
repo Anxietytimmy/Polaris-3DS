@@ -22,6 +22,8 @@ void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *ha
 void renderFrame(const Settings *s);
 // Battery charge
 void renderSetBattery(int pct);
+// False on the slab
+bool renderCanWide(void);
 void renderSetStatus(const char *line1, const char *line2);
 
 // Upload images plus a 3D component if needed

@@ -6,6 +6,7 @@
 #include "ui.h"
 #include "thumbs.h"
 #include "irled.h"
+#include "render.h"
 
 // Element sizes
 #define SCR_W 320
@@ -106,12 +107,26 @@ static int visibleTabs(const Settings *s, int *list)
     return n;
 }
 
+// Leave out rows which don't work on other models
+static bool rowShown(int item)
+{
+    if (item == M_IRLED) return irledSupported();
+    if (item == M_WIDE) return renderCanWide();
+    return true;
+}
+
+static int rowItem(int t, int r)
+{
+    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++)
+        if (rowShown(TAB_ITEMS[t][i]) && r-- == 0) return TAB_ITEMS[t][i];
+    return -1;
+}
+
 static int rowCount(int t)
 {
     if (t == TAB_INFO) return 1;
     int n = 0;
-    while (n < MAX_ROWS && TAB_ITEMS[t][n] >= 0) n++;
-    if (n > 0 && TAB_ITEMS[t][n - 1] == M_IRLED && !irledSupported()) n--;
+    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++) if (rowShown(TAB_ITEMS[t][i])) n++;
     return n;
 }
 
@@ -287,7 +302,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
             if (!inRect(px, py, 6, y, SCR_W - 12, rowH(rows))) continue;
             focus = r;
             if (tab == TAB_INFO) { infoPage = (infoPage + 1) % infoPages(s); return a; }
-            int item = TAB_ITEMS[tab][r];
+            int item = rowItem(tab, r);
             char val[48];
             valueFn(s, item, val, sizeof val);
             bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
@@ -310,7 +325,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
         } else if (tab == TAB_INFO) {
             infoPage = wrap(infoPage + dir, infoPages(s));
         } else {
-            a.kind = UI_CHANGE; a.item = TAB_ITEMS[tab][focus]; a.dir = dir;
+            a.kind = UI_CHANGE; a.item = rowItem(tab, focus); a.dir = dir;
         }
     }
     return a;
@@ -467,7 +482,7 @@ void uiDrawCamera(const Settings *s)
             text("View", 14, ty, 0.5f, COL_DIM, 0, 150);
             snprintf(val, sizeof val, "%s", INFO_NAMES[infoPage < NUM_INFO ? infoPage : 0]);
         } else {
-            int item = TAB_ITEMS[tab][r];
+            int item = rowItem(tab, r);
             text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
             valueFn(s, item, val, sizeof val);
         }
