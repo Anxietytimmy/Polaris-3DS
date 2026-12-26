@@ -137,6 +137,7 @@
 ### Gif Size
 - Save GIFS as full size or half size
 - Relative to the saved resolution
+- Can increase live gif performance
 
 ### Clear after save
 - Controls how the user is prompted after saving a series of frames.
@@ -163,13 +164,18 @@
 
 ### Save to
 - Sets save location, either the SD card or RAM
-- RAM has 16MB for saving images, only really inteded for testing.
+- RAM has 4-8MB for saving images, only really inteded for testing.
 
 ### Shutter sound
 - Sets if the shutter sound is active or not
 
 ### Clear RAM
 - Pressing this resets all images stored in RAM, useful after frames have been written.
+
+### Live GIF
+- Enabling this will record GIF data as it is being saved to memory
+- The recording will end when either memory is exhausted or 16384 frames are reached in total
+- Disabling will instad save frames directly into memory before following the usual prompts
 
 ## Post Process filter settings
 ### Color
@@ -184,6 +190,10 @@
 
 ### Dither
 - Simple dithering effect, between 1/2 bit dithering with or without bayer.
+
+### Remember settings
+- When enabled, this will read and write to a configuration file (settings.ini), all current settings
+- It will be saved on exit, at which point the settings will be restored once the app is opened again
 
 ## Dual/3D settings
 ### Distance
@@ -226,6 +236,7 @@
 - HFR data
 - GIF recording data
 - Time taken for ecoding/saving/post process
+- Time spend on GIFs on core 0
 
 ### HFR Timing
 - Displays the time taken for frames to arrive
@@ -260,8 +271,8 @@
 
 ## Memory allocation
 - 6MB VRAM (All)
-- 28.6MB + 35.5MB (O3DS 64MB)
-- 28.6MB + 51.9MB (O3DS 80MB)
-- 28.6MB + 97MB (N3DS 124MB)
+- 16.3MB + 47.7MB (O3DS 64MB)
+- 17.4MB + 63.1MB (O3DS 80MB)
+- 18.4MB + 107.1MB (N3DS 124MB)
 - 53.2MB + 127.7MB (N3DS 172MB)
 - Linear memory breaks above 128MB normally, so its the most we can get for now.
