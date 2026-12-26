@@ -57,12 +57,96 @@ static void arenaFree(void)
     nSlots = nFree = 0;
 }
 
+// Storage for spare frames in heap
+// We skip double buffers, and having this resolved the skill issue known as what is a RAM
+#define REC_SPARES 2
+static u16 *spares[REC_SPARES];
+static int nSpares = 0;
+
+static void sparesFree(void)
+{
+    while (nSpares) linearFree(spares[--nSpares]);
+}
+
+static size_t frameBytes(void);
+static size_t heapFree(void);
+static bool arenaWanted = false;
+static size_t heapAtStart;
+
+// Margin for late frames/heap
+#define REC_ARENA_MARGIN (1u * 1024 * 1024)
+static void arenaMake(void)
+{
+    arenaWanted = false;
+    size_t hf = heapFree();
+    size_t at = heapAtStart > REC_LIVE_HEAP_KEEP ? heapAtStart - REC_LIVE_HEAP_KEEP : 0;
+    size_t now = hf > REC_ARENA_MARGIN ? hf - REC_ARENA_MARGIN : 0;
+    size_t room = at < now ? at : now;
+    slotBytes = (frameBytes() + 31) & ~(size_t)31;
+    int want = (int)(room / slotBytes);
+    if (want > 65535) want = 65535;
+    while (want > 0 && !(arena = malloc((size_t)want * slotBytes))) want = want * 9 / 10;
+    if (arena && !(slotStack = malloc((size_t)want * sizeof *slotStack))) { free(arena); arena = NULL; want = 0; }
+    nSlots = nFree = arena ? want : 0;
+    for (int k = 0; k < nFree; k++) slotStack[k] = (u16)(nFree - 1 - k);
+}
+
 static bool inArena(const u16 *f) { return arena && (const u8 *)f >= arena && (const u8 *)f < arena + (size_t)nSlots * slotBytes; }
+
+// Moved to writing frames directly from the camera rather than into a buffer -> recording
+// Saves bandwidth which the 3DS is horrible at.
+// Main pins and unpins them as required
+#define REC_PINS 4
+#define REC_DEFER 16
+static const void *pins[REC_PINS];
+static const void *touched[REC_DEFER];   
+static int nTouched = 0;
+static u16 *deferred[REC_DEFER];
+static int nDeferred = 0;
+
+static void touch(const void *f)
+{
+    if (!f) return;
+    for (int k = 0; k < nTouched; k++) if (touched[k] == f) return;
+    if (nTouched < REC_DEFER) touched[nTouched++] = f;
+    else touched[REC_DEFER - 1] = f;  
+}
+
+static bool isBusy(const void *f)
+{
+    for (int k = 0; k < REC_PINS; k++) if (pins[k] == f) return true;
+    for (int k = 0; k < nTouched; k++) if (touched[k] == f) return true;
+    return false;
+}
+
+static void freeLinear(u16 *f)
+{
+    if (!isBusy(f)) { linearFree(f); return; }
+    if (nDeferred < REC_DEFER) deferred[nDeferred++] = f;
+    else linearFree(f);   
+}
+
+// GPU done
+static void releaseDeferred(void)
+{
+    nTouched = 0;
+    for (int k = 0; k < REC_PINS; k++) touch(pins[k]);
+    for (int k = 0; k < nDeferred; )
+        if (!isBusy(deferred[k])) { linearFree(deferred[k]); deferred[k] = deferred[--nDeferred]; }
+        else k++;
+}
+
+void recPin(int k, const void *f)
+{
+    if (k < 0 || k >= REC_PINS) return;
+    pins[k] = f;
+    touch(f);
+}
 
 static void freeFrame(int i)
 {
     if (!frames[i]) return;
-    if (inLinear[i]) linearFree(frames[i]);
+    if (inLinear[i]) freeLinear(frames[i]);
     else if (inArena(frames[i])) slotStack[nFree++] = (u16)(((const u8 *)frames[i] - arena) / slotBytes);
     else free(frames[i]);
     frames[i] = NULL;
@@ -70,6 +154,7 @@ static void freeFrame(int i)
 
 void recFrameBegun(void)
 {
+    releaseDeferred();
     __atomic_store_n(&safe, issued, __ATOMIC_RELEASE);
     if (su.live) {
         int c = __atomic_load_n(&consumed, __ATOMIC_ACQUIRE);
@@ -121,6 +206,8 @@ void recClear(void)
     free(reserve);
     reserve = NULL;
     arenaFree();
+    arenaWanted = false;
+    sparesFree();
 }
 
 void recSetLive(bool on)
@@ -128,6 +215,7 @@ void recSetLive(bool on)
     su.live = on;
     // Reserve fallbacks for normal recordings
     if (!on && active) {
+        arenaWanted = false;
         if (!count) arenaFree();
         if (!reserve) reserve = malloc(REC_RESERVE_BYTES);
     }
@@ -145,14 +233,9 @@ bool recStart(const RecSetup *setup)
         reserve = malloc(REC_RESERVE_BYTES);
         if (!reserve) { snprintf(why, sizeof why, "no free RAM"); return false; }
     } else {
-        size_t hf = heapFree();
-        slotBytes = (frameBytes() + 31) & ~(size_t)31;
-        int want = hf > REC_LIVE_HEAP_KEEP ? (int)((hf - REC_LIVE_HEAP_KEEP) / slotBytes) : 0;
-        if (want > 65535) want = 65535;
-        while (want > 0 && !(arena = malloc((size_t)want * slotBytes))) want = want * 9 / 10;
-        if (arena && !(slotStack = malloc((size_t)want * sizeof *slotStack))) { free(arena); arena = NULL; want = 0; }
-        nSlots = nFree = arena ? want : 0;
-        for (int k = 0; k < nFree; k++) slotStack[k] = (u16)(nFree - 1 - k);
+        // Made if linear is out, only after livegif has buffers ready
+        arenaWanted = true;
+        heapAtStart = heapFree();
     }
     active = true;
     return true;
@@ -166,6 +249,7 @@ void recStop(const char *reason)
     // Prioritize frames waiting on GPU
     recFlushCopies();
     active = false;
+    sparesFree();
     if (su.mode == MODE_HFR) snapHfrTimes();
     snprintf(why, sizeof why, "%s", reason ? reason : "");
     free(reserve);
@@ -174,6 +258,55 @@ void recStop(const char *reason)
 }
 
 bool recActive(void) { return active; }
+
+static void storeFrame(u16 *f, bool lin, int cam, u64 tick)
+{
+    int i = count;
+    inLinear[i] = lin;
+    cams[i] = (u8)cam;
+    frames[i] = f;
+    tLast = osGetTime();
+    if (i == 0) { tFirst = tLast; tickFirst = tick; }
+    tus[i] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
+    __atomic_store_n(&count, i + 1, __ATOMIC_RELEASE);
+}
+
+bool recDirect(void) { return active && !su.both; }
+
+// Ready spare frames, trace path
+void recRefill(size_t frame)
+{
+    if (!recDirect()) { sparesFree(); return; }
+    size_t bytes = frameBytes();
+    if (frame != bytes) return;
+    while (nSpares < REC_SPARES && count + nSpares < REC_MAX_FRAMES && linearSpaceFree() >= bytes + REC_LINEAR_RESERVE) {
+        u16 *f = linearAlloc(bytes);
+        if (!f) break;
+        // Ensure nothing written is stuck in cache
+        GSPGPU_InvalidateDataCache(f, (u32)bytes);
+        spares[nSpares++] = f;
+    }
+}
+
+// Linear reserve for cameras to write into
+u16 *recTarget(size_t frame)
+{
+    if (!recDirect() || count >= REC_MAX_FRAMES || frame != frameBytes() || !nSpares) return NULL;
+    return spares[--nSpares];
+}
+
+// Make the last recorded frame the new target
+bool recAdopt(u16 *f, int cam, u64 tick)
+{
+    if (!f || !active) return false;
+    if (count >= REC_MAX_FRAMES) { recStop("frame limit"); return false; }
+    if (!tick) tick = svcGetSystemTick();
+    storeFrame(f, true, cam, tick);
+    return true;
+}
+
+// Handle frames which were mid write when recording stops
+void recDiscard(u16 *f) { if (f) freeLinear(f); }
 
 static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
 {
@@ -189,6 +322,7 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
         f = linearAlloc(bytes);
         lin = f != NULL;
     }
+    if (!f && su.live && arenaWanted) arenaMake();
     if (!f && su.live && nFree) f = (u16 *)(arena + (size_t)slotStack[--nFree] * slotBytes);
     else if (!f && !su.live) f = malloc(bytes);
     if (!f) {
@@ -198,6 +332,7 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
         return false;
     }
     if (lin) {
+        // Drop cache for GPU writes
         GSPGPU_InvalidateDataCache(f, (u32)bytes);
         queueCopy(left, f, (u32)one);
         if (su.both && right) queueCopy(right, f + (size_t)su.w * su.h, (u32)one);
@@ -215,15 +350,7 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
             memset(f + (size_t)su.w * su.h, 0, one);
         }
     }
-    int i = count;
-    inLinear[i] = lin;
-    cams[i] = (u8)cam;
-    frames[i] = f;
-    tLast = osGetTime();
-    if (i == 0) { tFirst = tLast; tickFirst = tick; }
-    tus[i] = tick > tickFirst ? (u32)((double)(tick - tickFirst) / CPU_TICKS_PER_USEC) : 0;
-    // Everything for frame i is in place before the GIF thread can see it
-    __atomic_store_n(&count, i + 1, __ATOMIC_RELEASE);
+    storeFrame(f, lin, cam, tick);
     return true;
 }
 

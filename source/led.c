@@ -117,6 +117,17 @@ void ledInit(void)
     shown = LEDST_IDLE;
 }
 
+// Grab battery data from here since MCU is already open anyway
+int ledBattery(void)
+{
+    u8 level = 0;
+    if (!ledOk || R_FAILED(MCUHWC_GetBatteryLevel(&level))) return -1;
+    return level > 100 ? 100 : level;
+}
+
+
+// Here I am
+// Staring at my own palms
 void ledExit(void)
 {
     if (!ledOk) return;

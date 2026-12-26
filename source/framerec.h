@@ -27,6 +27,15 @@ bool recStart(const RecSetup *setup);
 bool recAdd(const u16 *left, const u16 *right); 
 bool recAddCam(const u16 *frame, int cam, u64 tick);
 
+// Cam writes directly into recording memory, only works for Single/HFR as other modes depend on double buffer to function
+bool recDirect(void);                              
+u16 *recTarget(size_t frame);                      
+void recRefill(size_t frame);                      
+bool recAdopt(u16 *f, int cam, u64 tick);          
+void recDiscard(u16 *f);                           
+// Remaining buffers required by main
+void recPin(int k, const void *f);
+
 void recStop(const char *why);
 bool recActive(void);
 

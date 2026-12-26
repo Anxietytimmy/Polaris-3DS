@@ -495,7 +495,20 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
     MemOut m = { NULL, 0, 0, false };
     u64 te = svcGetSystemTick();
-    int ok = j->png ? stbi_write_png_to_func(memWrite, &m, w, h, 3, rgb, w * 3) : stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+    int ok;
+    if (j->png) {
+        // Build PNGs in stb
+        int len = 0;
+        m.data = stbi_write_png_to_mem(rgb, w * 3, w, h, 3, &len);
+        ok = m.data != NULL && len > 0;
+        m.size = m.cap = ok ? (size_t)len : 0;
+        progBytes = (u32)m.size;
+    } else {
+        // Start near final size to save an extra copy as buffer grows
+        size_t guess = (size_t)w * h * 3 / 4 + 4096;
+        if ((m.data = malloc(guess))) m.cap = guess;
+        ok = stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+    }
     saveT[1].encode += msSince(te);
     if (!ok || m.fail) { free(m.data); return false; }
     j->savedBytes += (u32)m.size;

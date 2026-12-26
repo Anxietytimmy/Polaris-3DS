@@ -1,10 +1,12 @@
 #include <3ds.h>
 #include <3ds/allocator/mappable.h>
+#include "ramstore.h"
 
 #define HEAP_AREA_MAX (OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN)  
 
-// 16MB Photo save + 12MB app processes
-#define HEAP_KEEP (28u * 1024 * 1024)
+// 12MB for app processes, + a set amount per memory mode for saving photos to memory
+// (64 = 4MB, 80 = 5MB, 124 = 6MB, 178 = 8MB)
+#define HEAP_KEEP (12u * 1024 * 1024 + RAM_MAX_BYTES)
 
 // 10MB Minimum 
 #define LINEAR_MIN (16u * 1024 * 1024)

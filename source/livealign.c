@@ -73,8 +73,8 @@ static void guardCheck(const char *name, void *buf, u32 used, u32 total)
 typedef struct {
     bool gpu;
     // Frame copies, CPU
-    u16 *left, *right;
     // gpu, shrink factor/size    
+    // Both shrink luma in L/R
     int ds, ow, oh;
     bool flip, bgr;
     // both
@@ -208,20 +208,14 @@ static void runCheck(const u16 *frame, int w, int h, int ds, char *msg, size_t m
 }
 
 
-static void measureCpu(void *arg)
+static void measureJob(void *arg)
 {
     LiveJob *j = (LiveJob *)arg;
     u64 t0 = svcGetSystemTick();
-    j->res = runAutoAlign(j->left, j->right, j->w, j->h, j->focal, j->baseline);
-    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
-}
-
-static void measureGpu(void *arg)
-{
-    LiveJob *j = (LiveJob *)arg;
-    u64 t0 = svcGetSystemTick();
-    rgbToLuma(gpuOut[0], j->ow, j->oh, j->flip, j->bgr, lumaL);
-    rgbToLuma(gpuOut[1], j->ow, j->oh, j->flip, j->bgr, lumaR);
+    if (j->gpu) {
+        rgbToLuma(gpuOut[0], j->ow, j->oh, j->flip, j->bgr, lumaL);
+        rgbToLuma(gpuOut[1], j->ow, j->oh, j->flip, j->bgr, lumaR);
+    }
     j->res = alignMeasureLuma(lumaL, lumaR, j->ow, j->oh, j->ds, j->w, j->focal, j->baseline, t0);
     j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
 }
@@ -297,7 +291,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
             job.flip = check.flip; job.bgr = check.bgr;
             setJobCommon(s, reqW, reqH);
             dbg("measure (GPU) on core %d, %dx%d", core, reqW, reqH);
-            jobCore = workersStart(core, measureGpu, &job);
+            jobCore = workersStart(core, measureJob, &job);
         }
         return changed;
     }
@@ -329,34 +323,24 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
 
     }
 
-    // fallback on the CPU if failed
-    if (!job.left) {
-        job.left  = malloc((size_t)MAX_CAM_W * MAX_CAM_H * 2);
-        job.right = malloc((size_t)MAX_CAM_W * MAX_CAM_H * 2);
-        if (!job.left || !job.right) {
-            free(job.left); free(job.right);
-            job.left = job.right = NULL;
-            return changed;
-        }
-    }
+    // Fallback on CPU if shrinks failed, use CPU instead
     size_t bytes = (size_t)w * h * 2;
     GSPGPU_InvalidateDataCache(left, bytes);
     GSPGPU_InvalidateDataCache(right, bytes);
-    memcpy(job.left, left, bytes);
-    memcpy(job.right, right, bytes);
+    ds = alignDownsampleFactor(w, h);
+    alignDownsample(left, w, h, lumaL);
+    alignDownsample(right, w, h, lumaR);
     job.gpu = false;
+    job.ds = ds; job.ow = w / ds; job.oh = h / ds;
     setJobCommon(s, w, h);
     dbg("measure (CPU) on core %d, %dx%d", core, w, h);
-    jobCore = workersStart(core, measureCpu, &job);
+    jobCore = workersStart(core, measureJob, &job);
     return changed;
 }
 
 void liveAlignExit(void)
 {
     liveAlignCancel();
-    free(job.left);
-    free(job.right);
-    job.left = job.right = NULL;
     for (int e = 0; e < 2; e++) {
         if (gpuOut[e]) linearFree(gpuOut[e]);
         gpuOut[e] = NULL;

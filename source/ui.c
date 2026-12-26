@@ -49,7 +49,7 @@ static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
     { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, M_FBVIEW, M_IRLED },
     { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, M_GIFCLEAR, M_HFRALIGN },
     { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM, M_LIVEGIF },
-    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
+    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_REMEMBER },
     { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1 },
     { -1, -1, -1, -1, -1, -1, -1 },  
 };
@@ -551,7 +551,7 @@ void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages)
         }
         if (n == 0) text(galStatus, SCR_W * 0.5f, 100, 0.5f, COL_DIM, 1, SCR_W - 20);
         else {
-            char pg[16] = "";
+            char pg[24] = "";   // room for any two ints
             if (pages > 1) snprintf(pg, sizeof pg, "%d/%d", page + 1, pages);
             text(galStatus, 10, STATUS_Y, 0.42f, COL_DIM, 0, SCR_W - 70);
             text(pg, SCR_W - 10, STATUS_Y, 0.42f, COL_DIM, 2, 56);

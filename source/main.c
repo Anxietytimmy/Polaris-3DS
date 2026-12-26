@@ -23,6 +23,7 @@
 #include "ui.h"
 #include "livealign.h"
 #include "ramstore.h"
+#include "config.h"
 #include "framerec.h"
 #include "led.h"
 #include "gifsave.h"
@@ -72,10 +73,12 @@ static bool can3D = true;
 // Errors for outer cameras
 static Handle errEvent[2];
 static Handle camRecv[2] = {0, 0}; // Frame recieved events
-static int camRecvIdx[2]; // Buffer which pending frame is written to
-static int readyIdx[2];
+
+// Buffer for direct writes
+static u16 *armed[2], *ready[2];
+static bool armedRec[2], readyRec[2];   
 static bool fresh[2];
-static u16 *bufs[2][2]; // Number of buffers
+static u16 *bufs[2][2]; 
 static u32 unitBytes = 0;
 static int skipFrames[2];
 static u32 hfrPend[2], hfrSeq;
@@ -154,11 +157,38 @@ static void waitCaptureIdle(void)
 
 
 //You've always been the new you
-static void armReceive(const Settings *s, int p, int idx)
+static void armInto(const Settings *s, int p, u16 *buf)
 {
     const SizeOpt *z = &SIZES[s->size];
-    CAMU_SetReceiving(&camRecv[p], bufs[p][idx], portMask(p), (u32)z->w * z->h * 2, (s16)unitBytes);
-    camRecvIdx[p] = idx;
+    CAMU_SetReceiving(&camRecv[p], buf, portMask(p), (u32)z->w * z->h * 2, (s16)unitBytes);
+    armed[p] = buf;
+    recPin(2 + p, buf);
+}
+
+// Ready ports for next frame. Throw into recording or whatever next buffer isn't currently being shown
+static void armNext(const Settings *s, int p)
+{
+    u16 *t = NULL;
+    if (armedRec[p]) {
+        // If buffers were never filled, reuse buffers or free them if recording is done
+        if (recDirect()) t = armed[p];
+        else { recDiscard(armed[p]); armedRec[p] = false; }
+    }
+    if (!t) t = recTarget((u32)SIZES[s->size].w * SIZES[s->size].h * 2);
+    if (t) { armedRec[p] = true; armInto(s, p, t); return; }
+    armInto(s, p, ready[p] == bufs[p][0] ? bufs[p][1] : bufs[p][0]);
+}
+
+// Take finished frames, reset port
+static void takeFrame(const Settings *s, int p)
+{
+    // Clear unrecorded memory
+    if (readyRec[p]) recDiscard(ready[p]);   
+    ready[p] = armed[p];
+    readyRec[p] = armedRec[p];
+    armedRec[p] = false;
+    recPin(p, ready[p]);
+    armNext(s, p);
 }
 
 //You want this to be true
@@ -201,9 +231,12 @@ static void restartStream(const Settings *s)
 
     fresh[0] = fresh[1] = false;
     skipFrames[0] = skipFrames[1] = 1;
-    if (isDual(s)) { armReceive(s, 0, 0); armReceive(s, 1, 0); }
-    else 
-    armReceive(s, singlePort(s), 0);
+    for (int p = 0; p < 2; p++) {
+        // Unused frames discarded for size changes
+        if (armedRec[p]) { recDiscard(armed[p]); armedRec[p] = false; }
+        if (isDual(s) || p == singlePort(s)) armNext(s, p);
+        else { armed[p] = NULL; recPin(2 + p, NULL); }
+    }
     irledRefresh();
     hfrPend[0] = hfrPend[1] = 0;
     camEarly[0] = camEarly[1] =  false;
@@ -222,7 +255,7 @@ static void recoverPort(const Settings *s, int p)
     fresh[p] = false;
     CAMU_ClearBuffer(portMask(p));
     CAMU_StartCapture(portMask(p));
-    armReceive(s, p, readyIdx[p] ^ 1); // dont overwrite currently drawn frame
+    armNext(s, p); // dont overwrite currently drawn frame
 }
 
 
@@ -240,7 +273,7 @@ static void recoverBoth(const Settings *s)
     CAMU_StartCapture(ports);
     for (int p = 0; p < 2; p++) {
         fresh[p] = false;
-        armReceive(s, p, readyIdx[p] ^ 1);
+        armNext(s, p);
     }
 }
 
@@ -257,11 +290,10 @@ static void hfrService(const Settings *s, int skip)
         camRecv[p] = 0;
         if (skipFrames[p] > 0) {
             skipFrames[p]--;
-            armReceive(s, p, readyIdx[p] ^ 1);
+            armNext(s, p);
             continue;
         }
-        readyIdx[p] = camRecvIdx[p];
-        armReceive(s, p, readyIdx[p] ^ 1);
+        takeFrame(s, p);
         camEarly[p] = true;
         camEarlyTick[p] = t;
     }
@@ -489,6 +521,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_IRLED: snprintf(out, n, "%s", s->irLed ? "On" : "Off"); break;
     case M_HFRALIGN: snprintf(out, n, "%s", s->hfrAlign ? "On" : "Off"); break;
     case M_LIVEGIF: snprintf(out, n, "%s", s->liveGif ? "On (to SD)" : "Off"); break;
+    case M_REMEMBER: snprintf(out, n, "%s", s->remember ? "On (saved on exit)" : "Off"); break;
 
     }
 }
@@ -624,6 +657,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
     case M_HFRALIGN: s->hfrAlign = !s->hfrAlign; hfrAlignEnable(s->hfrAlign); return false;
     case M_LIVEGIF: s->liveGif = !s->liveGif; return false;
+    case M_REMEMBER: s->remember = !s->remember; return false;
     case M_IRLED:
         if (!irledSupported()) return false;
         s->irLed = !s->irLed;
@@ -704,7 +738,10 @@ int main(void)
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
-                .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true };
+                .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true, .liveAlign = true };
+    // Load configs from a file, took me long enough
+    bool remembered = configLoad(&s, canWide);
+    if (s.mode == MODE_3D && !can3D) s.mode = MODE_SINGLE;
     hfrAlignEnable(s.hfrAlign);
 
     renderInit(s.wide, canWide, can3D);
@@ -714,6 +751,13 @@ int main(void)
     irledInit(model != CFG_MODEL_N2DSXL);
     photoInit();
     thumbsInit();
+    renderSetBattery(ledBattery());
+    if (remembered) {
+        // Stetup from config
+        if (s.mode == MODE_3D) renderSetStereo(true, s.wide);
+        if (s.raw) photoPrepareRaw(true);
+        if (s.irLed && (!irledSupported() || !irledSet(true))) s.irLed = false;
+    }
 
     if (R_FAILED(camInit())) {
         consoleInit(GFX_BOTTOM, NULL);   // the UI isn't running yet: plain text
@@ -790,7 +834,7 @@ int main(void)
         if (gifLiveFinished()) {
             if (recActive()) recStop(gifLastFailed() ? "GIF failed" : "stopped");
             recClear();
-            char g[64];
+            char g[sizeof alignMsg - 1]; 
             gifStatusText(g, sizeof g);
             snprintf(alignMsg, sizeof alignMsg, " %s", g);
             if (gallery) galleryRescan(gifLastNumber());
@@ -1091,13 +1135,14 @@ int main(void)
         if (skipFrames[p] > 0){
             // after restarting throw the first frame
             skipFrames[p]--;
-            armReceive(&s, p, readyIdx[p] ^ 1);
+            armNext(&s, p);
             continue;
         }
-        readyIdx[p] = camRecvIdx[p];
-        armReceive(&s, p, readyIdx[p] ^ 1);
+        takeFrame(&s, p);
         }
         fresh[p] = true;
+        // Show frames which were loaded into recording buffers, but weren't written
+        if (readyRec[p] && !recDirect()) { recDiscard(ready[p]); readyRec[p] = false; }
 
 
         if (s.mode == MODE_HFR) {
@@ -1118,7 +1163,7 @@ int main(void)
         // auto align on new frames
         if (alignPending && isStereo(&s)) {
             int l = firstPort(&s);
-            doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+            doAutoAlign(&s, ready[l], ready[l ^ 1]);
             alignPending = false;
             computeLayout(&s);
             uiInvalidate();
@@ -1128,8 +1173,8 @@ int main(void)
         {
             bool liveOn = s.liveAlign && (s.mode == MODE_DUAL || s.mode == MODE_3D) && !stacking;
             int l = firstPort(&s);
-            const u16 *L = liveOn ? bufs[l][readyIdx[l]] : NULL;
-            const u16 *R = liveOn ? bufs[l ^ 1][readyIdx[l ^ 1]] : NULL;
+            const u16 *L = liveOn ? ready[l] : NULL;
+            const u16 *R = liveOn ? ready[l ^ 1] : NULL;
             if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
         }
         STEP("live update done", 0, 0);
@@ -1147,14 +1192,20 @@ int main(void)
 
         }
         if (recActive()) {
-            if (s.mode == MODE_HFR) {
-                recAddCam(bufs[p][readyIdx[p]], p != firstPort(&s), wake);
+            // Leave directly written frames as is
+            if (readyRec[p] && (s.mode == MODE_HFR || !isDual(&s))) {
+                readyRec[p] = false;
+                if (!recAdopt(ready[p], s.mode == MODE_HFR ? (p != firstPort(&s)) : 0, s.mode == MODE_HFR ? wake : 0))
+                    recDiscard(ready[p]);
+            }
+            else if (s.mode == MODE_HFR) {
+                recAddCam(ready[p], p != firstPort(&s), wake);
             }
             else if (isDual(&s)) {
                 int l = firstPort(&s);
-                recAdd(bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+                recAdd(ready[l], ready[l ^ 1]);
             } else {
-                recAdd(bufs[p][readyIdx[p]], NULL);
+                recAdd(ready[p], NULL);
             }
             if (!recActive()) {
                 // RAM full or frame limit
@@ -1177,7 +1228,7 @@ int main(void)
             // Catch up after recording
             u64 nowMs = osGetTime();
             if (nowMs - recMsgMs >= REC_MSG_MS) {
-                char g[64];
+                char g[sizeof alignMsg - 1];
                 gifStatusText(g, sizeof g);
                 snprintf(alignMsg, sizeof alignMsg, " %s", g);
                 recMsgMs = nowMs;
@@ -1209,18 +1260,18 @@ int main(void)
                 Settings ss = s;
                 ss.mode = MODE_SINGLE;
                 int l = firstPort(&s);
-                startPhoto(&ss, bufs[l][readyIdx[l]], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
+                startPhoto(&ss, ready[l], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
 
             } else if (isDual(&s)) {
                 int l = firstPort(&s);
                     if ((s.mode == MODE_DUAL || s.mode == MODE_3D) && s.alignOnShot && !photoBusy()) {
-                        doAutoAlign(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]]);
+                        doAutoAlign(&s, ready[l], ready[l ^ 1]);
                         computeLayout(&s);
                     uiInvalidate();
                 }
-                startPhoto(&s, bufs[l][readyIdx[l]], bufs[l ^ 1][readyIdx[l ^ 1]], (int)view.camW, (int)view.camH, &view.rightXf,(int)view.canvasX0, (int)view.canvasX1);
+                startPhoto(&s, ready[l], ready[l ^ 1], (int)view.camW, (int)view.camH, &view.rightXf,(int)view.canvasX0, (int)view.canvasX1);
             } else {
-                startPhoto(&s, bufs[p][readyIdx[p]], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
+                startPhoto(&s, ready[p], NULL, (int)view.camW, (int)view.camH, &view.rightXf, (int)view.canvasX0, (int)view.canvasX1);
             }
         }
 
@@ -1228,10 +1279,10 @@ int main(void)
             bool done;
             if (isDual(&s)) {
                 int l = firstPort(&s);
-                done = stackAdd(bufs[l][readyIdx[l]]);
-                if (!done) done = stackAdd(bufs[l ^ 1][readyIdx[l ^ 1]]);
+                done = stackAdd(ready[l]);
+                if (!done) done = stackAdd(ready[l ^ 1]);
             } else {
-                done = stackAdd(bufs[p][readyIdx[p]]);
+                done = stackAdd(ready[p]);
             }
             if (done) {
                 int added = stackCount(), skippedN = stackSkipped();
@@ -1274,18 +1325,17 @@ int main(void)
         hfrService(&s, hp);
         u64 f1 = svcGetSystemTick();
         STEP("frame begun", 0, 0);
-        renderNextTextureSet();
         if (hp >= 0) {
             int warp = hp != firstPort(&s);
             renderSetHfrCam(warp);
-            renderUploadFrame(bufs[hp][readyIdx[hp]], warp);
+            renderUploadFrame(ready[hp], warp);
         } else if (isDual(&s)) {
             int l = firstPort(&s);
-            renderUploadFrame(bufs[l][readyIdx[l]], 0);
+            renderUploadFrame(ready[l], 0);
             STEP("uploaded left", 0, 0);
-            renderUploadFrame(bufs[l ^ 1][readyIdx[l ^ 1]], 1);
+            renderUploadFrame(ready[l ^ 1], 1);
         }   else {
-            renderUploadFrame(bufs[p][readyIdx[p]], 0);
+            renderUploadFrame(ready[p], 0);
         }
         STEP("uploaded", 0, 0);
         liveAlignFrame();
@@ -1298,6 +1348,8 @@ int main(void)
         vbEnd[0] = C3D_FrameCounter(0);
         vbEnd[1] = C3D_FrameCounter(1);
         hfrService(&s, hp);
+        // Buffer for camera writes
+        recRefill((u32)SIZES[s.size].w * SIZES[s.size].h * 2);
         if (hp >= 0) hfrShown(svcGetSystemTick());
         STEP("frame end", 0, 0);
         if (liveDbgFrames > 0) liveDbgFrames--;
@@ -1323,6 +1375,7 @@ int main(void)
                        frames ? gpuMsTotal / frames : 0.0,
                        C3D_GetCmdBufUsage(), tick - lastTick);
             refreshInfo(&s);
+            renderSetBattery(ledBattery());
             frames = 0;
             lastFps = now;
             lastTick = tick;
@@ -1332,6 +1385,8 @@ int main(void)
         }
     }
 
+    // Save configs, then close everything
+    configSave(&s);
     stackAbort();
     waitPhotoThread();
     liveAlignExit();

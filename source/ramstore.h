@@ -4,8 +4,13 @@
 #include <3ds.h>
 
 #define RAM_MAX_PHOTOS 64
-// ~16MB
-#define RAM_MAX_BYTES  (16u * 1024 * 1024)
+// Defined by memory mode, 4MB if 64, 5 if 80, 6 if 124 and 8 if 178
+static inline u32 ramPhotoBudget(void)
+{
+    u32 app = osGetMemRegionSize(MEMREGION_APPLICATION) >> 20;
+    return (app <= 72 ? 4u : app <= 100 ? 5u : app <= 150 ? 6u : 8u) * 1024 * 1024;
+}
+#define RAM_MAX_BYTES  ramPhotoBudget()
 
 typedef struct {
     char name[32];     

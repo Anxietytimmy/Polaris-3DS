@@ -23,5 +23,7 @@ void ledInit(void);
 void ledExit(void);
 void ledSetState(LedState st);
 void ledEvent(LedEvent ev);
+// Battery charge
+int ledBattery(void); 
 
 #endif

@@ -44,8 +44,8 @@ static C3D_RenderTarget *target = NULL;
 // Stereo 3D
 static C3D_RenderTarget *targetR = NULL; 
 static bool stereoOn = false;
-static C3D_Tex tex[2][2]; //2x buffer [set][eye]
-static int texSet = 0; // Set in use by frame
+// Wait for textures to be done as to not overwrite currently drawn frames
+static C3D_Tex tex[2]; // [eye]
 static u16 *staging; //camera frame
 static float screenW = 400.0f;
 static u32 *cmdStart = NULL;
@@ -76,6 +76,10 @@ static C3D_RenderTarget *stTarget = NULL;
 static bool stTried = false, stDirty = false, stShown = false;
 static C2D_TextBuf stBuf = NULL;
 static char stLine[2][64];
+
+// Flush a much smaller area per ui refresh
+static u8 *c2dLo, *c2dHi;
+static int c2dOk = -1;  
 
 
 // Create render targets, also check for 800px
@@ -147,6 +151,9 @@ static void restoreState(void)
 }
 
 
+// VRAM camera buffer, halves required data
+static u16 *camStaging = NULL;
+#define CAM_STAGING_BYTES ((u32)TEX_W * MAX_CAM_H * 2)
 
 void renderInit(bool wide, bool allowWide, bool allow3D)
 {
@@ -180,13 +187,12 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
 
 
     // Create and configure textures
-    for (int i = 0; i < 2; i++)
-        for(int e = 0; e < 2; e++)
-        {
-            C3D_TexInit(&tex[i][e], TEX_W, TEX_H, GPU_RGB565);
-            C3D_TexSetFilter(&tex[i][e], GPU_LINEAR, GPU_LINEAR);  
-            C3D_TexSetWrap(&tex[i][e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-        }
+    for(int e = 0; e < 2; e++)
+    {
+        C3D_TexInit(&tex[e], TEX_W, TEX_H, GPU_RGB565);
+        C3D_TexSetFilter(&tex[e], GPU_LINEAR, GPU_LINEAR);  
+        C3D_TexSetWrap(&tex[e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    }
 
     staging = linearAlloc(TEX_W * TEX_H * 2);
     memset(staging, 0, TEX_W * TEX_H * 2);
@@ -195,10 +201,25 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     createTarget(wide && canWide);
 
     // Bottom screen 2D
+    void *lo = linearAlloc(0x80);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    void *hi = linearAlloc(0x80);
+    c2dLo = lo; c2dHi = hi;
+    if (lo) linearFree(lo);
+    if (hi) linearFree(hi);
     bottom = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     C3D_RenderTargetSetOutput(bottom, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
 
+    // Ensure camera VRAM area is only made if enough space is avalible, if not, fall back to linear
+    u32 later = NUM_FX * FX_TW * FX_TH * 4 + ST_TW * ST_TH * 4 + 128 * 1024;
+    if (allow3D && !targetR) later += TOP_H * 400 * 4;
+    if (allowWide && !(wide && canWide)) later += TOP_H * 400 * 4;
+    if (vramSpaceFree() >= CAM_STAGING_BYTES + later) {
+        camStaging = vramAlloc(CAM_STAGING_BYTES);
+        // Simulate linear 0ing behavior
+        if (camStaging)
+            C3D_SyncMemoryFill((u32 *)camStaging, 0, (u32 *)((u8 *)camStaging + CAM_STAGING_BYTES), GX_FILL_TRIGGER | GX_FILL_16BIT_DEPTH, NULL, 0, NULL, 0);
+    }
 }
 
 
@@ -211,9 +232,9 @@ void renderExit(void)
         if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
     linearFree(staging);
-    for (int i = 0; i < 2; i++)
-        for(int e = 0; e < 2; e++)
-            C3D_TexDelete(&tex[i][e]);
+    if (camStaging) { vramFree(camStaging); camStaging = NULL; }
+    for(int e = 0; e < 2; e++)
+        C3D_TexDelete(&tex[e]);
     if (bottom) C3D_RenderTargetDelete(bottom);
     C2D_Fini();
     if (targetR) C3D_RenderTargetDelete(targetR);
@@ -223,22 +244,24 @@ void renderExit(void)
     C3D_Fini();
 }
 
+
 // Copy cam frame into texture
 // eye: 0 = left / single camera, 1 = right camera. Goes into the current texture set.
 void renderUploadFrame(const u16 *cam, int eye)
 {
-    C3D_Tex *dst = &tex[texSet][eye ? 1 : 0];
+    C3D_Tex *dst = &tex[eye ? 1 : 0];
+    u16 *stage = camStaging ? camStaging : staging;
     int w = (int)view.camW, h = (int)view.camH;
     // copy textures with the GPU instead of having the CPU poorly pretend it can
     u32 rowUnits = (u32)(w * 2) / 16;
     u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
-    C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
+    C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)stage, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
 
     // Only convert rows which are in use by the camera
     int rows = (h + 7) & ~7;
     if (rows > TEX_H) rows = TEX_H;
     u16 *out = (u16 *)dst->data + (size_t)(TEX_H - rows) * TEX_W;
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+    C3D_SyncDisplayTransfer((u32 *)stage, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
 }
 
 static float texV(float py) { return py / TEX_H; }
@@ -356,7 +379,7 @@ static void useTexture(bool textured)
 // Whole camera frame into a display rectangle 
 static void texRect(int eye, float x, float y, float w, float h)
 {
-    C3D_TexBind(0, &tex[texSet][eye]);
+    C3D_TexBind(0, &tex[eye]);
     float u1 = view.camW / TEX_W, v1 = texV(view.camH);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
     vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
@@ -375,6 +398,74 @@ static void drawIndicators(const Settings *s, float px)
         u32 c = lit ? CAMS[k].color : 0x283228;
         quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
     }
+}
+
+
+// Battery icons
+static int battPct = -1;
+void renderSetBattery(int pct) { battPct = pct > 100 ? 100 : pct; }
+
+static const char *const GLYPH[11][5] = {
+    { "###", "#.#", "#.#", "#.#", "###" },   // 0
+    { ".#.", "##.", ".#.", ".#.", "###" },   // 1
+    { "###", "..#", "###", "#..", "###" },   // 2
+    { "###", "..#", "###", "..#", "###" },   // 3
+    { "#.#", "#.#", "###", "..#", "..#" },   // 4
+    { "###", "#..", "###", "..#", "###" },   // 5
+    { "###", "#..", "###", "#.#", "###" },   // 6
+    { "###", "..#", ".#.", ".#.", ".#." },   // 7
+    { "###", "#.#", "###", "#.#", "###" },   // 8
+    { "###", "#.#", "###", "..#", "###" },   // 9
+    { "#.#", "..#", ".#.", "#..", "#.#" },   // %
+};
+static const char *const BATT_ART[6] = {
+    "##########.",
+    "#........#.",
+    "#........##",
+    "#........##",
+    "#........#.",
+    "##########.",
+};
+#define BATT_CELL 2.0f
+
+// One row from x (400px)
+static void artRows(const char *const *rows, int n, float x, float y, float px, u32 rgb)
+{
+    for (int r = 0; r < n; r++)
+        for (int c = 0; rows[r][c]; ) {
+            if (rows[r][c] != '#') { c++; continue; }
+            int c0 = c;
+            while (rows[r][c] == '#') c++;
+            quad((x + c0 * BATT_CELL) * px, y + r * BATT_CELL, (c - c0) * BATT_CELL * px, BATT_CELL, rgb);
+        }
+}
+
+static void drawBattery(float px)
+{
+    if (battPct < 0) return;
+    const float y = 6.0f, right = 400.0f - 6.0f;
+    const float iconW = 11 * BATT_CELL, glyphW = 3 * BATT_CELL, gap = BATT_CELL;
+    // Icon R->L, then digits
+    int g[4], n = 0, v = battPct;
+    g[n++] = 10;
+    do { g[n++] = v % 10; v /= 10; } while (v && n < 4);
+    float iconX = right - iconW;
+    float textR = iconX - 3.0f;
+    float left = textR - n * glyphW - (n - 1) * gap;
+    // Background so a bight image doesn't flashbang it
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    float bx = (left - 2.0f) * px, bw = (right + 2.0f - (left - 2.0f)) * px, by = y - 2.0f, bh = 6 * BATT_CELL + 4.0f;
+    vtx(bx, by, 0, 0, 0x000000, 0.45f);
+    vtx(bx, by + bh, 0, 0, 0x000000, 0.45f);
+    vtx(bx + bw, by, 0, 0, 0x000000, 0.45f);
+    vtx(bx + bw, by + bh, 0, 0, 0x000000, 0.45f);
+    C3D_ImmDrawEnd();
+    for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + 1.0f, px, 0xF2F2F2);
+    artRows(BATT_ART, 6, iconX, y, px, 0xF2F2F2);
+    // Fill outline
+    u32 fill = battPct <= 10 ? 0xFF5050 : battPct <= 20 ? 0xFFA000 : 0x50D050;
+    float fw = 8 * BATT_CELL * battPct / 100.0f;
+    if (fw > 0.0f) quad((iconX + BATT_CELL) * px, y + BATT_CELL, fw * px, 4 * BATT_CELL, fill);
 }
 
 
@@ -424,11 +515,11 @@ static void drawCameraImages(const Settings *s, int eye)
     // if 3D is enabled then use both cameras to align.
     if (eye == 1 || (eye < 0 && s->mode == MODE_HFR && hfrCam)) 
     {
-        C3D_TexBind(0, &tex[texSet][1]);
+        C3D_TexBind(0, &tex[1]);
         imageStrip(&view.rightXf, 0.0f, view.camW, 1.0f, 1.0f);
     } else {
         // Use the left camera as a reference
-        C3D_TexBind(0, &tex[texSet][0]);
+        C3D_TexBind(0, &tex[0]);
         imageStrip(&IDENTITY, 0.0f, view.camW, 1.0f, 1.0f);
     }
 
@@ -438,7 +529,7 @@ static void drawCameraImages(const Settings *s, int eye)
         // It gets better
     } else if  (s->mode == MODE_ALIGN) {
         // Offset R image by 50%, depends on calibration if seems are there or not
-        C3D_TexBind(0, &tex[texSet][1]);
+        C3D_TexBind(0, &tex[1]);
         imageStrip(&view.rightXf, 0.0f, view.camW, 0.5f, 0.5f);
     }
     else if (s->mode == MODE_DUAL) {
@@ -449,7 +540,7 @@ static void drawCameraImages(const Settings *s, int eye)
         if (seamU < view.camW) {
             if (seamU < 0.0f) seamU = 0.0f;
             float fadeStart = seamU - feather < 0.0f ? 0.0f : seamU - feather;
-            C3D_TexBind(0, &tex[texSet][1]);
+            C3D_TexBind(0, &tex[1]);
             if (seamU > fadeStart) imageStrip(&view.rightXf, fadeStart, seamU, 0.0f, 1.0f);
             imageStrip(&view.rightXf, seamU, view.camW, 1.0f, 1.0f);
         }
@@ -460,7 +551,7 @@ static void drawCameraImages(const Settings *s, int eye)
     if (eye < 0 && s->mode == MODE_FB) {
         float ix, iy, iw, ih;
         fbInsetRect(&ix, &iy, &iw, &ih);
-        C3D_TexBind(0, &tex[texSet][1]);
+        C3D_TexBind(0, &tex[1]);
         float u1 = view.camW / TEX_W, v1 = texV(view.camH);
         C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
         vtx(ix, iy, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
@@ -806,7 +897,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     }
     useTexture(false);
 
-    if (fbSide) { drawIndicators(s, px); drawStatus(); return; }
+    if (fbSide) { drawIndicators(s, px); drawBattery(px); drawStatus(); return; }
  
     // Anything outside our region gets masked
     float right = view.originX + view.dispW;
@@ -829,6 +920,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
 
     // Set camera indicator when both cameras are set.
     drawIndicators(s, px);
+    drawBattery(px);
     drawStatus();
 }
 
@@ -857,7 +949,7 @@ void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye)
     C3D_SyncTextureCopy((u32 *)pic, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)stride * h * 2, GX_TRANSFER_RAW_COPY(1));
     int rows = (h + 7) & ~7;
     if (rows > TEX_H) rows = TEX_H;
-    u16 *out = (u16 *)tex[0][eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
+    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
     C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
 }
 
@@ -865,10 +957,15 @@ void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye)
 // upload gallery data
 void renderUploadPicture(const u16 *pic, int w, int h, int eye)
 {
+    if (h > TEX_H) h = TEX_H;
     for (int y = 0; y < h; y++)
         memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
-    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, TEX_H), (u32 *)tex[0][eye ? 1 : 0].data, GX_BUFFER_DIM(TEX_W, TEX_H), TEXTURE_TRANSFER_FLAGS);
+    // Only upload rows the picture uses, saves around 1MB
+    int rows = (h + 7) & ~7;
+    if (rows > TEX_H) rows = TEX_H;
+    GSPGPU_FlushDataCache(staging, (u32)TEX_W * rows * 2);
+    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
+    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
 }
 
 
@@ -891,7 +988,7 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     memset(&livePost, 0, sizeof livePost);
     liveDither = false;
     useTexture(true);
-    C3D_TexBind(0, &tex[0][eye ? 1 : 0]);
+    C3D_TexBind(0, &tex[eye ? 1 : 0]);
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
     vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
     vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
@@ -924,12 +1021,28 @@ void renderBeginUi(void)
 }
 
 
+// Check 2D VBuff is inside renderInit area
+static bool c2dBracketOk(void)
+{
+    if (c2dOk < 0) {
+        c2dOk = 0;
+        C3D_BufInfo *bi = C3D_GetBufInfo();
+        if (bi && bi->bufCount >= 1 && c2dLo && c2dHi && c2dHi > c2dLo && (size_t)(c2dHi - c2dLo) <= 2u * 1024 * 1024) {
+            u32 v = bi->base_paddr + bi->buffers[0].offset, lo = osConvertVirtToPhys(c2dLo), hi = osConvertVirtToPhys(c2dHi);
+            if (lo && hi && v >= lo && v < hi) c2dOk = 1;
+        }
+    }
+    return c2dOk == 1;
+}
+
 // Have to modify this for 2D as their buffers are seperate. 
 void renderEndFrame(void)
 {
-    if (uiDrawn) {
+    if (uiDrawn && !c2dBracketOk()) {
         C3D_FrameEnd(0);
     } else {
+    // Only write draw buffers and CMD List
+    if (uiDrawn) GSPGPU_FlushDataCache(c2dLo, (u32)(c2dHi - c2dLo));
     if (cmdStart) {
         u32 words = (u32)(gpuCmdBuf - cmdStart) + gpuCmdBufOffset;
         GSPGPU_FlushDataCache(cmdStart, words * 4);
@@ -939,6 +1052,8 @@ void renderEndFrame(void)
     uiDrawn = false;
     cmdStart = NULL;
 }
+
+// There was a set of texture renders, its gone now
 
 // Shrink camera frames on the GPU. 
 // RGB565 -> tiled RGB8 -> linear
@@ -966,8 +1081,6 @@ void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *ha
 
 
 
-// Next frame writes the texture set the GPU isn't drawing from
-void renderNextTextureSet(void) { texSet ^= 1; }
 
 bool renderStereoOn(void) { return stereoOn; }
 
@@ -978,3 +1091,13 @@ void renderGallery(int w, int h)
     drawGallery(target, 0, w, h);
     if (stereoOn && osGet3DSliderState() > 0.0f) drawGallery(targetR, 1, w, h);
 }
+
+
+// I see you by the door
+// So, just walk through
+// Don't take too long
+// Everything you said, youll find it there
+// In our future
+
+// For Ray
+// Thanks for all the memories

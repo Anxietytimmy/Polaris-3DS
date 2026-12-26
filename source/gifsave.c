@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 #include "settings.h"
 #include "photo.h"
 #include "framerec.h"
@@ -45,12 +46,20 @@ static u32 gifTOpen, gifTFrames, gifTQuant, gifTEncode, gifTWrite, gifTClose;
 static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
 static char gifName[24];
 // But why tho
-static char gifWhy[40];
+static char gifWhy[48];
 static void gifFail(const char *why, int frame)
 {
     if (gifWhy[0]) return;
-    if (frame >= 0) snprintf(gifWhy, sizeof gifWhy, "%s, frame %d", why, frame + 1);
-    else snprintf(gifWhy, sizeof gifWhy, "%s", why);
+    // If we run out of memory mid record, display how much was left over
+    char mb[16] = "";
+    if (strncmp(why, "no RAM", 6) == 0) {
+        struct mallinfo mi = mallinfo();
+        extern u32 __ctru_heap_size;
+        size_t untouched = (size_t)__ctru_heap_size > (size_t)mi.arena ? (size_t)__ctru_heap_size - (size_t)mi.arena : 0;
+        snprintf(mb, sizeof mb, " (%luK)", (unsigned long)((untouched + (size_t)mi.fordblks) >> 10));
+    }
+    if (frame >= 0) snprintf(gifWhy, sizeof gifWhy, "%s, frame %d%s", why, frame + 1, mb);
+    else snprintf(gifWhy, sizeof gifWhy, "%s%s", why, mb);
 }
 
 // Palette
@@ -980,10 +989,30 @@ static void liveWorker(void *arg)
     u32 seenTrouble = camTrouble;
     u64 calmSince = svcGetSystemTick();
     liveDuty = 100;
+    // Distingush between camera errors while recording vs in rest, used to determine load
+    u64 workT = 0, restT = 0, idleFrom = svcGetSystemTick();
+    u32 workE = 0, restE = 0;
+    // All core cam errors
+    u64 lastErr = 0;   
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
     while (ok && liveReady(i, look, &done)) {
         u64 workStart = svcGetSystemTick();
+        // Waiting = rest
+        {
+            u32 t0r = camTrouble;
+            if (t0r != seenTrouble) lastErr = workStart;
+            restT += workStart - idleFrom;
+            restE += t0r - seenTrouble;
+            seenTrouble = t0r;
+        }
         // On N3DS, recording is on C0/2. Once its done then encode on all cores
-        workersAllow(recActive() ? (1u << 0) | (1u << 2) : ~0u);
+        // Because bandwidth is an issue, we only use all cores if we have full speed and cams have no errors for 2 seconds
+        // If there is an error, only C0/2 are used.
+        // You'd think more cores would be faster but we actually can't save at 60fps because the required bandwidth tanks writes
+        // Technically dooable but later(tm)
+        bool calmCams = n3ds && liveDuty >= 100 && workStart - lastErr > 2ull * SYSCLOCK_ARM11;
+        workersAllow(recActive() && !calmCams ? (1u << 0) | (1u << 2) : ~0u);
         int n = recCount();
         u32 avg = n > 1 ? recTimeUs(n - 1) / (u32)(n - 1) : 100000;
         u32 endUs = i + 1 < n ? recTimeUs(i + 1) : recTimeUs(n - 1) + avg;
@@ -1018,8 +1047,17 @@ static void liveWorker(void *arg)
 
         u64 now = svcGetSystemTick();
         u32 tr = camTrouble;
-        if (tr != seenTrouble) {
-            seenTrouble = tr;
+        u32 errs = tr - seenTrouble;
+        seenTrouble = tr;
+        workT += now - workStart;
+        workE += errs;
+        if (errs) lastErr = now;
+        if (workT + restT > 8ull * SYSCLOCK_ARM11) { workT /= 2; restT /= 2; workE /= 2; restE /= 2; }
+        // Reduce load when errors are constant 
+        bool ours = workE >= 2;
+        if (ours && restT > (u64)SYSCLOCK_ARM11)
+            ours = (u64)workE * restT > 2 * (u64)(restE ? restE : 1) * workT;
+        if (errs && ours) {
             liveDuty = liveDuty > 20 ? liveDuty / 2 : 10;
             calmSince = now;
         } else if (now - calmSince > (u64)SYSCLOCK_ARM11 && liveDuty < 100) {
@@ -1033,6 +1071,7 @@ static void liveWorker(void *arg)
             if (rest > cap) rest = cap;
             svcSleepThread((s64)(rest * 1000000000ULL / SYSCLOCK_ARM11));
         }
+        idleFrom = svcGetSystemTick();
     }
     ok = ok && done;
     workersAllow(~0u);
