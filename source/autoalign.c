@@ -174,7 +174,7 @@ AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, i
             if (c < best) { best = c; bdx = dx; bdy = dy; }
         }
 
-    u32 ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+    u32 ms = msSince(t0);
 
 
     // Given the average shift, find the best match
@@ -220,18 +220,6 @@ static int refW, refH, refDs, refSw, refSh;
 static u8 stL[AA_MAX_W * AA_MAX_H], stR[AA_MAX_W * AA_MAX_H];
 static u8 stL2[(AA_MAX_W / 2) * (AA_MAX_H / 2)], stR2[(AA_MAX_W / 2) * (AA_MAX_H / 2)];
 
-
-// halve for coarse searching
-static void halve(const u8 *src, int sw, int sh, u8 *dst)
-{
-    int hw = sw / 2, hh = sh / 2;
-    for (int y = 0; y < hh; y++) {
-        const u8 *r0 = src + 2 * y * sw, *r1 = r0 + sw;
-        for (int x = 0; x < hw; x++)
-            dst[y * hw + x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
-    }
-}
-
 static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y0, int y1, int sx, int sy)
 {
     u32 c = 0;
@@ -239,9 +227,6 @@ static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y
         c += sadRow(ref + y * sw + x0, img + (y - sy) * sw - sx + x0, x1 - x0);
     return c;
 }
-
-
-
 
 void alignSetReference(const u16 *ref, int w, int h)
 {
@@ -251,7 +236,7 @@ void alignSetReference(const u16 *ref, int w, int h)
     refSw = w / ds; refSh = h / ds;
     GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   
     downsampleLuma(ref, w, ds, refSw, refSh, stL);
-    halve(stL, refSw, refSh, stL2);
+    halve8(stL, refSw, refSh, stL2);
 }
 
 bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
@@ -270,7 +255,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
 
     // Coarse: search the whole range on the half size image, every row
     int hw = sw / 2, hh = sh / 2, hr = (r + 1) / 2;
-    halve(stR, sw, sh, stR2);
+    halve8(stR, sw, sh, stR2);
     int hx0 = hr, hx1 = hw - hr, hy0 = hr, hy1 = hh - hr;
     if (hx1 <= hx0 || hy1 <= hy0) return false;
     u32 best = 0xFFFFFFFFu; int cbx = 0, cby = 0;

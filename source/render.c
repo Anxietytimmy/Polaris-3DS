@@ -452,7 +452,7 @@ static void drawBattery(float px)
     float iconX = right - iconW;
     float textR = iconX - 3.0f;
     float left = textR - n * glyphW - (n - 1) * gap;
-    // Background so a bight image doesn't flashbang it
+    // Background so a bright image doesn't flashbang it
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
     float bx = (left - 2.0f) * px, bw = (right + 2.0f - (left - 2.0f)) * px, by = y - 2.0f, bh = 6 * BATT_CELL + 4.0f;
     vtx(bx, by, 0, 0, 0x000000, 0.45f);
@@ -551,14 +551,7 @@ static void drawCameraImages(const Settings *s, int eye)
     if (eye < 0 && s->mode == MODE_FB) {
         float ix, iy, iw, ih;
         fbInsetRect(&ix, &iy, &iw, &ih);
-        C3D_TexBind(0, &tex[1]);
-        float u1 = view.camW / TEX_W, v1 = texV(view.camH);
-        C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-        vtx(ix, iy, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix, iy + ih, 0.0f, v1, 0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy, u1, 0.0f, 0xFFFFFF, 1.0f);
-        vtx(ix + iw, iy + ih, u1, v1, 0xFFFFFF, 1.0f);
-        C3D_ImmDrawEnd();
+        texRect(1, ix, iy, iw, ih);
     }
 }
 
@@ -1091,7 +1084,6 @@ void renderGallery(int w, int h)
     drawGallery(target, 0, w, h);
     if (stereoOn && osGet3DSliderState() > 0.0f) drawGallery(targetR, 1, w, h);
 }
-
 
 // I see you by the door
 // So, just walk through

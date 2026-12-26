@@ -4,6 +4,7 @@
 #define POLARIS_SETTINGS_H
 
 #include <3ds.h>
+#include <malloc.h>
 
 // Camera configs
 #define MAX_CAM_W 640
@@ -161,6 +162,27 @@ static const char  *const MENU_LABELS[M_COUNT] = {
 
 // Small helper functions
 static inline int wrap(int v, int n) { return ((v % n) + n) % n; }
+static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+// Ms since SystemTick value
+static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
+// Avalible heap, unused + free
+static inline size_t heapFreeBytes(void)
+{
+    extern u32 __ctru_heap_size;
+    struct mallinfo mi = mallinfo();
+    size_t untouched = (size_t)__ctru_heap_size > (size_t)mi.arena ? (size_t)__ctru_heap_size - (size_t)mi.arena : 0;
+    return untouched + (size_t)mi.fordblks;
+}
+// 1/2 size 8b img, 2x2 average (used for luma in align)
+static inline void halve8(const u8 *src, int sw, int sh, u8 *dst)
+{
+    int hw = sw / 2, hh = sh / 2;
+    for (int y = 0; y < hh; y++) {
+        const u8 *r0 = src + 2 * y * sw, *r1 = r0 + sw;
+        for (int x = 0; x < hw; x++)
+            dst[y * hw + x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
+    }
+}
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || s->mode == MODE_ALIGN || s->mode == MODE_3D;}
 

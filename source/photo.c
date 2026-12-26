@@ -68,7 +68,6 @@ static volatile u32 progBytes = 0;
 typedef struct { u32 open, alloc, write, close, post, encode; } SaveTimes;
 static volatile SaveTimes saveT[2];
 static int folderFiles = -1;
-static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
 
 // Write in chunks as we go
 static FILE *openSized(const char *path, volatile SaveTimes *t)
@@ -610,7 +609,7 @@ static void photoWorker(void *arg)
     free(j->left);
     free(j->right);
     j->left = j->right = NULL;
-    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+    j->ms = msSince(t0);
     photoState = ok ? 2 : 3;
 
     if (j->raw) spareStart();

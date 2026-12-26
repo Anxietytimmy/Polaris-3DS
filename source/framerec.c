@@ -3,10 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <malloc.h>
 #include "framerec.h"
 
-extern u32 __ctru_heap_size;
 
 static u16 *frames[REC_MAX_FRAMES];
 static bool inLinear[REC_MAX_FRAMES];
@@ -69,7 +67,6 @@ static void sparesFree(void)
 }
 
 static size_t frameBytes(void);
-static size_t heapFree(void);
 static bool arenaWanted = false;
 static size_t heapAtStart;
 
@@ -78,7 +75,7 @@ static size_t heapAtStart;
 static void arenaMake(void)
 {
     arenaWanted = false;
-    size_t hf = heapFree();
+    size_t hf = heapFreeBytes();
     size_t at = heapAtStart > REC_LIVE_HEAP_KEEP ? heapAtStart - REC_LIVE_HEAP_KEEP : 0;
     size_t now = hf > REC_ARENA_MARGIN ? hf - REC_ARENA_MARGIN : 0;
     size_t room = at < now ? at : now;
@@ -183,13 +180,6 @@ static void *reserve = NULL;
 
 static size_t frameBytes(void) { return (size_t)su.w * su.h * 2 * (su.both ? 2 : 1); }
 
-// Free heap able to actually be given out
-static size_t heapFree(void)
-{
-    struct mallinfo mi = mallinfo();
-    size_t untouched = (size_t)__ctru_heap_size > (size_t)mi.arena ? (size_t)__ctru_heap_size - (size_t)mi.arena : 0;
-    return untouched + (size_t)mi.fordblks;
-}
 
 void recClear(void)
 {
@@ -235,7 +225,7 @@ bool recStart(const RecSetup *setup)
     } else {
         // Made if linear is out, only after livegif has buffers ready
         arenaWanted = true;
-        heapAtStart = heapFree();
+        heapAtStart = heapFreeBytes();
     }
     active = true;
     return true;
@@ -327,7 +317,7 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
     else if (!f && !su.live) f = malloc(bytes);
     if (!f) {
         char r[40];
-        snprintf(r, sizeof r, "full, ~%luMB free", (unsigned long)((heapFree() + linearSpaceFree()) >> 20));
+        snprintf(r, sizeof r, "full, ~%luMB free", (unsigned long)((heapFreeBytes() + linearSpaceFree()) >> 20));
         recStop(r);
         return false;
     }

@@ -140,23 +140,12 @@ static void highPass(u8 *img, int sw, int sh, u16 *tmp)
     }
 }
 
-
 static float parabola(u32 cm, u32 c0, u32 cp)
 {
     float den = (float)cm - 2.0f * (float)c0 + (float)cp;
     if (den <= 0.0f) return 0.0f;
     float o = 0.5f * ((float)cm - (float)cp) / den;
     return o < -0.5f ? -0.5f : o > 0.5f ? 0.5f : o;
-}
-
-static void halve(const u8 *src, int sw, int sh, u8 *dst)
-{
-    int hw = sw / 2, hh = sh / 2;
-    for (int y = 0; y < hh; y++) {
-        const u8 *r0 = src + 2 * y * sw, *r1 = r0 + sw;
-        for (int x = 0; x < hw; x++)
-            dst[y * hw + x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
-    }
 }
 
 // Low res per block shifts, as A(x) ~ B(x + s)
@@ -371,7 +360,7 @@ static void measure(Work *w, const Geo *g, const u16 *ref, int idx, float *dx, f
     if (!refGet(idx, ref, g, w->A, w->Ah)) {
         lumaLow(ref, g, w->A);
         highPass(w->A, g->sw, g->sh, w->sums);
-        halve(w->A, g->sw, g->sh, w->Ah);
+        halve8(w->A, g->sw, g->sh, w->Ah);
         refPut(idx, ref, g, w->A, w->Ah);
     }
     BlockJob bj = { w->A, w->B, w->Ah, w->Bh, g, w->dx, w->dy, w->ok };
@@ -409,7 +398,7 @@ static bool hfrMeasure(const u16 *cam2, const u16 *prev, int pi, const u16 *next
     lumaLow(cam2, &g, r2);
     warpLow(r2, &g, &v, wk->B);
     highPass(wk->B, g.sw, g.sh, sums);
-    halve(wk->B, g.sw, g.sh, wk->Bh);
+    halve8(wk->B, g.sw, g.sh, wk->Bh);
 
     if (prev) measure(wk, &g, prev, pi, px, py);
     if (next) measure(wk, &g, next, ni, nx, ny);

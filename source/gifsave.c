@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <malloc.h>
 #include "settings.h"
 #include "photo.h"
 #include "framerec.h"
@@ -43,7 +42,6 @@ static PostOpts gifPost;
 static u32 gifBytes, gifMs;
 // Save stats
 static u32 gifTOpen, gifTFrames, gifTQuant, gifTEncode, gifTWrite, gifTClose;
-static inline u32 msSince(u64 t) { return (u32)((svcGetSystemTick() - t) / CPU_TICKS_PER_MSEC); }
 static char gifName[24];
 // But why tho
 static char gifWhy[48];
@@ -53,10 +51,7 @@ static void gifFail(const char *why, int frame)
     // If we run out of memory mid record, display how much was left over
     char mb[16] = "";
     if (strncmp(why, "no RAM", 6) == 0) {
-        struct mallinfo mi = mallinfo();
-        extern u32 __ctru_heap_size;
-        size_t untouched = (size_t)__ctru_heap_size > (size_t)mi.arena ? (size_t)__ctru_heap_size - (size_t)mi.arena : 0;
-        snprintf(mb, sizeof mb, " (%luK)", (unsigned long)((untouched + (size_t)mi.fordblks) >> 10));
+        snprintf(mb, sizeof mb, " (%luK)", (unsigned long)(heapFreeBytes() >> 10));
     }
     if (frame >= 0) snprintf(gifWhy, sizeof gifWhy, "%s, frame %d%s", why, frame + 1, mb);
     else snprintf(gifWhy, sizeof gifWhy, "%s%s", why, mb);
@@ -878,7 +873,7 @@ static void gifWorker(void *arg)
     }
     pipeStop();
     free(delays); free(hist); free(cols); free(pal);
-    gifMs = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+    gifMs = msSince(t0);
     gifState = ok ? GIF_DONE : gifStop ? GIF_STOPPED : GIF_FAILED;
 }
 
@@ -1083,7 +1078,7 @@ static void liveWorker(void *arg)
     pipeStop();
     recConsume(recCount());
     free(pals); free(gf); free(hist); free(cols); free(est);
-    gifMs = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+    gifMs = msSince(t0);
     gifState = ok ? GIF_DONE : gifStop ? GIF_STOPPED : GIF_FAILED;
 }
 

@@ -217,7 +217,7 @@ static void measureJob(void *arg)
         rgbToLuma(gpuOut[1], j->ow, j->oh, j->flip, j->bgr, lumaR);
     }
     j->res = alignMeasureLuma(lumaL, lumaR, j->ow, j->oh, j->ds, j->w, j->focal, j->baseline, t0);
-    j->ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC);
+    j->ms = msSince(t0);
 }
 
 

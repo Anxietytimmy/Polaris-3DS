@@ -7,7 +7,6 @@
 #include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
-#include <malloc.h>
 #include "settings.h"
 #include "photo.h"     // PHOTO_DIR
 #include "render.h"
@@ -136,7 +135,6 @@ static struct {
     int statFps, statTarget, statRd, statLzw, statDraw, statUp;
 } anim;
 
-extern u32 __ctru_heap_size;
 
 static inline u16 to565(const u8 *c) { return (u16)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)); }
 
@@ -505,12 +503,7 @@ static void uploadPics(u16 *const pic[2], bool linear)
     }
 }
 
-static size_t freeMemory(void)
-{
-    struct mallinfo mi = mallinfo();
-    size_t untouched = (size_t)__ctru_heap_size > (size_t)mi.arena ? (size_t)__ctru_heap_size - (size_t)mi.arena : 0;
-    return untouched + (size_t)mi.fordblks + linearSpaceFree();
-}
+static size_t freeMemory(void) { return heapFreeBytes() + linearSpaceFree(); }
 
 // Keep frame0 unless memory is full
 static bool cacheAdd(int delay)
