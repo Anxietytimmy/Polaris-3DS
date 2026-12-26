@@ -17,6 +17,10 @@ void gifCancel(void);
 
 void gifStatusText(char *out, size_t n);
 void gifTimingText(char *out, size_t n);
+// GIF thread time
+u32 gifTakeBusyTicks(void);
+// Wait time
+u32 gifTakeWaitTicks(void);
 int gifProgressKey(void);
 int gifLastNumber(void);
 

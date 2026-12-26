@@ -418,34 +418,72 @@ static const char *const GLYPH[11][5] = {
     { "###", "#.#", "###", "..#", "###" },   // 9
     { "#.#", "..#", ".#.", "#..", "#.#" },   // %
 };
-static const char *const BATT_ART[6] = {
-    "##########.",
-    "#........#.",
-    "#........##",
-    "#........##",
-    "#........#.",
-    "##########.",
+static const char *const BATT_TXT[3] = {
+    " _____  ",
+    "|     |=",
+    "|_____|= ",
 };
-#define BATT_CELL 2.0f
+// Use slashes per PX value
+#define BATT_SLASHES 8
+#define SLASH_STEP 3
+#define SLASH_X0 4
+// Corner slashes
+#define BOX_X0 3
+#define BOX_X1 31
+#define CH_W 5     
+static const char *const CH_UNDER[5] = { ".....", ".....", ".....", ".....", "#####" };
+static const char *const CH_PIPE[5]  = { "..#..", "..#..", "..#..", "..#..", "..#.." };
+static const char *const CH_SLASH[9] = { "....#", "....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#....", "#...." };
+static const char *const CH_EQ[5]    = { ".....", "###..", ".....", "###..", "....." };
+#define DIGIT_CELL 2.0f
 
-// One row from x (400px)
-static void artRows(const char *const *rows, int n, float x, float y, float px, u32 rgb)
+// Rows from x (400px)
+static void artRows(const char *const *rows, int n, float x, float y, float px, u32 rgb, float cell)
 {
     for (int r = 0; r < n; r++)
         for (int c = 0; rows[r][c]; ) {
             if (rows[r][c] != '#') { c++; continue; }
             int c0 = c;
             while (rows[r][c] == '#') c++;
-            quad((x + c0 * BATT_CELL) * px, y + r * BATT_CELL, (c - c0) * BATT_CELL * px, BATT_CELL, rgb);
+            quad((x + c0 * cell) * px, y + r * cell, (c - c0) * cell * px, cell, rgb);
         }
+}
+
+// One slash, text x x0, 1 px in 800
+static void drawSlash(float iconX, int x0, float sy, float px, u32 rgb)
+{
+    for (int r = 0; r < 9; r++) {
+        if (px > 1.5f) {
+            int sx = 2 * x0 + 8 - r;
+            if (sx < 2 * BOX_X0 || sx > 2 * BOX_X1 + 1) continue;
+            quad(iconX * px + sx, sy + r, 1.0f, 1.0f, rgb);
+        } else {
+            int ax = x0 + (int)(strchr(CH_SLASH[r], '#') - CH_SLASH[r]);
+            if (ax < BOX_X0 || ax > BOX_X1) continue;
+            quad((iconX + ax) * px, sy + r, px, 1.0f, rgb);
+        }
+    }
+}
+
+static const char *const *charGlyph(char ch)
+{
+    switch (ch) {
+    case '_': return CH_UNDER;
+    case '|': return CH_PIPE;
+    case '/': return CH_SLASH;
+    case '=': return CH_EQ;
+    default:  return NULL;
+    }
 }
 
 static void drawBattery(float px)
 {
     if (battPct < 0) return;
-    const float y = 6.0f, right = 400.0f - 6.0f;
-    const float iconW = 11 * BATT_CELL, glyphW = 3 * BATT_CELL, gap = BATT_CELL;
-    // Icon R->L, then digits
+    // 3 rows of 5px from y
+    const float y = 4.0f, right = 400.0f - 6.0f;
+    const int cols = (int)strlen(BATT_TXT[1]);
+    const float iconW = cols * CH_W, glyphW = 3 * DIGIT_CELL, gap = DIGIT_CELL;
+    // R->L, then digits
     int g[4], n = 0, v = battPct;
     g[n++] = 10;
     do { g[n++] = v % 10; v /= 10; } while (v && n < 4);
@@ -454,18 +492,25 @@ static void drawBattery(float px)
     float left = textR - n * glyphW - (n - 1) * gap;
     // Background so a bright image doesn't flashbang it
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    float bx = (left - 2.0f) * px, bw = (right + 2.0f - (left - 2.0f)) * px, by = y - 2.0f, bh = 6 * BATT_CELL + 4.0f;
+    float bx = (left - 2.0f) * px, bw = (right + 2.0f - (left - 2.0f)) * px, by = y - 2.0f, bh = 3 * CH_W + 4.0f;
     vtx(bx, by, 0, 0, 0x000000, 0.45f);
     vtx(bx, by + bh, 0, 0, 0x000000, 0.45f);
     vtx(bx + bw, by, 0, 0, 0x000000, 0.45f);
     vtx(bx + bw, by + bh, 0, 0, 0x000000, 0.45f);
     C3D_ImmDrawEnd();
-    for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + 1.0f, px, 0xF2F2F2);
-    artRows(BATT_ART, 6, iconX, y, px, 0xF2F2F2);
-    // Fill outline
+    for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + CH_W, px, 0xF2F2F2, DIGIT_CELL);
+    // Show charge slashes
+    int lit = (battPct * BATT_SLASHES + 50) / 100;
+    if (battPct > 0 && lit < 1) lit = 1;
     u32 fill = battPct <= 10 ? 0xFF5050 : battPct <= 20 ? 0xFFA000 : 0x50D050;
-    float fw = 8 * BATT_CELL * battPct / 100.0f;
-    if (fw > 0.0f) quad((iconX + BATT_CELL) * px, y + BATT_CELL, fw * px, 4 * BATT_CELL, fill);
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; BATT_TXT[r][c]; c++) {
+            const char *const *gl = charGlyph(BATT_TXT[r][c]);
+            if (gl) artRows(gl, 5, iconX + c * CH_W, y + r * CH_W, px, 0xF2F2F2, 1.0f);
+        }
+    // Half slashes for gap filling
+    int k0 = lit > 0 ? -1 : 0, k1 = lit >= BATT_SLASHES ? BATT_SLASHES + 1 : lit;
+    for (int k = k0; k < k1; k++) drawSlash(iconX, SLASH_X0 + k * SLASH_STEP, y + CH_W, px, fill);
 }
 
 

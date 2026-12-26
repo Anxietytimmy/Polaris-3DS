@@ -498,6 +498,8 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     if (j->png) {
         // Build PNGs in stb
         int len = 0;
+        stbi_write_force_png_filter = 1;
+        stbi_write_png_compression_level = 6;
         m.data = stbi_write_png_to_mem(rgb, w * 3, w, h, 3, &len);
         ok = m.data != NULL && len > 0;
         m.size = m.cap = ok ? (size_t)len : 0;

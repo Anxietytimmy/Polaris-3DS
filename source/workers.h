@@ -35,8 +35,9 @@ bool workersHasCore(int core);
 typedef void (*RangeFn)(int start, int end, int slot, void *arg);
 void parallelFor(int n, int minChunk, RangeFn fn, void *arg);
 // Limit the calling thread's parallelFor to selected cores
-void workersAllow(u32 coreMask);
-
+void workersAllow(u32 coreMask); 
+// Ticks waiting on helpers
+u32 workersTakeWaitTicks(void);
 
 // Run  fn(arg) on fastest idle core
 int  workersStart(int core, void (*fn)(void *), void *arg);

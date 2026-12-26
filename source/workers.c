@@ -19,6 +19,8 @@ typedef struct {
     void *taskArg;
     volatile u32 busyTicks;   
     volatile u32 taskSeq, doneSeq;
+    // 1 = handed off, 2 running, 3 cancelled
+    volatile int pfState;
 } Worker;
 
 static Worker workers[WORKERS_MAX];
@@ -44,21 +46,42 @@ static volatile int jobLock = 0;
 static struct {
     RangeFn fn;
     void *arg;
-    int n, chunk;
+    int n, chunk, minChunk, fast;
     volatile int next;
+    // Track slow processes
+    volatile u32 slowT, slowU;
+    u32 callT, callU;
 } job;
+
+// C1/C3 are shared cores, and C3 is especially unpredictable. 
+// To make stalling as small as possible, slower cores take smaller chunks, only if faster threads have some to give.
+static volatile u32 slowRatio = 2 * 256;
+static inline bool slowCore(int core) { return core == 1 || core == 3; }
 
 // You've got
 // The most beautiful diamond eyes
-static void runChunks(int slot)
+static void runChunks(int slot, bool slow)
 {
+    int c = slow ? job.minChunk : job.chunk;
+    u64 t0 = svcGetSystemTick();
+    int units = 0;
     for (;;) {
-        int start = __atomic_fetch_add(&job.next, job.chunk, __ATOMIC_ACQ_REL);
+        if (slow) {
+            // Remaining data for faster threads
+            int left = job.n - __atomic_load_n(&job.next, __ATOMIC_ACQUIRE) - c;
+            if ((u64)(left < 0 ? 0 : left) * 256 < (u64)c * __atomic_load_n(&slowRatio, __ATOMIC_RELAXED) * (u32)job.fast) break;
+        }
+        int start = __atomic_fetch_add(&job.next, c, __ATOMIC_ACQ_REL);
         if (start >= job.n) break;
-        int end = start + job.chunk;
+        int end = start + c;
         if (end > job.n) end = job.n;
         job.fn(start, end, slot, job.arg);
+        units += end - start;
     }
+    u32 t = (u32)(svcGetSystemTick() - t0);
+    if (slow) {
+        if (units) { __atomic_fetch_add(&job.slowT, t, __ATOMIC_RELAXED); __atomic_fetch_add(&job.slowU, (u32)units, __ATOMIC_RELAXED); }
+    } else if (!slot) { job.callT = t; job.callU = (u32)units; }
 }
 
 static void workerMain(void *arg)
@@ -71,8 +94,19 @@ static void workerMain(void *arg)
         __sync_synchronize();               
         int mode = w->mode;
         if (mode < 0) break;
+        // If cancelled, leave data alone
+        if (mode == 1) {
+            int expect = 1;
+            if (!__atomic_compare_exchange_n(&w->pfState, &expect, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                w->mode = 0;
+                __sync_synchronize();
+                LightEvent_Signal(&w->done);
+                setFree(w);
+                continue;
+            }
+        }
         u64 t0 = svcGetSystemTick();
-        if (mode == 1) runChunks(slot);
+        if (mode == 1) runChunks(slot, slowCore(w->core));
         else if (mode == 2 && w->task) w->task(w->taskArg);
         __atomic_fetch_add(&w->busyTicks, (u32)(svcGetSystemTick() - t0), __ATOMIC_RELAXED);
         if (mode == 2) __atomic_store_n(&w->doneSeq, w->taskSeq, __ATOMIC_RELEASE);
@@ -153,6 +187,10 @@ static void dispatch(Worker *w, int mode)
 static __thread u32 allowMask = 0xFFFFFFFFu;
 void workersAllow(u32 coreMask) { allowMask = coreMask; }
 
+// Time caller waited on helpers
+static __thread u32 waitAcc;
+u32 workersTakeWaitTicks(void) { u32 t = waitAcc; waitAcc = 0; return t; }
+
 void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
 {
     if (n <= 0) return;
@@ -175,20 +213,39 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg)
     }
 
     // 8 Chunks per thread as a minimum to reduce stalls
+    // even slower cores take minChunk instead
+    int fast = 1;
+    for (int i = 0; i < nh; i++) if (!slowCore(help[i]->core)) fast++;
     int chunk = n / ((nh + 1) * 8);
     if (chunk < minChunk) chunk = minChunk;
-    job.fn = fn; job.arg = arg; job.n = n; job.chunk = chunk; job.next = 0;
+    job.fn = fn; job.arg = arg; job.n = n; job.chunk = chunk; job.minChunk = minChunk; job.fast = fast; job.next = 0;
+    job.slowT = job.slowU = 0; job.callT = job.callU = 0;
 
     // Helpers on other cores
     int me = svcGetProcessorID();
+    for (int i = 0; i < nh; i++) help[i]->pfState = 1;
     for (int i = 0; i < nh; i++) if (help[i]->core != me) dispatch(help[i], 1);
     for (int i = 0; i < nh; i++) if (help[i]->core == me) dispatch(help[i], 1);
     // Get the main thread to also help out, then free for the next call
-    runChunks(0);                                   
+    runChunks(0, false);
+    u64 tw = svcGetSystemTick();
     for (int i = 0; i < nh; i++) {
+        // Not ready, free once it is
+        int expect = 1;
+        if (__atomic_compare_exchange_n(&help[i]->pfState, &expect, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
         LightEvent_Wait(&help[i]->done);
         setFree(help[i]);                    
     }
+    waitAcc += (u32)(svcGetSystemTick() - tw);
+    // Track core speed, schedule accordingly
+    u32 sT = job.slowT, sU = job.slowU, r = slowRatio;
+    if (sU && job.callU && job.callT) {
+        u64 m = (u64)sT * job.callU * 256 / ((u64)sU * job.callT);
+        if (m < 256) m = 256;
+        if (m > 16 * 256) m = 16 * 256;
+        r = (u32)((r * 3 + m) / 4);
+    } else if (fast < nh + 1 && r > 256) r -= r / 16;
+    __atomic_store_n(&slowRatio, r, __ATOMIC_RELAXED);
     // Sync helper writes
     __sync_synchronize();     
     __atomic_store_n(&jobLock, 0, __ATOMIC_RELEASE);                    

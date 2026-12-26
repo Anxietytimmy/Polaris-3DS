@@ -42,6 +42,16 @@ static PostOpts gifPost;
 static u32 gifBytes, gifMs;
 // Save stats
 static u32 gifTOpen, gifTFrames, gifTQuant, gifTEncode, gifTWrite, gifTClose;
+// Track gif thread time
+static volatile u32 gifBusyTicks, gifWaitTicks;
+static inline void busyAdd(u64 t)
+{
+    u32 w = workersTakeWaitTicks();
+    __atomic_fetch_add(&gifWaitTicks, w, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gifBusyTicks, (u32)(t > w ? t - w : 0), __ATOMIC_RELAXED);
+}
+u32 gifTakeBusyTicks(void) { return __atomic_exchange_n(&gifBusyTicks, 0u, __ATOMIC_RELAXED); }
+u32 gifTakeWaitTicks(void) { return __atomic_exchange_n(&gifWaitTicks, 0u, __ATOMIC_RELAXED); }
 static char gifName[24];
 // But why tho
 static char gifWhy[48];
@@ -496,10 +506,46 @@ typedef struct {
     int stride, sx0;
     const HfrRows *rows;  
     u8 **band;
+    // Shown in 565, saves BW
+    bool s565;   
 } QuantJob;
 
 
 // Pixels as one word load, try to keep as many things in cache as possible
+// 565 used to display, saves bandwidth
+static void quantRow565(const QuantJob *j, int y, const u16 *__restrict sr, const u8 *__restrict p, const u8 *const t5s[4], const u8 *lut, u32 keep)
+{
+    const int w = j->w;
+    u16 *__restrict s = (u16 *)j->shown + (size_t)y * w;
+    u8 *__restrict q = j->idx + (size_t)y * w;
+    int rx0 = w, rx1 = -1;
+    for (int x = 0; x < w; x++, p += 3) {
+        u32 pw, c;
+        if (sr) { c = sr[x]; pw = E5[c >> 11] | (u32)E6[(c >> 5) & 63] << 8 | (u32)E5[c & 31] << 16; }
+        else {
+            // RGB from frame 0
+            pw = p[0] | (u32)p[1] << 8 | (u32)p[2] << 16;
+            c = (u32)(p[0] >> 3) << 11 | (u32)(p[1] >> 2) << 5 | (p[2] >> 3);
+        }
+        if (!j->first) {
+            u32 o = s[x];
+            u32 sw = E5[o >> 11] | (u32)E6[(o >> 5) & 63] << 8 | (u32)E5[o & 31] << 16;
+            u32 d = uqsub8(pw, sw) | uqsub8(sw, pw);
+            if (!(uqsub8(d, keep) & 0xFFFFFFu)) { q[x] = GIF_TRANSP; continue; }
+        }
+        u32 r = pw & 255, g = (pw >> 8) & 255, b = (pw >> 16) & 255;
+        s[x] = (u16)c;
+        const u8 *t5 = t5s[x & 3];
+        int key = (t5[r] << 10) | (t5[g] << 5) | t5[b];
+        u8 v = lut[key];
+        q[x] = v != 0xFF ? v : nearestSlow(key);
+        if (rx0 > x) rx0 = x;
+        rx1 = x;
+    }
+    j->rowX[2 * y] = rx0;
+    j->rowX[2 * y + 1] = rx1;
+}
+
 static void quantRows(int y0, int y1, int slot, void *arg)
 {
     const QuantJob *j = (const QuantJob *)arg;
@@ -523,6 +569,7 @@ static void quantRows(int y0, int y1, int slot, void *arg)
             p = band + (size_t)(y - bandY) * w * 3;
         }
         const u16 *__restrict sr = j->src ? j->src + (size_t)y * j->stride + j->sx0 : NULL;
+        if (j->s565) { quantRow565(j, y, sr, p, t5s, lut, keep); continue; }
         u8 *__restrict s = j->shown + (size_t)y * w * 3;
         u8 *__restrict q = j->idx + (size_t)y * w;
         int rx0 = w, rx1 = -1;
@@ -556,9 +603,9 @@ static void quantRows(int y0, int y1, int slot, void *arg)
 typedef struct { int x0, y0, x1, y1; } Rect4;
 
 // Color from RGB or 565 cam direct data
-static Rect4 quantFrame(const FrameSrc *fs, u8 *shown, u8 *idx, int *rowX, int w, int h, bool first)
+static Rect4 quantFrame(const FrameSrc *fs, u8 *shown, bool s565, u8 *idx, int *rowX, int w, int h, bool first)
 {
-    QuantJob j = { fs->rgb, shown, idx, w, rowX, first, { 0 }, fs->src, fs->stride, fs->x0, fs->rows, NULL };
+    QuantJob j = { fs->rgb, shown, idx, w, rowX, first, { 0 }, fs->src, fs->stride, fs->x0, fs->rows, NULL, s565 };
     // 1 band per worker slot
     static u8 bandMem[WORKERS_SLOTS][((MAX_CAM_W * 3 * QUANT_BAND + 4) + 31) & ~31] __attribute__((aligned(32)));
     u8 *bands[WORKERS_SLOTS];
@@ -621,6 +668,18 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
     return rgb;
 }
 
+// Source frame for tonemapping GIF, not used in HFR
+static const u16 *directSrc(int part, int i)
+{
+    if (gifHalf || postActive(&gifPost)) return NULL;
+    const RecSetup *su = recSetup();
+    const u16 *L = recLeft(i), *R = recRight(i);
+    int m = su->mode;
+    if (m == MODE_HFR || !L || ((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) return NULL;
+    bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
+    return two && part ? R : L;
+}
+
 // Source frame, avoid building it
 static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char **suffix)
 {
@@ -641,9 +700,9 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
             if (!fs->rows) gifFail("no RAM for frame", i);
             return fs->rows != NULL;
         }
-        if (m != MODE_HFR && L && !((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) {
+        if (directSrc(part, i)) {
             bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
-            fs->src = two && part ? R : L; fs->stride = su->w; fs->x0 = 0;
+            fs->src = directSrc(part, i); fs->stride = su->w; fs->x0 = 0;
             *w = su->w; *h = su->h;
             *suffix = two ? (part ? (m == MODE_FB ? "_F" : "_R") : (m == MODE_FB ? "_B" : "_L")) : "";
             return true;
@@ -683,6 +742,7 @@ typedef struct {
     int w, h;
     char path[64], tmp[72];
     bool open;
+    bool s565;   
 } GifFile;
 
 static s32 gifMainPrio = 0x30;
@@ -724,7 +784,19 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
     if (part == 0) snprintf(gifName, sizeof gifName, "POL_%04d%s.gif", gifNum, suffix);
     else snprintf(gifName, sizeof gifName, "POL_%04d_%c/%s.gif", gifNum, gifName[9], suffix + 1);   // POL_0001_B/F.gif
     thumbsAddRGB(g->path + sizeof(PHOTO_DIR "/") - 1, rgb0, w, h);
-    g->shown = malloc((size_t)w * h * 3 + 4);
+    // Grab directly from camera data, F0 stretched 565 into RGB
+    const u16 *src0 = directSrc(part, 0);
+    const RecSetup *su = recSetup();
+    g->s565 = src0 && w == su->w && h == su->h;
+    for (int y = 0; g->s565 && y < h; y++) {
+        const u16 *sr = src0 + (size_t)y * su->w;
+        const u8 *p = rgb0 + (size_t)y * w * 3;
+        for (int x = 0; x < w; x++, p += 3) {
+            u32 c = sr[x];
+            if (p[0] != E5[c >> 11] || p[1] != E6[(c >> 5) & 63] || p[2] != E5[c & 31]) { g->s565 = false; break; }
+        }
+    }
+    g->shown = malloc((size_t)w * h * (g->s565 ? 2 : 3) + 4);
     g->idx = malloc((size_t)w * h);
     g->bits = malloc(lzwCap(w * h) + LZW_STRIPS * 16);
     g->rowX = malloc((size_t)h * 2 * sizeof(int));
@@ -762,13 +834,17 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
 static void gifPut(GifFile *g, int i, const FrameSrc *fs, int delay)
 {
     P = g->pal;
-    u64 t0 = svcGetSystemTick();
-    Rect4 r = quantFrame(fs, g->shown, g->idx, g->rowX, g->w, g->h, i == 0);
+    u64 t0 = svcGetSystemTick(), tq = t0;
+    Rect4 r = quantFrame(fs, g->shown, g->s565, g->idx, g->rowX, g->w, g->h, i == 0);
     gifTQuant += msSince(t0);
     t0 = svcGetSystemTick();
     u32 stall = encStallMs;
     emitFrame(&g->o, g->idx, g->w, r, delay, g->bits);
-    gifTEncode += msSince(t0) - (encStallMs - stall);
+    u32 st = encStallMs - stall;
+    gifTEncode += msSince(t0) - st;
+    // Time on the SD queue isn't work
+    u64 busy = svcGetSystemTick() - tq, wait = (u64)st * (SYSCLOCK_ARM11 / 1000);
+    busyAdd(busy > wait ? busy - wait : 0);
 }
 
 static bool gifClose(GifFile *g, bool good)
@@ -817,6 +893,7 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
             t0 = svcGetSystemTick();
             bool got = frameSrc(part, i, &fs, &fw, &fh, &suffix);
             gifTFrames += msSince(t0);
+            busyAdd(svcGetSystemTick() - t0);
             if (!got) { good = false; break; }
         }
         gifPut(&g, i, &fs, delays[i]);
@@ -991,6 +1068,12 @@ static void liveWorker(void *arg)
     u64 lastErr = 0;   
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
+    // On O3DS, we share C1 with the OS, so its handled differently.
+    // After one second, it joins and behaves similarly to N3DS
+    // Despite this, O3DS is too slow to handle 640x480 at 30fps and sustain it, but it gives us about 20 more frames
+    const u64 SEC = SYSCLOCK_ARM11;
+    u64 c1After = svcGetSystemTick() + SEC, c1Cool = 2 * SEC, c1Clean = 0;
+    bool c1Was = false;
     while (ok && liveReady(i, look, &done)) {
         u64 workStart = svcGetSystemTick();
         // Waiting = rest
@@ -1007,7 +1090,14 @@ static void liveWorker(void *arg)
         // You'd think more cores would be faster but we actually can't save at 60fps because the required bandwidth tanks writes
         // Technically dooable but later(tm)
         bool calmCams = n3ds && liveDuty >= 100 && workStart - lastErr > 2ull * SYSCLOCK_ARM11;
-        workersAllow(recActive() && !calmCams ? (1u << 0) | (1u << 2) : ~0u);
+        bool c1 = false;
+        if (n3ds) workersAllow(recActive() && !calmCams ? (1u << 0) | (1u << 2) : ~0u);
+        else {
+            c1 = recActive() && liveDuty >= 100 && workStart >= c1After;
+            if (c1 && !c1Was) c1Clean = workStart;
+            c1Was = c1;
+            workersAllow(recActive() && !c1 ? 1u << 0 : ~0u);
+        }
         int n = recCount();
         u32 avg = n > 1 ? recTimeUs(n - 1) / (u32)(n - 1) : 100000;
         u32 endUs = i + 1 < n ? recTimeUs(i + 1) : recTimeUs(n - 1) + avg;
@@ -1030,6 +1120,7 @@ static void liveWorker(void *arg)
                 u64 tf = svcGetSystemTick();
                 bool got = liveSrc(part, i, &fs, &fw, &fh, &suffix);
                 gifTFrames += msSince(tf);
+                busyAdd(svcGetSystemTick() - tf);
                 if (!got) { ok = false; break; }
             }
             gifPut(&gf[part], i, &fs, dl);
@@ -1045,14 +1136,24 @@ static void liveWorker(void *arg)
         u32 errs = tr - seenTrouble;
         seenTrouble = tr;
         workT += now - workStart;
-        workE += errs;
         if (errs) lastErr = now;
+        // O3DS: blame C1 first
+        bool c1Blamed = c1 && errs;
+        if (c1Blamed) {
+            c1After = now + c1Cool;
+            if (c1Cool < 16 * SEC) c1Cool *= 2;
+            c1Was = false;
+        } else if (c1 && now - c1Clean > 8 * SEC) {
+            if (c1Cool > 2 * SEC) c1Cool /= 2;
+            c1Clean = now;
+        }
+        if (!c1Blamed) workE += errs;
         if (workT + restT > 8ull * SYSCLOCK_ARM11) { workT /= 2; restT /= 2; workE /= 2; restE /= 2; }
         // Reduce load when errors are constant 
         bool ours = workE >= 2;
         if (ours && restT > (u64)SYSCLOCK_ARM11)
             ours = (u64)workE * restT > 2 * (u64)(restE ? restE : 1) * workT;
-        if (errs && ours) {
+        if (errs && ours && !c1Blamed) {
             liveDuty = liveDuty > 20 ? liveDuty / 2 : 10;
             calmSince = now;
         } else if (now - calmSince > (u64)SYSCLOCK_ARM11 && liveDuty < 100) {

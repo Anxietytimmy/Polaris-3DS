@@ -323,6 +323,19 @@ static void hfrService(const Settings *s, int skip)
 //The Word that describes this is redacted
 
 static char alignMsg[48] = "";
+// Track what wrote in status last, remove once they no longer apply to the current context
+enum { MSG_OTHER, MSG_HFR, MSG_LIVE };
+static int msgOwner = MSG_OTHER;
+static char msgOwned[sizeof alignMsg];
+static void claimMsg(int owner) { msgOwner = owner; memcpy(msgOwned, alignMsg, sizeof alignMsg); }
+static void dropStaleMsg(const Settings *s, bool liveOn)
+{
+    if (msgOwner != MSG_OTHER && strcmp(alignMsg, msgOwned)) msgOwner = MSG_OTHER;
+    if ((msgOwner == MSG_HFR && s->mode != MODE_HFR) || (msgOwner == MSG_LIVE && !liveOn)) {
+        alignMsg[0] = '\0';
+        msgOwner = MSG_OTHER;
+    }
+}
 
 static void computeLayout(const Settings *s)
 {
@@ -529,6 +542,8 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 
 // Info tab
 static char statsText[400] = "Stats appear after a second\n";
+// GIF thread load
+static char gifLoadText[48] = "";
 
 static void refreshInfo(const Settings *s)
 {
@@ -549,6 +564,7 @@ static void refreshInfo(const Settings *s)
         const char *timing = photoTimingText();
         char gifT[96];
         gifTimingText(gifT, sizeof gifT);
+        ADD("%s", gifLoadText);
         if (timing[0] || gifT[0]) ADD("%s%s", timing, gifT);
         else ADD("Timings displayed after saving\n");
         if (recCount() || recActive()) {
@@ -687,6 +703,12 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
     unsigned long vramFree = (unsigned long)vramSpaceFree(); 
     struct mallinfo mi = mallinfo();
  
+    // Gif thread on C0, w = time waiting on other cores
+    double gifPct = elapsedTicks ? 100.0 * gifTakeBusyTicks() / (double)elapsedTicks : 0.0;
+    double waitPct = elapsedTicks ? 100.0 * gifTakeWaitTicks() / (double)elapsedTicks : 0.0;
+    if (gifBusy()) snprintf(gifLoadText, sizeof gifLoadText, "GIF thread on c0 %3.0f%%  w %2.0f%%\n",
+                            gifPct > 100.0 ? 100.0 : gifPct, waitPct > 99.0 ? 99.0 : waitPct);
+    else gifLoadText[0] = '\0';
     snprintf(statsText, sizeof statsText,
              "Display %2d fps   CPU/frame %5.2f ms\n"
              "CPU c0 %3.0f%%%s\n"
@@ -701,7 +723,7 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
 
 }
 
-// Last exits, avoids uncesesarry calls
+// Last exits, avoids uncessarry calls
 static void exitBase(void)
 {
     workersExit();
@@ -827,7 +849,7 @@ int main(void)
         if (gifLiveFinished()) {
             if (recActive()) recStop(gifLastFailed() ? "GIF failed" : "stopped");
             recClear();
-            char g[sizeof alignMsg - 1];   
+            char g[sizeof alignMsg - 1]; 
             gifStatusText(g, sizeof g);
             snprintf(alignMsg, sizeof alignMsg, " %s", g);
             if (gallery) galleryRescan(gifLastNumber());
@@ -1019,6 +1041,7 @@ int main(void)
                 if (s.mode == MODE_HFR) {
                     applyImageSettings(&s);
                     snprintf(alignMsg, sizeof alignMsg, " HFR: setting up cameras...");
+                    claimMsg(MSG_HFR);
                 }
             } else if ((kDown & KEY_R) || ua.kind == UI_PHOTO) {
                 photoPending = true;
@@ -1144,7 +1167,7 @@ int main(void)
             hfrPend[p] = ++hfrSeq;
             fresh[0] = fresh[1] = false;
             // Leave recording messages alone
-            if (hfrFrame(p, wake) && !recActive() && !recPending) hfrStatusText(alignMsg, sizeof alignMsg);
+            if (hfrFrame(p, wake) && !recActive() && !recPending) { hfrStatusText(alignMsg, sizeof alignMsg); claimMsg(MSG_HFR); }
 
         } else {
 
@@ -1168,7 +1191,11 @@ int main(void)
             int l = firstPort(&s);
             const u16 *L = liveOn ? ready[l] : NULL;
             const u16 *R = liveOn ? ready[l ^ 1] : NULL;
+            char before[sizeof alignMsg];
+            memcpy(before, alignMsg, sizeof alignMsg);
             if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
+            if (strcmp(before, alignMsg)) claimMsg(MSG_LIVE);
+            dropStaleMsg(&s, liveOn);
         }
         STEP("live update done", 0, 0);
 
@@ -1351,6 +1378,7 @@ int main(void)
         idleTicks += f1 - f0;
         workTicks += t1 - f1;
         gpuMsTotal += C3D_GetDrawingTime();
+
 
         //Fps counter
         frames++;

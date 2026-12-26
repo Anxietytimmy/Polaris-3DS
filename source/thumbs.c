@@ -13,6 +13,7 @@
 #include "framerec.h"
 #include "gifsave.h"
 #include "thumbs.h"
+#include "px565.h"
 #include "stb_image.h" 
 
 // index.bin is a list of names and slots
@@ -61,7 +62,6 @@ static int cellState[THUMB_PAGE];
 static int pageN;
 
 static bool isStereoName(const char *n) { return strstr(n, "_3D") || strstr(n, "_3d"); }
-
 
 // Shrinking 
 
@@ -163,6 +163,38 @@ static void fromRGB(const char *name, const u8 *rgb, int w, int h, u16 *out)
 {
     int sw= isStereoName(name) && w >= 2 ? w / 2 : w;
     shrink888(rgb, w, sw, h, out);
+}
+
+// HFR thumbnails, crop cam1 
+static void thumbHfr(const RecSetup *su, const u16 *L, const u16 *R, u16 *out)
+{
+    int w = su->w, h = su->h, x0 = su->outX0, ew = su->outW - su->outX0;
+    if (ew <= 0 || x0 < 0 || su->outW > w) { shrink565(L ? L : R, w, w, h, out); return; }
+    if (L) { shrink565(L + x0, w, ew, h, out); return; }
+    int ow, oh;
+    fitSize(ew, h, &ow, &oh);
+    int k = 4;
+    while (k > 1 && (ow * k > ew || oh * k > h)) k--;
+    int sw = ow * k, sh = oh * k;
+    u8 *pic = malloc((size_t)sw * sh * 3);
+    if (!pic) { shrink565(R, w, w, h, out); return; }
+    InvXf x;
+    invXf(&su->xf, &x);
+    double fx = (double)ew / sw, fy = (double)h / sh;
+    s64 du = toFix(x.ia * fx), dv = toFix(x.ic * fx);
+    u8 *o = pic;
+    for (int y = 0; y < sh; y++) {
+        // Centre of sub pixels, -> cam 2
+        double dx = x0 + 0.5 * fx - 0.5 - x.tx, dy = (y + 0.5) * fy - 0.5 - x.ty;
+        s64 u = toFix(x.ia * dx + x.ib * dy), v = toFix(x.ic * dx + x.id * dy);
+        for (int i = 0; i < sw; i++, o += 3, u += du, v += dv) {
+            u32 c[3];
+            if (sample565(R, w, h, u, v, c)) { o[0] = ROUND14(c[0]); o[1] = ROUND14(c[1]); o[2] = ROUND14(c[2]); }
+            else o[0] = o[1] = o[2] = 0;
+        }
+    }
+    shrink888(pic, sw, sw, sh, out);
+    free(pic);
 }
 
 // SD cache
@@ -277,12 +309,13 @@ static bool makeThumb(const char *key, u16 *out)
          bool hfr = su->mode == MODE_HFR;
         // Warp frames
         if (hfr && recCam(i)) { R = L; L = NULL; }
+        if (hfr) { thumbHfr(su, L, R, out); return true; }
         // Share the same layout as the gallery for modes which use 2 cameras
         // Every feeling that I get
-        if (hfr || (R && su->mode != MODE_3D)) {
+        if (R && su->mode != MODE_3D) {
             int pw, ph;
             const char *suffix;
-            int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+            int mode = su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
             u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
             if (pic) {
                 shrink888(pic, pw, pw, ph, out);
