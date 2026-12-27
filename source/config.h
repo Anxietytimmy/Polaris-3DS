@@ -6,10 +6,9 @@
 
 #define CONFIG_PATH "sdmc:/Polaris/settings.ini"
 
-// Loads the file into s if it exists and was saved with remember on. Values out of range are ignored
-// (the default stays). canWide: 800px allowed on this model
+// Loads the file into s if it exists 
 bool configLoad(Settings *s, bool canWide);
-// On exit: writes the file when s->remember is on, removes it when off
+// Write on exit
 void configSave(const Settings *s);
 
 #endif

@@ -43,15 +43,23 @@ void recFlushCopies(void)
 }
 
 // Realtime GIF saving allocation, fixed a little skill issue known as what do you mean more cores need more memory
-static u8 *arena;
+// Chunks, because I have a skill issue known as memory mangement
+#define REC_ARENA_CHUNKS 8
+static u8 *chunk[REC_ARENA_CHUNKS];
+static size_t chunkBytes[REC_ARENA_CHUNKS];
+static int nChunks;
 static size_t slotBytes;
 static int nSlots, nFree;
-static u16 *slotStack;
+static u16 **slotStack;   // free slots
+// Memory stats on saving
+static size_t heapAtStartShown;
+static int framesLinear, framesHeap;
 
 static void arenaFree(void)
 {
-    free(arena); free(slotStack);
-    arena = NULL; slotStack = NULL;
+    for (int c = 0; c < nChunks; c++) free(chunk[c]);
+    free(slotStack);
+    nChunks = 0; slotStack = NULL;
     nSlots = nFree = 0;
 }
 
@@ -72,23 +80,55 @@ static size_t heapAtStart;
 
 // Margin for late frames/heap
 #define REC_ARENA_MARGIN (1u * 1024 * 1024)
+// Heap left over when writing
+#define REC_ARENA_GROW_KEEP (4u * 1024 * 1024)
+
+// Keeps going until slot's room is out, using as few chunks as we can
+static void arenaAdd(size_t room)
+{
+    if (!slotBytes) slotBytes = (frameBytes() + 31) & ~(size_t)31;
+    int want = (int)(room / slotBytes);
+    while (want > 0 && nChunks < REC_ARENA_CHUNKS && nSlots < REC_MAX_FRAMES) {
+        if (want > REC_MAX_FRAMES - nSlots) want = REC_MAX_FRAMES - nSlots;
+        int got = want;
+        u8 *c = NULL;
+        while (got > 0 && !(c = malloc((size_t)got * slotBytes))) got = got * 9 / 10;
+        if (!c) break;
+        u16 **st = realloc(slotStack, (size_t)(nSlots + got) * sizeof *st);
+        if (!st) { free(c); break; }
+        slotStack = st;
+        chunk[nChunks] = c;
+        chunkBytes[nChunks] = (size_t)got * slotBytes;
+        nChunks++;
+        // Lowest address on top of the stack
+        for (int k = got - 1; k >= 0; k--) slotStack[nFree++] = (u16 *)(c + (size_t)k * slotBytes);
+        nSlots += got;
+        want -= got;
+    }
+}
+
 static void arenaMake(void)
 {
     arenaWanted = false;
     size_t hf = heapFreeBytes();
     size_t at = heapAtStart > REC_LIVE_HEAP_KEEP ? heapAtStart - REC_LIVE_HEAP_KEEP : 0;
     size_t now = hf > REC_ARENA_MARGIN ? hf - REC_ARENA_MARGIN : 0;
-    size_t room = at < now ? at : now;
-    slotBytes = (frameBytes() + 31) & ~(size_t)31;
-    int want = (int)(room / slotBytes);
-    if (want > 65535) want = 65535;
-    while (want > 0 && !(arena = malloc((size_t)want * slotBytes))) want = want * 9 / 10;
-    if (arena && !(slotStack = malloc((size_t)want * sizeof *slotStack))) { free(arena); arena = NULL; want = 0; }
-    nSlots = nFree = arena ? want : 0;
-    for (int k = 0; k < nFree; k++) slotStack[k] = (u16)(nFree - 1 - k);
+    arenaAdd(at < now ? at : now);
 }
 
-static bool inArena(const u16 *f) { return arena && (const u8 *)f >= arena && (const u8 *)f < arena + (size_t)nSlots * slotBytes; }
+// Move recording to heap
+static void arenaGrow(void)
+{
+    size_t hf = heapFreeBytes();
+    if (hf > REC_ARENA_GROW_KEEP) arenaAdd(hf - REC_ARENA_GROW_KEEP);
+}
+
+static bool inArena(const u16 *f)
+{
+    for (int c = 0; c < nChunks; c++)
+        if ((const u8 *)f >= chunk[c] && (const u8 *)f < chunk[c] + chunkBytes[c]) return true;
+    return false;
+}
 
 // Moved to writing frames directly from the camera rather than into a buffer -> recording
 // Saves bandwidth which the 3DS is horrible at.
@@ -144,7 +184,7 @@ static void freeFrame(int i)
 {
     if (!frames[i]) return;
     if (inLinear[i]) freeLinear(frames[i]);
-    else if (inArena(frames[i])) slotStack[nFree++] = (u16)(((const u8 *)frames[i] - arena) / slotBytes);
+    else if (inArena(frames[i])) slotStack[nFree++] = frames[i];
     else free(frames[i]);
     frames[i] = NULL;
 }
@@ -197,6 +237,8 @@ void recClear(void)
     reserve = NULL;
     arenaFree();
     arenaWanted = false;
+    slotBytes = 0;
+    framesLinear = framesHeap = 0;
     sparesFree();
 }
 
@@ -216,6 +258,7 @@ bool recStart(const RecSetup *setup)
     recClear();
     su = *setup;
     serial++;
+    heapAtStartShown = heapFreeBytes();
     why[0] = '\0';
     tFirst = tLast = 0;
     // Reserve ram before writes
@@ -225,7 +268,7 @@ bool recStart(const RecSetup *setup)
     } else {
         // Made if linear is out, only after livegif has buffers ready
         arenaWanted = true;
-        heapAtStart = heapFreeBytes();
+        heapAtStart = heapAtStartShown;
     }
     active = true;
     return true;
@@ -252,6 +295,7 @@ bool recActive(void) { return active; }
 static void storeFrame(u16 *f, bool lin, int cam, u64 tick)
 {
     int i = count;
+    if (lin) framesLinear++; else framesHeap++;
     inLinear[i] = lin;
     cams[i] = (u8)cam;
     frames[i] = f;
@@ -313,7 +357,8 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
         lin = f != NULL;
     }
     if (!f && su.live && arenaWanted) arenaMake();
-    if (!f && su.live && nFree) f = (u16 *)(arena + (size_t)slotStack[--nFree] * slotBytes);
+    if (!f && su.live && !nFree && !arenaWanted) arenaGrow();
+    if (!f && su.live && nFree) f = slotStack[--nFree];
     else if (!f && !su.live) f = malloc(bytes);
     if (!f) {
         char r[40];
@@ -454,6 +499,14 @@ u32 recTimeUs(int i)
     return sn ? sn[i] : tus[i];
 }
 u32 recArrivalUs(int i) { return (i >= 0 && i < count) ? tus[i] : 0; }
+
+// List which memory pools data went into
+void recMemText(char *out, size_t n)
+{
+    if (!count && !active) { if (n) out[0] = '\0'; return; }
+    snprintf(out, n, "Rec memory: %d linear, %d heap (%d chunks)\nHeap free at start %lu KB\n",
+             framesLinear, framesHeap, nChunks, (unsigned long)(heapAtStartShown >> 10));
+}
 
 void recStatusText(char *out, size_t n)
 {

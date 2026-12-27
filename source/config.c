@@ -1,7 +1,4 @@
 // Remembered settings
-// One line per setting, key=value, written in the order of the table below. Unknown keys and bad
-// values are skipped, so an old or hand edited file never breaks anything: those settings keep
-// their defaults.
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +71,7 @@ static void setField(Settings *s, const Field *f, int v)
     }
 }
 
-// Whole decimal number, optional sign, nothing else after it but spaces
+// Whole decimal number
 static bool parseInt(const char *t, int *out)
 {
     char *end;
@@ -121,7 +118,7 @@ bool configLoad(Settings *s, bool canWide)
     }
     fclose(f);
     if (!remember) return false;
-    // Fine X only moves in steps of 2, 800px needs a model that has it
+    // Handle  2DS
     t.fineX &= ~1;
     if (!canWide) t.wide = false;
     t.remember = true;
@@ -132,12 +129,10 @@ bool configLoad(Settings *s, bool canWide)
 void configSave(const Settings *s)
 {
     if (!s->remember) {
-        // Off: forget whatever was saved, next boot starts from the defaults
         remove(CONFIG_PATH);
         return;
     }
     mkdir(PHOTO_DIR, 0777);
-    // Written next to it first so a cut-off write can't leave half a file
     const char *tmp = CONFIG_PATH ".tmp";
     FILE *f = fopen(tmp, "w");
     if (!f) return;

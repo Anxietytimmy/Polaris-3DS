@@ -565,6 +565,9 @@ static void refreshInfo(const Settings *s)
         char gifT[96];
         gifTimingText(gifT, sizeof gifT);
         ADD("%s", gifLoadText);
+        char recMem[96];
+        recMemText(recMem, sizeof recMem);
+        ADD("%s", recMem);
         if (timing[0] || gifT[0]) ADD("%s%s", timing, gifT);
         else ADD("Timings displayed after saving\n");
         if (recCount() || recActive()) {

@@ -50,6 +50,8 @@ u32 recArrivalUs(int i);
 // Cam CLK over frames 0 .. n-1 
 bool recSnapPreview(int n, u32 *out);
 void recStatusText(char *out, size_t n);
+// Frames in linear/heap/free heap
+void recMemText(char *out, size_t n);
 void recClear(void);
 void recFlushCopies(void);
 
