@@ -264,7 +264,7 @@ int workersStart(int core, void (*fn)(void *), void *arg)
             svcSleepThread(50 * 1000);
         }
     } else {
-        // Any core: 2 last, live align asks for it by name
+        // Split live align on cores
         static const int pref[3] = { 3, 1, 2 };
         for (int k = 0; k < 3 && !w; k++) {
             Worker *c = findCore(pref[k]);
