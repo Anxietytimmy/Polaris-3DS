@@ -5,7 +5,7 @@
 #include <3ds.h>
 #include "settings.h"
 
-enum { TAB_CAMERA, TAB_IMAGE, TAB_PHOTO, TAB_POST, TAB_DUAL, TAB_INFO, NUM_TABS };
+enum { TAB_CAMERA, TAB_PHOTO, TAB_POST, TAB_INFO, NUM_TABS };
 enum { GTAB_PHOTOS, GTAB_RAM, GTAB_INFO, NUM_GTABS };
 enum { INFO_STATS, INFO_SAVING, INFO_CAL, INFO_HFR, NUM_INFO };
 
@@ -25,6 +25,8 @@ typedef enum {
     UI_GAL_PICK,   
     UI_GAL_SAVE,
     UI_PROMPT,
+    // Handle submenu
+    UI_MENU_BACK,
 } UiKind;
 
 typedef struct { UiKind kind; int item, dir; } UiAction;
@@ -44,7 +46,6 @@ int  uiInfoPage(void);
 // Select     
 void uiToggleCalibration(void);
 
-
 void uiSetInfo(const char *text);  
 void uiSetGallery(const char *text); 
 void uiSetGalleryStatus(const char *line);
@@ -59,7 +60,6 @@ int  uiPromptId(void);
 
 void uiInvalidate(void);            // redraw on the next frame
 bool uiNeedsDraw(void);
-
 
 void uiDrawCamera(const Settings *s);
 void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages);

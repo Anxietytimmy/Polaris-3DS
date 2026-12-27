@@ -264,8 +264,12 @@ int workersStart(int core, void (*fn)(void *), void *arg)
             svcSleepThread(50 * 1000);
         }
     } else {
-        for (int i = 0; i < numWorkers && !w; i++)
-            if (tryClaim(&workers[i])) w = &workers[i];
+        // Any core: 2 last, live align asks for it by name
+        static const int pref[3] = { 3, 1, 2 };
+        for (int k = 0; k < 3 && !w; k++) {
+            Worker *c = findCore(pref[k]);
+            if (c && tryClaim(c)) w = c;
+        }
     }
     if (!w) return -1;
     w->task = fn;

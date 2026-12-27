@@ -150,10 +150,26 @@ static void restoreState(void)
     C3D_ProcTexBind(1, NULL);
 }
 
-
 // VRAM camera buffer, halves required data
 static u16 *camStaging = NULL;
 #define CAM_STAGING_BYTES ((u32)TEX_W * MAX_CAM_H * 2)
+
+// Allocate an extra MB only if we run out of VRAM. If not then that memory block just gets used for gallery
+static u16 *stagingGet(void)
+{
+    if (!staging) {
+        staging = linearAlloc(TEX_W * TEX_H * 2);
+        if (!staging) return NULL;
+        memset(staging, 0, TEX_W * TEX_H * 2);
+        GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
+    }
+    return staging;
+}
+
+void renderGalleryDone(void)
+{
+    if (camStaging && staging) { linearFree(staging); staging = NULL; }
+}
 
 void renderInit(bool wide, bool allowWide, bool allow3D)
 {
@@ -171,20 +187,8 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     // Give shader projection values
     uLocProjection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
 
-    // Get and set attributes (position texcoord color)
-    C3D_AttrInfo *ai = C3D_GetAttrInfo();
-    AttrInfo_Init(ai);
-    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
-    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
-    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 4);
-    AttrInfo_AddLoader(ai, 3, GPU_FLOAT, 2);   // texcoord for texture unit 1
-
-    // Disable depth/culling
-    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-    C3D_CullFace(GPU_CULL_NONE);
-    // Alpha blend dual mode textures
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-
+    // Restore states
+    restoreState();
 
     // Create and configure textures
     for(int e = 0; e < 2; e++)
@@ -194,10 +198,6 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
         C3D_TexSetWrap(&tex[e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     }
 
-    staging = linearAlloc(TEX_W * TEX_H * 2);
-    memset(staging, 0, TEX_W * TEX_H * 2);
-    GSPGPU_FlushDataCache(staging, TEX_W * TEX_H * 2);
- 
     createTarget(wide && canWide);
 
     // Bottom screen 2D
@@ -220,6 +220,8 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
         if (camStaging)
             C3D_SyncMemoryFill((u32 *)camStaging, 0, (u32 *)((u8 *)camStaging + CAM_STAGING_BYTES), GX_FILL_TRIGGER | GX_FILL_16BIT_DEPTH, NULL, 0, NULL, 0);
     }
+    // If we run out of VRAM, use 1MB of linear
+    if (!camStaging) stagingGet();
 }
 
 
@@ -231,7 +233,7 @@ void renderExit(void)
     for (int i = 0; i < NUM_FX; i++)
         if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
-    linearFree(staging);
+    if (staging) { linearFree(staging); staging = NULL; }
     if (camStaging) { vramFree(camStaging); camStaging = NULL; }
     for(int e = 0; e < 2; e++)
         C3D_TexDelete(&tex[e]);
@@ -244,24 +246,30 @@ void renderExit(void)
     C3D_Fini();
 }
 
+// Convert rows to textures if they are in use by the camera or pictures
+static void stageToTex(const u16 *stage, int h, int eye)
+{
+    int rows = (h + 7) & ~7;
+    if (rows > TEX_H) rows = TEX_H;
+    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
+    C3D_SyncDisplayTransfer((u32 *)stage, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+}
+
+// copy textures with the GPU instead of having the CPU poorly pretend it can
+static void gpuToTex(const u16 *src, int stride, int h, u16 *stage, int eye)
+{
+    u32 rowUnits = (u32)(stride * 2) / 16;
+    u32 gapUnits = (u32)((TEX_W - stride) * 2) / 16;
+    C3D_SyncTextureCopy((u32 *)src, GX_BUFFER_DIM(rowUnits, 0), (u32 *)stage, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)stride * h * 2, GX_TRANSFER_RAW_COPY(1));
+    stageToTex(stage, h, eye);
+}
 
 // Copy cam frame into texture
 // eye: 0 = left / single camera, 1 = right camera. Goes into the current texture set.
 void renderUploadFrame(const u16 *cam, int eye)
 {
-    C3D_Tex *dst = &tex[eye ? 1 : 0];
     u16 *stage = camStaging ? camStaging : staging;
-    int w = (int)view.camW, h = (int)view.camH;
-    // copy textures with the GPU instead of having the CPU poorly pretend it can
-    u32 rowUnits = (u32)(w * 2) / 16;
-    u32 gapUnits = (u32)((TEX_W - w) * 2) / 16;
-    C3D_SyncTextureCopy((u32 *)cam, GX_BUFFER_DIM(rowUnits, 0), (u32 *)stage, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)w * h * 2, GX_TRANSFER_RAW_COPY(1));
-
-    // Only convert rows which are in use by the camera
-    int rows = (h + 7) & ~7;
-    if (rows > TEX_H) rows = TEX_H;
-    u16 *out = (u16 *)dst->data + (size_t)(TEX_H - rows) * TEX_W;
-    C3D_SyncDisplayTransfer((u32 *)stage, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+    if (stage) gpuToTex(cam, (int)view.camW, (int)view.camH, stage, eye);
 }
 
 static float texV(float py) { return py / TEX_H; }
@@ -281,16 +289,19 @@ static void vtx(float x, float y, float u, float v, u32 rgb, float alpha)
 }
 
 
-// m8 its a fockin rectangle now
-static void quad(float x, float y, float w, float h, u32 rgb)
+// Rectangle with texcoords 0..(u1, v1)
+static void rect(float x, float y, float w, float h, float u1, float v1, u32 rgb, float alpha)
 {
     C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, 0, 0, rgb, 1.0f);
-    vtx(x, y + h, 0, 0, rgb, 1.0f);
-    vtx(x + w, y, 0, 0, rgb, 1.0f);
-    vtx(x + w, y + h, 0, 0, rgb, 1.0f);
+    vtx(x, y, 0.0f, 0.0f, rgb, alpha);
+    vtx(x, y + h, 0.0f, v1, rgb, alpha);
+    vtx(x + w, y, u1, 0.0f, rgb, alpha);
+    vtx(x + w, y + h, u1, v1, rgb, alpha);
     C3D_ImmDrawEnd();
 }
+
+// m8 its a fockin rectangle now
+static void quad(float x, float y, float w, float h, u32 rgb) { rect(x, y, w, h, 0.0f, 0.0f, rgb, 1.0f); }
 
 // I'm loosing my fucking mind good god
 // Draw a vertial strip of the camera image based on its location
@@ -380,13 +391,7 @@ static void useTexture(bool textured)
 static void texRect(int eye, float x, float y, float w, float h)
 {
     C3D_TexBind(0, &tex[eye]);
-    float u1 = view.camW / TEX_W, v1 = texV(view.camH);
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
-    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
-    C3D_ImmDrawEnd();
+    rect(x, y, w, h, view.camW / TEX_W, texV(view.camH), 0xFFFFFF, 1.0f);
 }
 
 // Cam indicators
@@ -493,13 +498,7 @@ static void drawBattery(float px)
     float textR = iconX - 3.0f;
     float left = textR - n * glyphW - (n - 1) * gap;
     // Background so a bright image doesn't flashbang it
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    float bx = (left - 2.0f) * px, bw = (right + 2.0f - (left - 2.0f)) * px, by = y - 2.0f, bh = 3 * CH_W + 4.0f;
-    vtx(bx, by, 0, 0, 0x000000, 0.45f);
-    vtx(bx, by + bh, 0, 0, 0x000000, 0.45f);
-    vtx(bx + bw, by, 0, 0, 0x000000, 0.45f);
-    vtx(bx + bw, by + bh, 0, 0, 0x000000, 0.45f);
-    C3D_ImmDrawEnd();
+    rect((left - 2.0f) * px, y - 2.0f, (right + 2.0f - (left - 2.0f)) * px, 3 * CH_W + 4.0f, 0.0f, 0.0f, 0x000000, 0.45f);
     for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + CH_W, px, 0xF2F2F2, DIGIT_CELL);
     // Show charge slashes
     // When using 800px, slashes are 1px wide
@@ -987,21 +986,19 @@ void renderFrame(const Settings *s)
 // Upload pictures from linear memory.
 void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye)
 {
+    u16 *staging = stagingGet();
+    if (!staging) return;
     if (h > TEX_H) h = TEX_H;
     GSPGPU_FlushDataCache(pic, (u32)stride * h * 2);
-    u32 rowUnits = (u32)(stride * 2) / 16;
-    u32 gapUnits = (u32)((TEX_W - stride) * 2) / 16;
-    C3D_SyncTextureCopy((u32 *)pic, GX_BUFFER_DIM(rowUnits, 0), (u32 *)staging, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)stride * h * 2, GX_TRANSFER_RAW_COPY(1));
-    int rows = (h + 7) & ~7;
-    if (rows > TEX_H) rows = TEX_H;
-    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+    gpuToTex(pic, stride, h, staging, eye);
 }
 
 
 // upload gallery data
 void renderUploadPicture(const u16 *pic, int w, int h, int eye)
 {
+    u16 *staging = stagingGet();
+    if (!staging) return;
     if (h > TEX_H) h = TEX_H;
     for (int y = 0; y < h; y++)
         memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
@@ -1009,8 +1006,7 @@ void renderUploadPicture(const u16 *pic, int w, int h, int eye)
     int rows = (h + 7) & ~7;
     if (rows > TEX_H) rows = TEX_H;
     GSPGPU_FlushDataCache(staging, (u32)TEX_W * rows * 2);
-    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
-    C3D_SyncDisplayTransfer((u32 *)staging, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
+    stageToTex(staging, h, eye);
 }
 
 
@@ -1034,12 +1030,7 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     liveDither = false;
     useTexture(true);
     C3D_TexBind(0, &tex[eye ? 1 : 0]);
-    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
-    vtx(x, y, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x, y + h, 0.0f, v1, 0xFFFFFF, 1.0f);
-    vtx(x + w, y, u1, 0.0f, 0xFFFFFF, 1.0f);
-    vtx(x + w, y + h, u1, v1, 0xFFFFFF, 1.0f);
-    C3D_ImmDrawEnd();
+    rect(x, y, w, h, u1, v1, 0xFFFFFF, 1.0f);
 }
 
 void renderBeginFrame(void)

@@ -113,11 +113,8 @@ static void spareStart(void)
     if (go) spareState = SPARE_FILLING;
     LightLock_Unlock(&spareLock);
     if (!go) return;
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    prio = prio + 2 > 0x3F ? 0x3F : prio + 2;
     // Ensure its detached so it doesn't hang the UI
-    if (!threadCreate(spareFillFn, NULL, 16 * 1024, prio, -2, true)) spareState = SPARE_NONE;
+    if (!threadCreate(spareFillFn, NULL, 16 * 1024, prioBelow(2), -2, true)) spareState = SPARE_NONE;
 }
 
 void photoPrepareRaw(bool on)
@@ -184,19 +181,12 @@ static void scanThreadFn(void *arg)
 
 static void waitScan(void)
 {
-    if (scanThread) {
-        threadJoin(scanThread, U64_MAX);
-        threadFree(scanThread);
-        scanThread = NULL;
-    }
+    threadEnd(&scanThread);
 }
 
 void photoInit(void)
 {
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (prio < 0x3F) prio++;
-    scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prio, -2, false);
+    scanThread = threadCreate(scanThreadFn, NULL, 16 * 1024, prioBelow(1), -2, false);
     if (!scanThread) scanPhotoNumbers();
     LightLock_Init(&spareLock);
 }
@@ -231,6 +221,16 @@ typedef struct {
     const u16 *alpha;    
 } ResampleJob;
 
+// Output (ow x h RGB) -> split load on cores
+static u8 *runRows(ResampleJob *rj, int ow, int h, int chunk, RangeFn fn)
+{
+    rj->rgb = malloc((size_t)ow * h * 3);
+    if (!rj->rgb) return NULL;
+    rowsDone = 0;
+    parallelFor(h, chunk, fn, rj);
+    return rj->rgb;
+}
+
 static void to888Rows(int y0, int y1, int slot, void *arg)
 {
     (void)slot;
@@ -243,13 +243,9 @@ static void to888Rows(int y0, int y1, int slot, void *arg)
 // convert 565 to RGB8
 static u8 *to888(const u16 *src, int w, int h)
 {
-    u8 *rgb = malloc((size_t)w * h * 3);
-    if (!rgb) return NULL;
     PhotoJob j = { .left = (u16 *)src, .h = h };
-    ResampleJob rj = { .j = &j, .rgb = rgb, .ew = w };
-    rowsDone = 0;
-    parallelFor(h, 16, to888Rows, &rj);
-    return rgb;
+    ResampleJob rj = { .j = &j, .ew = w };
+    return runRows(&rj, w, h, 16, to888Rows);
 }
 
 static void stitchRows(int y0, int y1, int slot, void *arg)
@@ -292,12 +288,10 @@ static void stitchRows(int y0, int y1, int slot, void *arg)
 static u8 *stitch(const PhotoJob *j)
 {
     int w = j->w, h = j->h, ow = j->outW;
-    u8 *rgb = malloc((size_t)ow * h * 3);
-    if (!rgb) return NULL;
     float fadeStart = (float)w - j->feather;
     float invFeather = 1.0f / j->feather;
 
-    ResampleJob rj = { .j = j, .rgb = rgb };
+    ResampleJob rj = { .j = j };
     invXf(&j->xf, &rj.xf);
     // first column at or past fadeStart
     int fadeX = (int)fadeStart;
@@ -305,13 +299,12 @@ static u8 *stitch(const PhotoJob *j)
     if (fadeX < 0) fadeX = 0;
     if (fadeX > w) fadeX = w;
     u16 *alpha = malloc((size_t)(w - fadeX + 1) * sizeof *alpha);
-    if (!alpha) { free(rgb); return NULL; }
+    if (!alpha) return NULL;
     for (int x = fadeX; x < w; x++) alpha[x - fadeX] = (u16)((x - fadeStart) * invFeather * 1024.0f + 0.5f);
     rj.fadeX = fadeX;
     rj.alpha = alpha;
 
-    rowsDone = 0;
-    parallelFor(h, 8, stitchRows, &rj);
+    u8 *rgb = runRows(&rj, ow, h, 8, stitchRows);
     free(alpha);
     return rgb;
 
@@ -344,13 +337,9 @@ static void sideBySideFBRows(int y0, int y1, int slot, void *arg)
 static u8 *sideBySideFB(const PhotoJob *j, int *outW)
 {
     int w = j->w, h = j->h, gap = fbGap(w), ow = 2 * w + gap;
-    u8 *rgb = malloc((size_t)ow * h * 3);
-    if (!rgb) return NULL;
-    ResampleJob rj = { .j = j, .rgb = rgb, .ew = ow };
-    rowsDone = 0;
-    parallelFor(h, 16, sideBySideFBRows, &rj);
+    ResampleJob rj = { .j = j, .ew = ow };
     *outW = ow;
-    return rgb;
+    return runRows(&rj, ow, h, 16, sideBySideFBRows);
 }
 
 
@@ -386,14 +375,9 @@ static u8 *sideBySide(const PhotoJob *j)
 {
     int h = j->h, ew = j->outW - j->outX0;
     if (ew <= 0) return NULL;
-    u8 *rgb = malloc((size_t)ew * 2 * h * 3);
-    if (!rgb) return NULL;
-
-    ResampleJob rj = { .j = j, .rgb = rgb, .ew = ew };
+    ResampleJob rj = { .j = j, .ew = ew };
     invXf(&j->xf, &rj.xf);
-    rowsDone = 0;
-    parallelFor(h, 8, sideBySideRows, &rj);
-    return rgb;
+    return runRows(&rj, ew * 2, h, 8, sideBySideRows);
 }
 
 // Crop Cam1 into shared area, then warp cam2 into first 
@@ -622,23 +606,39 @@ static void photoWorker(void *arg)
 void waitPhotoThread(void)
 {
     waitScan();
-    if (photoThread) {
-        threadJoin(photoThread, U64_MAX);
-        threadFree(photoThread);
-        photoThread = NULL;
-    }
+    threadEnd(&photoThread);
 }
 
 static void launchWorker(void)
 {
     // Runs on Core2 on N3DS in theory, on O3DS I'll probably move parts of the camera to Core1
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (prio < 0x3F) prio++;
     // Split on workers
-    photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prio, -2, false);
+    photoThread = threadCreate(photoWorker, NULL, 64 * 1024, prioBelow(1), -2, false);
     if (!photoThread) photoWorker(NULL);  
 
+}
+
+// Settings for saves
+static void jobSettings(const Settings *s)
+{
+    job.ram = s->saveRam == SAVE_RAM;
+    job.post = s->post;
+    job.raw = s->raw && !job.ram;
+}
+
+// Number file, then restart
+static void jobGo(int parts, int phase)
+{
+    if (job.ram) {
+        job.num = nextRamNum++;
+    } else {
+        job.num = takePhotoNumber();
+    }
+    progPart = 1; progParts = parts;
+    progPhase = phase; progPct = 0; progBytes = 0;
+    saveSeq++;
+    photoState = 1;
+    launchWorker();
 }
 
 // Give frames to worker 
@@ -667,24 +667,11 @@ static void startPhotoFrom(const Settings *s, const u16 *left, const u16 *right,
     }
     if (right) { if (camDma) GSPGPU_InvalidateDataCache(right, bytes); memcpy(job.right, right, bytes); }
 
-    job.ram = s->saveRam == SAVE_RAM;
-    job.post = s->post;
-    job.raw = s->raw && !job.ram;
+    jobSettings(s);
     job.raw12 = NULL;
     job.rawEv = 0.0f;
-    if (job.ram) {
-        job.num = nextRamNum++;
-    } else {
-        job.num = takePhotoNumber();
-    }
-
     if (s->shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_NORMAL);
-    progPart = 1; progParts = (job.mode == MODE_ALIGN || (job.mode == MODE_FB && !job.fbSide)) ? 2 : 1;
-    progPhase = PROG_PREP; progPct = 0; progBytes = 0;
-    saveSeq++;
-    photoState = 1;
-
-    launchWorker();
+    jobGo(photoComposeParts(job.mode, job.fbSide, true), PROG_PREP);
 }
 
 void startPhoto(const Settings *s, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW)
@@ -773,23 +760,11 @@ void startPhotoRGB(const Settings *s, u8 *rgb, u16 *raw12, int w, int h, float r
     job.fbSide = false;
     job.left = job.right = NULL;
     job.rgb = rgb;
-    job.ram = s->saveRam == SAVE_RAM;
-    job.post = s->post;
-    job.raw = s->raw && !job.ram;
+    jobSettings(s);
     if (!job.raw) { free(raw12); raw12 = NULL; }
     job.raw12 = raw12;
     job.rawEv = rawGain > 1.0f ? log2f(rawGain) : 0.0f;
-    if (job.ram) {
-        job.num = nextRamNum++;
-    } else {
-        job.num = takePhotoNumber();
-    }
-    progPart = 1; progParts = 1;
-    progPhase = PROG_ENCODE; progPct = 0; progBytes = 0;
-    saveSeq++;
-    photoState = 1;
-    launchWorker();
-
+    jobGo(1, PROG_ENCODE);
 }
 
 int photoTakeNumber(void) { return takePhotoNumber(); }

@@ -4,9 +4,9 @@
 
 #define HEAP_AREA_MAX (OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN)  
 
-// 12MB for app processes, + a set amount per memory mode for saving photos to memory
-// (64 = 4MB, 80 = 5MB, 124 = 6MB, 178 = 8MB)
-#define HEAP_KEEP (12u * 1024 * 1024 + RAM_MAX_BYTES)
+// 13MB for app processes (1MB more room for saving), + a set amount per memory mode for saving photos to memory
+// (64 = 2MB, 80 = 2.5MB, 124 = 3MB, 178 = 4MB)
+#define HEAP_KEEP (13u * 1024 * 1024 + RAM_MAX_BYTES)
 
 // 10MB Minimum 
 #define LINEAR_MIN (16u * 1024 * 1024)

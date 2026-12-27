@@ -45,6 +45,7 @@ static const Field FIELDS[] = {
     F("irled",       T_BOOL, irLed, 0, 1),
     F("hfralign",    T_BOOL, hfrAlign, 0, 1),
     F("livegif",     T_BOOL, liveGif, 0, 1),
+    F("recpack",     T_BOOL, recPack, 0, 1),
 };
 #undef F
 #define NUM_FIELDS (int)(sizeof FIELDS / sizeof FIELDS[0])

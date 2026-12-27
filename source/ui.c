@@ -25,9 +25,9 @@
 #define CELL_PAD_X 6
 #define CELL_PAD_Y 3
 #define STATUS_Y 190
-#define INFO_Y 62
+#define INFO_Y 80
 #define INFO_LINE_H 13
-#define INFO_ROWS 10
+#define INFO_ROWS 9
 #define INFO_COL_W 145
 
 
@@ -44,20 +44,25 @@
 #define COL_GIF C2D_Color32(0x23, 0x6B, 0xD4, 0xFF)
 
 
-// Settings per tab
-static const char *const TAB_NAMES[NUM_TABS] = { "Camera", "Image", "Photo", "Post",  "Dual/3D", "Info" };
-static const int TAB_ITEMS[NUM_TABS][MAX_ROWS] = {
-    { M_MODE, M_CAM, M_SIZE, M_RATE, M_WIDE, M_FBVIEW, M_IRLED },
-    { M_AE, M_EXP, M_WB, M_NOISE, M_GIFSIZE, M_GIFCLEAR, M_HFRALIGN },
-    { M_STACK, M_FMT, M_RAW, M_SAVERAM, M_SHUTTER, M_CLEARRAM, M_LIVEGIF },
-    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_REMEMBER },
-    { M_DIST, M_FINEX, M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1 },
-    { -1, -1, -1, -1, -1, -1, -1 },  
+// Settings tab, because some things are just clutter
+enum { SUB_SAVING = NUM_TABS, SUB_GIF, SUB_DISPLAY, SUB_DUAL, NUM_PAGES };
+#define NUM_SUBS (NUM_PAGES - NUM_TABS)
+static const char *const TAB_NAMES[NUM_PAGES] = { "Camera", "Photo", "Post", "Info", "Saving", "GIF", "Display", "Dual/3D" };
+static const int TAB_ITEMS[NUM_PAGES][MAX_ROWS] = {
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, M_DIST, M_FINEX },
+    { M_AE, M_EXP, M_WB, M_NOISE, M_STACK, M_CLEARRAM, -1 },
+    { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
+    { -1, -1, -1, -1, -1, -1, -1 },
+    { M_SAVERAM, M_FMT, M_RAW, M_SHUTTER, M_REMEMBER, -1, -1 },
+    { M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIFCLEAR, M_HFRALIGN, -1, -1 },
+    { M_WIDE, M_FBVIEW, -1, -1, -1, -1, -1 },
+    { M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1, -1, -1 },
 };
+static bool inSub(int t) { return t >= NUM_TABS; }
 
 // Row spacing
-static int rowStep(int rows) { return rows > 6 ? 24 : rows > 5 ? 25 : ROW_STEP; }
-static int rowH(int rows) { return rows > 6 ? 21 : rows > 5 ? 22 : ROW_H; }
+static int rowStep(int t, int rows) { return rows > 6 || t == TAB_INFO ? 24 : rows > 5 ? 25 : ROW_STEP; }
+static int rowH(int t, int rows) { return rows > 6 || t == TAB_INFO ? 21 : rows > 5 ? 22 : ROW_H; }
 
 
 static UiValueFn valueFn;
@@ -66,6 +71,7 @@ static C2D_TextBuf measureBuf;
 static int tab = TAB_CAMERA;
 static int focus = 0;           
 static int infoPage = 0;
+static int lastSub = SUB_SAVING;
 static int tabBeforeCal = TAB_CAMERA;
 static bool dirty = true;
 static char infoText[640], galText[320];
@@ -85,6 +91,7 @@ static const int GBTN4_X[4] = { 6, 60, 174, 266 }, GBTN4_W[4] = { 48, 108, 86, 4
 #define PROMPT_W (SCR_W - 32)
 #define PROMPT_H 128
 #define PROMPT_BTN_H 28
+#define PROMPT_BTN_Y (PROMPT_Y + PROMPT_H - PROMPT_BTN_H - 8)
 static int promptId = 0, promptN = 0, promptFocus = 0;
 static char promptMsg[160];
 static char promptOpt[3][24];
@@ -94,46 +101,54 @@ static const char *const INFO_NAMES[NUM_INFO] = { "Stats", "Saving", "Calibratio
 static int infoPages(const Settings *s) { return s->mode == MODE_HFR ? NUM_INFO : INFO_HFR; }
 
 
-// Only show DUAL settings if we are actually in DUAL, insane concept
-static bool tabVisible(const Settings *s, int t)
+// Change visible tabs depending on settings state or not
+static int visibleTabs(int *list)
 {
-    return t != TAB_DUAL || isStereo(s) || s->mode == MODE_HFR;   
-}
-
-static int visibleTabs(const Settings *s, int *list)
-{
-    int n = 0;
-    for (int t = 0; t < NUM_TABS; t++) if (tabVisible(s, t)) list[n++] = t;
+    int n = 0, t0 = inSub(tab) ? NUM_TABS : 0, t1 = inSub(tab) ? NUM_PAGES : NUM_TABS;
+    for (int t = t0; t < t1; t++) list[n++] = t;
     return n;
 }
 
+// Bar cells
+static int barCells(int nv) { return inSub(tab) ? nv + 1 : nv; }
+
 // Leave out rows which don't work on other models
-static bool rowShown(int item)
+// Only show DUAL settings if we are actually in DUAL, insane concept
+static bool rowShown(const Settings *s, int item)
 {
     if (item == M_IRLED) return irledSupported();
     if (item == M_WIDE) return renderCanWide();
+    if (item == M_DIST || item == M_FINEX) return isStereo(s) || s->mode == MODE_HFR;
     return true;
 }
 
-static int rowItem(int t, int r)
+static int rowItem(const Settings *s, int t, int r)
 {
     for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++)
-        if (rowShown(TAB_ITEMS[t][i]) && r-- == 0) return TAB_ITEMS[t][i];
+        if (rowShown(s, TAB_ITEMS[t][i]) && r-- == 0) return TAB_ITEMS[t][i];
     return -1;
 }
 
-static int rowCount(int t)
+// Show info tab and sub menus
+enum { INFO_ROW_VIEW, INFO_ROW_SETTINGS };
+static int rowCount(const Settings *s, int t)
 {
-    if (t == TAB_INFO) return 1;
+    if (t == TAB_INFO) return 2;
     int n = 0;
-    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++) if (rowShown(TAB_ITEMS[t][i])) n++;
+    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++) if (rowShown(s, TAB_ITEMS[t][i])) n++;
     return n;
+}
+
+static void openSub(bool open)
+{
+    if (open) { tab = lastSub; focus = 0; }
+    else { if (inSub(tab)) lastSub = tab; tab = TAB_INFO; focus = INFO_ROW_SETTINGS; }
+    dirty = true;
 }
 
 static void fixState(const Settings *s)
 {
-    if (!tabVisible(s, tab)) tab = TAB_CAMERA;
-    int rows = rowCount(tab);
+    int rows = rowCount(s, tab);
     if (focus >= rows) focus = rows - 1;
     if (focus < -1) focus = -1;
     if (infoPage >= infoPages(s)) infoPage = 0;
@@ -215,6 +230,7 @@ bool uiNeedsDraw(void) { return dirty; }
 
 void uiToggleCalibration(void)
 {
+    if (inSub(tab)) lastSub = tab;
     if (tab == TAB_INFO && infoPage == INFO_CAL) { tab = tabBeforeCal; infoPage = INFO_STATS; }
     else { if (tab != TAB_INFO) tabBeforeCal = tab; tab = TAB_INFO; infoPage = INFO_CAL; }
     focus = 0;
@@ -264,7 +280,6 @@ static void promptBtn(int i, int *x, int *w)
     *x = PROMPT_X + 8 + i * (*w + gap);
 }
 
-
 // Top left of thumbnail
 static void cellPos(int i, float *x, float *y)
 {
@@ -272,14 +287,15 @@ static void cellPos(int i, float *x, float *y)
     *y = GRID_Y0 + (i / THUMB_COLS) * CELL_H + CELL_PAD_Y;
 }
 
-
 UiAction uiCameraInput(const Settings *s, u32 kDown)
 {
     UiAction a = { UI_NONE, 0, 0 };
     if (!kDown) return a;
     fixState(s);
-    int vis[NUM_TABS], nv = visibleTabs(s, vis);
-    int rows = rowCount(tab);
+    int vis[NUM_PAGES], nv = visibleTabs(vis);
+    int rows = rowCount(s, tab);
+
+    if ((kDown & KEY_B) && inSub(tab)) { openSub(false); a.kind = UI_MENU_BACK; return a; }
 
     // All of this just for touch lmfao
     if (kDown & KEY_TOUCH) {
@@ -288,8 +304,9 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
         int px = tp.px, py = tp.py;
         dirty = true;
         if (py < TAB_H) {
-            int i = px * nv / SCR_W;
-            if (i >= 0 && i < nv) { tab = vis[i]; focus = 0; }
+            int cells = barCells(nv), i = px * cells / SCR_W - (cells - nv);
+            if (i < 0) openSub(false);   // Back
+            else if (i >= 0 && i < nv) { tab = vis[i]; focus = 0; }
             return a;
         }
         for (int i = 0; i < 3; i++)
@@ -298,11 +315,15 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
                 return a;
             }
         for (int r = 0; r < rows; r++) {
-            int y = ROW_Y0 + r * rowStep(rows);
-            if (!inRect(px, py, 6, y, SCR_W - 12, rowH(rows))) continue;
+            int y = ROW_Y0 + r * rowStep(tab, rows);
+            if (!inRect(px, py, 6, y, SCR_W - 12, rowH(tab, rows))) continue;
             focus = r;
-            if (tab == TAB_INFO) { infoPage = (infoPage + 1) % infoPages(s); return a; }
-            int item = rowItem(tab, r);
+            if (tab == TAB_INFO) {
+                if (r == INFO_ROW_SETTINGS) openSub(true);
+                else infoPage = (infoPage + 1) % infoPages(s);
+                return a;
+            }
+            int item = rowItem(s, tab, r);
             char val[48];
             valueFn(s, item, val, sizeof val);
             bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
@@ -323,9 +344,10 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
             for (int i = 0; i < nv; i++) if (vis[i] == tab) cur = i;
             tab = vis[wrap(cur + dir, nv)];
         } else if (tab == TAB_INFO) {
-            infoPage = wrap(infoPage + dir, infoPages(s));
+            if (focus == INFO_ROW_SETTINGS) { if (dir > 0) openSub(true); }
+            else infoPage = wrap(infoPage + dir, infoPages(s));
         } else {
-            a.kind = UI_CHANGE; a.item = rowItem(tab, focus); a.dir = dir;
+            a.kind = UI_CHANGE; a.item = rowItem(s, tab, focus); a.dir = dir;
         }
     }
     return a;
@@ -343,11 +365,10 @@ UiAction uiGalleryInput(u32 kDown)
         if (kDown & KEY_TOUCH) {
             touchPosition tp;
             hidTouchRead(&tp);
-            int by = PROMPT_Y + PROMPT_H - PROMPT_BTN_H - 8;
             for (int i = 0; i < promptN; i++) {
                 int x, w;
                 promptBtn(i, &x, &w);
-                if (inRect(tp.px, tp.py, x, by, w, PROMPT_BTN_H)) { a.kind = UI_PROMPT; a.item = i; return a; }
+                if (inRect(tp.px, tp.py, x, PROMPT_BTN_Y, w, PROMPT_BTN_H)) { a.kind = UI_PROMPT; a.item = i; return a; }
             }
         }
         return a;
@@ -459,30 +480,43 @@ void uiDrawCamera(const Settings *s)
     dirty = false;
     fixState(s);
     C2D_TextBufClear(textBuf);
-    int vis[NUM_TABS], nv = visibleTabs(s, vis);
+    int vis[NUM_PAGES], nv = visibleTabs(vis);
 
     // Tab bar
-    float tw = (float)SCR_W / nv;
+    int cells = barCells(nv), c0 = cells - nv;
+    float tw = (float)SCR_W / cells;
+    if (c0) {
+        arrow(tw * 0.5f - 18, TAB_H * 0.5f - 1, -1, COL_DIM);
+        text("Back", tw * 0.5f + 6, 5, 0.45f, COL_DIM, 1, tw - 22);
+    }
     for (int i = 0; i < nv; i++) {
         bool sel = vis[i] == tab;
-        text(TAB_NAMES[vis[i]], tw * i + tw * 0.5f, 5, 0.45f, sel ? COL_TEXT : COL_DIM, 1, tw - 4);
-        if (sel) C2D_DrawRectSolid(tw * i + 6, TAB_H - 3, 0.5f, tw - 12, 2, focus < 0 ? COL_TEXT : COL_FOCUS);
+        float x = tw * (i + c0);
+        text(TAB_NAMES[vis[i]], x + tw * 0.5f, 5, 0.45f, sel ? COL_TEXT : COL_DIM, 1, tw - 4);
+        if (sel) C2D_DrawRectSolid(x + 6, TAB_H - 3, 0.5f, tw - 12, 2, focus < 0 ? COL_TEXT : COL_FOCUS);
     }
 
     // Rows
     char val[48];
-    int rows = rowCount(tab);
-    int rh = rowH(rows);
+    int rows = rowCount(s, tab);
+    int rh = rowH(tab, rows);
     for (int r = 0; r < rows; r++) {
-        float y = ROW_Y0 + r * rowStep(rows);
+        float y = ROW_Y0 + r * rowStep(tab, rows);
         float ty = y + (rh - 14) * 0.5f;   // text top
         roundRect(6, y, SCR_W - 12, rh, 5, COL_ROW);
         if (r == focus) outline(6, y, SCR_W - 12, rh, COL_FOCUS);
+        if (tab == TAB_INFO && r == INFO_ROW_SETTINGS) {
+            // Opens the sub menu: just an arrow to go in
+            text("Settings", 14, ty, 0.5f, COL_DIM, 0, 150);
+            text("Saving, GIF, Display, 3D", 290, ty, 0.42f, COL_DIM, 2, 150);
+            arrow(304, y + rh * 0.5f, +1, COL_DIM);
+            continue;
+        }
         if (tab == TAB_INFO) {
             text("View", 14, ty, 0.5f, COL_DIM, 0, 150);
             snprintf(val, sizeof val, "%s", INFO_NAMES[infoPage < NUM_INFO ? infoPage : 0]);
         } else {
-            int item = rowItem(tab, r);
+            int item = rowItem(s, tab, r);
             text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
             valueFn(s, item, val, sizeof val);
         }
@@ -524,7 +558,7 @@ static const char *badgeFor(const char *key)
     if (!strncmp(key, "rec:", 4)) return "REC";
     const char *dot = strrchr(key, '.');
     if (dot && (!strcmp(dot, ".gif") || !strcmp(dot, ".GIF"))) return "GIF";
-    if (strstr(key, "_3D") || strstr(key, "_3d")) return "3D";
+    if (isStereoName(key)) return "3D";
     return NULL;
 }
 
@@ -590,7 +624,7 @@ void uiDrawGallery(const char *const *keys, int n, int sel, int page, int pages)
         roundRect(PROMPT_X, PROMPT_Y, PROMPT_W, PROMPT_H, 6, COL_ROW);
         outline(PROMPT_X, PROMPT_Y, PROMPT_W, PROMPT_H, COL_BTN);
         drawLines(promptMsg, PROMPT_X + 10, PROMPT_Y + 10, 15, 0.48f, COL_TEXT, 5, PROMPT_W - 20);
-        int by = PROMPT_Y + PROMPT_H - PROMPT_BTN_H - 8;
+        int by = PROMPT_BTN_Y;
         for (int i = 0; i < promptN; i++) {
             int x, w;
             promptBtn(i, &x, &w);

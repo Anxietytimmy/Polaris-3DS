@@ -20,6 +20,14 @@ static void passStage(PfStage *e)
     e->cr = e->cg = e->cb = e->ca = 0;
 }
 
+// Next stage of out, starting as a pass
+static PfStage *nextStage(PfStage *out, int *n)
+{
+    PfStage *e = &out[(*n)++];
+    passStage(e);
+    return e;
+}
+
 static void rgb3(PfStage *e, int func, int s0, int o0, int s1, int o1, int s2, int o2)
 {
     e->rgbFunc = func;
@@ -36,6 +44,17 @@ static void alpha3(PfStage *e, int func, int s0, int o0, int s1, int o1, int s2,
     e->aSrc[2] = s2; e->aOp[2] = o2;
 }
 
+// Alpha from vtx 
+static void alphaPrimary(PfStage *e) { alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA); }
+// 0.5 + 2(x - 0.5)
+static void twiceStage(PfStage *e) { rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR); }
+// last stage constant color
+static void constStage(PfStage *e, int func, u8 r, u8 g, u8 b)
+{
+    rgb3(e, func, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    e->cr = r; e->cg = g; e->cb = b;
+}
+
 int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES])
 {
     const ColorOpt *col = &COLORS[p-> color < NUM_COLORS ? p->color : 0];
@@ -44,41 +63,32 @@ int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES]
     float s = (256 + p->sat * 72) / 256.0f;
     int n = 0;
 
-    PfStage *e = &out[n++];
-    passStage(e);
+    PfStage *e = nextStage(out, &n);
     rgb3(e, PF_REPLACE, PF_TEX, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    alphaPrimary(e);
 
     if (col->mono) {
         // DOT3 brightness, IE 4 * sum(a - 0.5) * (b - 0.5)
         // Requires q = 0.5+ x / 2 and b = 0.5 + weight / 2 to get luma
+        rgb3(e, PF_MULADD, PF_TEX, PF_OP_COLOR, PF_CONST, PF_OP_R, PF_CONST, PF_OP_G);
+        e->cr = q8(k * 0.5f);
         if ( k <= 1.0f){
             // Mainly so less contrast doesn't clip oddly
-            rgb3(e, PF_MULADD, PF_TEX, PF_OP_COLOR, PF_CONST, PF_OP_R, PF_CONST, PF_OP_G);
-            e->cr = q8(k * 0.5f);
             e->cg = q8(0.75f - k * 0.25f);
         } else {
             // More contrast clips itself to B/W, 0.5x scale -> 2x clams, -> q
-            rgb3(e, PF_MULADD, PF_TEX, PF_OP_COLOR, PF_CONST, PF_OP_R, PF_CONST, PF_OP_G);
-            e->cr = q8(k * 0.5f);
             e->cg = q8(0.5f - k * 0.25f);
-            e = &out[n++];
-            passStage(e);
-            rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+            e = nextStage(out, &n);
+            twiceStage(e);
             // q = x / 2 + 0.5 for DOT3
-            e = &out[n++];
-            passStage(e);
+            e = nextStage(out, &n);
             rgb3(e, PF_MULADD, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_R, PF_CONST, PF_OP_G);
             e->cr = 128;
             e->cg = 128;
         }
-        e = &out[n++];
-        passStage(e);
-        rgb3(e, PF_DOT3, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+        e = nextStage(out, &n);
         // 0.5 + (0.299, 0.587, 0.114) / 2
-        e->cr = 166;
-        e->cg = 202;
-        e->cb = 142;
+        constStage(e, PF_DOT3, 166, 202, 142);
     } else if (p->sat || p->contrast) {
         // u = 0.5 + k * (t - 0.5) / 2
         rgb3(e, PF_MULADD, PF_TEX, PF_OP_COLOR, PF_CONST, PF_OP_R, PF_CONST, PF_OP_G);
@@ -87,25 +97,21 @@ int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES]
         if (p->sat) {
             // Brightness for u -> alpha
             // Y = 0.886 * (0.6625G + 0.3375 R) + 0.114B = 0.299R + 0.587G + 0.114B
-            e = &out[n++];
-            passStage(e);
+            e = nextStage(out, &n);
             alpha3(e, PF_INTERPOLATE, PF_PREV, PF_OP_G, PF_PREV, PF_OP_R, PF_CONST, PF_OP_ALPHA);
             e->ca = 169;
-            e = &out[n++];
-            passStage(e);
+            e = nextStage(out, &n);
             alpha3(e, PF_INTERPOLATE, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_B, PF_CONST, PF_OP_ALPHA);
             e->ca = 226;
 
-            e = &out[n++];
-            passStage(e);
+            e = nextStage(out, &n);
 
             if (s <= 1.0f){
                 // Y + s * (u - Y) -> 2v - 0.5
                 rgb3(e, PF_INTERPOLATE, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_ALPHA, PF_CONST, PF_OP_R);
                 e->cr = q8(s);
-                e = &out[n++];
-                passStage(e);
-                rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+                e = nextStage(out, &n);
+                twiceStage(e);
             } else {
                 // Saturation needs to be interpolated more than once
                 // m = Y + (s / 2)(u - Y)
@@ -116,16 +122,14 @@ int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES]
                 e->cr = q8(s * 0.5f);
                 e->cg = 128;
                 e->cb = 32;
-                e = &out[n++];
-                passStage(e);
+                e = nextStage(out, &n);
                 rgb3(e, PF_SUBTRACT, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_COLOR);
                 e->scale = 4;
             }      
         } else {
             //2x back for contrast
-            e = &out[n++];
-            passStage(e);
-            rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+            e = nextStage(out, &n);
+            twiceStage(e);
         }
     }
 
@@ -133,24 +137,16 @@ int previewProgram(const PostOpts *p, bool forDither, PfStage out[PF_MAX_STAGES]
         // Mono filters are dithered before tints are applied 
         if (p->color && !(forDither && col->mono)) {
             if ((col->mul[0] & col->mul[1] & col->mul[2]) != 255 && n < PF_MAX_STAGES){
-                e = &out[n++];
-                passStage(e);
-                rgb3(e, PF_MODULATE, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-                e->cr = col->mul[0];
-                e->cg = col->mul[1];
-                e->cb = col->mul[2];
+                e = nextStage(out, &n);
+                constStage(e, PF_MODULATE, col->mul[0], col->mul[1], col->mul[2]);
             }
             // Color doesn't need to be added
             if ((col->add[0] | col->add[1] | col->add[2]) && n < PF_MAX_STAGES) {
-                e = &out[n++];
-                passStage(e);
-                rgb3(e, PF_ADD, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-                e->cr = col->add[0];
-                e->cg = col->add[1];
-                e->cb = col->add[2];
+                e = nextStage(out, &n);
+                constStage(e, PF_ADD, col->add[0], col->add[1], col->add[2]);
             }
         }
-        alpha3(&out[n - 1], PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+        alphaPrimary(&out[n - 1]);
         return n;
     
 }
@@ -215,34 +211,26 @@ int previewDitherProgram(const PostOpts *p, int k, PfStage out[PF_MAX_STAGES])
     static const u8 OPS[3] = { PF_OP_R, PF_OP_G, PF_OP_B };
     int n = 0;
 
-    PfStage *e = &out[n++];
-    passStage(e);
+    PfStage *e = nextStage(out, &n);
     rgb3(e, PF_SUBTRACT, PF_TEX, PF_OP_COLOR, PF_TEX1, draws == 1 ? PF_OP_ALPHA : OPS[k], PF_PREV, PF_OP_COLOR);
-    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    alphaPrimary(e);
     e->scale = 4;
     for (int i = 0; i < 3; i++) {
-        e = &out[n++];
-        passStage(e);
+        e = nextStage(out, &n);
         e->scale = 4;
     }
 
     // Add a step per draw, either 1/draws of a full pass or tint for mono
     bool tint = col->mono && p->color;
-    e = &out[n++];
-    passStage(e);
-    rgb3(e, PF_MODULATE, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-    e->cr = (u8)(((tint ? col->mul[0] : 255) + draws / 2) / draws);
-    e->cg = (u8)(((tint ? col->mul[1] : 255) + draws / 2) / draws);
-    e->cb = (u8)(((tint ? col->mul[2] : 255) + draws / 2) / draws);
+    e = nextStage(out, &n);
+    u8 m[3];
+    for (int i = 0; i < 3; i++) m[i] = (u8)(((tint ? col->mul[i] : 255) + draws / 2) / draws);
+    constStage(e, PF_MODULATE, m[0], m[1], m[2]);
 
     // Tint offset
     if (tint && k == 0 && (col->add[0] | col->add[1] | col->add[2])) {
-        e = &out[n++];
-        passStage(e);
-        rgb3(e, PF_ADD, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-        e->cr = col->add[0];
-        e->cg = col->add[1];
-        e->cb = col->add[2];
+        e = nextStage(out, &n);
+        constStage(e, PF_ADD, col->add[0], col->add[1], col->add[2]);
     }
     return n;
 }
@@ -253,7 +241,7 @@ int previewLerpProgram(u8 w, PfStage out[PF_MAX_STAGES])
     passStage(e);
     // 128 / 255 and 127 / 255 = 1
     rgb3(e, PF_INTERPOLATE, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_COLOR, PF_CONST, PF_OP_ALPHA);
-    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    alphaPrimary(e);
     e->ca = w;
     return 1;
 }
@@ -273,16 +261,13 @@ int previewDenoiseProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
     int n = 0;
     
     // 0.5 + d per channel
-    PfStage *e = &out[n++];
-    passStage(e);
+    PfStage *e = nextStage(out, &n);
     rgb3(e, PF_ADD_SIGNED, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_INV, PF_PREV, PF_OP_COLOR);
-    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    alphaPrimary(e);
     // 0.5 + 2d, (higher res once ^2)
-    e = &out[n++];
-    passStage(e);
-    rgb3(e, PF_ADD_SIGNED, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-    e = &out[n++];
-    passStage(e);
+    e = nextStage(out, &n);
+    twiceStage(e);
+    e = nextStage(out, &n);
     rgb3(e, PF_DOT3, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
 
     // ramp 0 -> 1 (ie pixel -> kept) over 256 >> GAIN_LOG2
@@ -291,18 +276,14 @@ int previewDenoiseProgram(const PostOpts *p, PfStage out[PF_MAX_STAGES])
     int mid = (8 * thr * thr + 3 * 255 / 2) / (3 * 255);
     int lo = mid - (128 >> g);
     if (lo < 0) lo = 0;
-    e = &out[n++];
-    passStage(e);
-    rgb3(e, PF_SUBTRACT, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-    e->cr = e->cg = e->cb = (u8)lo;
+    e = nextStage(out, &n);
+    constStage(e, PF_SUBTRACT, (u8)lo, (u8)lo, (u8)lo);
     e->scale = 4;
     if (g > 2) {
-        e = &out[n++];
-        passStage(e);
+        e = nextStage(out, &n);
         e->scale = (u8)(1 << (g - 2));
     }
-    e = &out[n++];
-    passStage(e);
+    e = nextStage(out, &n);
     rgb3(e, PF_INTERPOLATE, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
     return n;
 
@@ -319,23 +300,21 @@ int previewSharpenProgram(const PostOpts *p, bool neg, PfStage out[PF_MAX_STAGES
     int amt = AMT[p->sharpen < 4 ? p->sharpen : 3];
     if (!amt) return 0;
 
-    PfStage *e = &out[0];
-    passStage(e);
+    int n = 0;
+    PfStage *e = nextStage(out, &n);
     if (!neg) rgb3(e, PF_ADD_SIGNED, PF_TEX, PF_OP_COLOR, PF_TEX1, PF_OP_INV, PF_PREV, PF_OP_COLOR);
     else      rgb3(e, PF_ADD_SIGNED, PF_TEX1, PF_OP_COLOR, PF_TEX, PF_OP_INV, PF_PREV, PF_OP_COLOR);
-    alpha3(e, PF_REPLACE, PF_PRIMARY, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA, PF_PREV, PF_OP_ALPHA);
+    alphaPrimary(e);
 
-    e = &out[1];
-    passStage(e);
-    rgb3(e, PF_DOT3, PF_PREV, PF_OP_COLOR, PF_CONST, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
+    e = nextStage(out, &n);
     // w - 0.5 = (amt / 4) * (LUMA_W / 256) / 4, in 255ths: amt * LUMA_W * 255 / 4096
-    u8 *c[3] = { &e->cr, &e->cg, &e->cb };
-    for (int i = 0; i < 3; i++) *c[i] = (u8)(128 + (amt * LUMA_W[i] * 255 + 2048) / 4096);
-    if (neg) return 2;
+    u8 c[3];
+    for (int i = 0; i < 3; i++) c[i] = (u8)(128 + (amt * LUMA_W[i] * 255 + 2048) / 4096);
+    constStage(e, PF_DOT3, c[0], c[1], c[2]);
+    if (neg) return n;
 
     // Keep half brightended picture to save a draw.
-    e = &out[2];
-    passStage(e);
+    e = nextStage(out, &n);
     rgb3(e, PF_ADD, PF_PREV, PF_OP_COLOR, PF_TEX, PF_OP_COLOR, PF_PREV, PF_OP_COLOR);
-    return 3;
+    return n;
 }

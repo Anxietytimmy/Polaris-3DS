@@ -5,6 +5,7 @@
 
 #include <3ds.h>
 #include <malloc.h>
+#include <string.h>
 
 // Camera configs
 #define MAX_CAM_W 640
@@ -143,6 +144,7 @@ typedef struct {
     bool irLed;
     bool hfrAlign;   // line HFR camera 2 frames up with camera 1 when saving
     bool liveGif;    // Write GIF while its being recorded
+    bool recPack;    // Compress frames in memory
     bool remember;   // Settings saved to file
 } Settings;
 
@@ -150,14 +152,14 @@ typedef struct {
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
     M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR,
-    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_COUNT };
+    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings"
+    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames"
 };
 
 // Small helper functions
@@ -174,17 +176,37 @@ static inline size_t heapFreeBytes(void)
     return untouched + (size_t)mi.fordblks;
 }
 // 1/2 size 8b img, 2x2 average (used for luma in align)
+static inline void halveRow(const u8 *r0, const u8 *r1, int hw, u8 *d)
+{
+    for (int x = 0; x < hw; x++)
+        d[x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
+}
 static inline void halve8(const u8 *src, int sw, int sh, u8 *dst)
 {
     int hw = sw / 2, hh = sh / 2;
-    for (int y = 0; y < hh; y++) {
-        const u8 *r0 = src + 2 * y * sw, *r1 = r0 + sw;
-        for (int x = 0; x < hw; x++)
-            dst[y * hw + x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
-    }
+    for (int y = 0; y < hh; y++) halveRow(src + 2 * y * sw, src + (2 * y + 1) * sw, hw, dst + y * hw);
 }
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || s->mode == MODE_ALIGN || s->mode == MODE_3D;}
+// File names with _3D hold a stereo pair
+static inline bool isStereoName(const char *n) { return strstr(n, "_3D") || strstr(n, "_3d"); }
+
+// Thread priority, 0x3F max, 
+static inline s32 prioBelow(int d)
+{
+    s32 p = 0x30;
+    svcGetThreadPriority(&p, CUR_THREAD_HANDLE);
+    return p + d > 0x3F ? 0x3F : p + d;
+}
+static inline void threadEnd(Thread *t)
+{
+    if (*t) { threadJoin(*t, U64_MAX); threadFree(*t); *t = NULL; }
+}
+static inline Thread threadOn(ThreadFunc fn, void *arg, size_t stack, s32 prio, int core, bool detached)
+{
+    Thread t = threadCreate(fn, arg, stack, prio, core, detached);
+    return t ? t : threadCreate(fn, arg, stack, prio, -2, detached);
+}
 
 // A11 fuckery, as it turns out, A11 doesn't have a divide instruction
 // I thought I was tripping but no, A11 on 3DS is ArmV6 and a HW divide wasn't introduced until ArmV7

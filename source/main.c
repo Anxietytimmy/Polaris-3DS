@@ -192,6 +192,15 @@ static void takeFrame(const Settings *s, int p)
 }
 
 //You want this to be true
+// Drop errors which occur when cameras are stopped, then capture
+static void startPorts(u32 ports)
+{
+    svcClearEvent(errEvent[0]);
+    svcClearEvent(errEvent[1]);
+    CAMU_ClearBuffer(ports);
+    CAMU_StartCapture(ports);
+}
+
 // Call whenever any RES/FPS change occurs to reconfigure cameras
 static void restartStream(const Settings *s)
 {
@@ -223,11 +232,7 @@ static void restartStream(const Settings *s)
     if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
     else if (isDual(s) && s->mode != MODE_HFR) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
-    // Drop errors which occur when cameras are stopped
-    svcClearEvent(errEvent[0]);
-    svcClearEvent(errEvent[1]);
-    CAMU_ClearBuffer(ports);
-    CAMU_StartCapture(ports);
+    startPorts(ports);
 
     fresh[0] = fresh[1] = false;
     skipFrames[0] = skipFrames[1] = 1;
@@ -254,8 +259,9 @@ static void recoverPort(const Settings *s, int p)
     if (camRecv[p]) { svcCloseHandle(camRecv[p]); camRecv[p] = 0; }
     fresh[p] = false;
     CAMU_ClearBuffer(portMask(p));
-    CAMU_StartCapture(portMask(p));
+    // Before cameras restart, rearm, avoids throwing out frames 
     armNext(s, p); // dont overwrite currently drawn frame
+    CAMU_StartCapture(portMask(p));
 }
 
 
@@ -270,11 +276,26 @@ static void recoverBoth(const Settings *s)
     svcClearEvent(errEvent[0]);
     svcClearEvent(errEvent[1]);
     CAMU_ClearBuffer(ports);
-    CAMU_StartCapture(ports);
     for (int p = 0; p < 2; p++) {
         fresh[p] = false;
         armNext(s, p);
     }
+    CAMU_StartCapture(ports);
+}
+
+// Take frames and close port, rearm if frame is dropped
+static bool frameIn(const Settings *s, int p)
+{
+    svcCloseHandle(camRecv[p]);
+    camRecv[p] = 0;
+    if (skipFrames[p] > 0) {
+        // after restarting throw the first frame
+        skipFrames[p]--;
+        armNext(s, p);
+        return false;
+    }
+    takeFrame(s, p);
+    return true;
 }
 
 // Drawing can take long enough to risk an overflow on O3DS
@@ -286,14 +307,7 @@ static void hfrService(const Settings *s, int skip)
         if (p == skip || camEarly[p] || !camRecv[p]) continue;
         if (svcWaitSynchronization(camRecv[p], 0) != 0) continue;
         u64 t = svcGetSystemTick();
-        svcCloseHandle(camRecv[p]);
-        camRecv[p] = 0;
-        if (skipFrames[p] > 0) {
-            skipFrames[p]--;
-            armNext(s, p);
-            continue;
-        }
-        takeFrame(s, p);
+        if (!frameIn(s, p)) continue;
         camEarly[p] = true;
         camEarlyTick[p] = t;
     }
@@ -535,6 +549,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_IRLED: snprintf(out, n, "%s", ON_OFF(s->irLed)); break;
     case M_HFRALIGN: snprintf(out, n, "%s", ON_OFF(s->hfrAlign)); break;
     case M_LIVEGIF: snprintf(out, n, "%s", s->liveGif ? "On (to SD)" : "Off"); break;
+    case M_RECPACK: snprintf(out, n, "%s", ON_OFF(s->recPack)); break;
     case M_REMEMBER: snprintf(out, n, "%s", s->remember ? "On (saved on exit)" : "Off"); break;
 
     }
@@ -667,6 +682,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_GIFCLEAR: s->gifClear = (u8)wrap(s->gifClear + dir, NUM_CLEARS); return false;
     case M_HFRALIGN: s->hfrAlign = !s->hfrAlign; hfrAlignEnable(s->hfrAlign); return false;
     case M_LIVEGIF: s->liveGif = !s->liveGif; return false;
+    case M_RECPACK: s->recPack = !s->recPack; return false;
     case M_REMEMBER: s->remember = !s->remember; return false;
     case M_IRLED:
         if (!irledSupported()) return false;
@@ -858,7 +874,7 @@ int main(void)
             if (gallery) galleryRescan(gifLastNumber());
             refreshGalleryText();
         }
-        if (((kDown & KEY_B) && !uiPromptId()) || ua.kind == UI_GALLERY || toggleGallery) {
+        if (((kDown & KEY_B) && !uiPromptId() && ua.kind != UI_MENU_BACK) || ua.kind == UI_GALLERY || toggleGallery) {
             toggleGallery = false;
             if (recActive()) {
                 recStop("gallery");
@@ -962,7 +978,12 @@ int main(void)
                         if (rgb) startPhotoRGB(&ss, rgb, NULL, pw, ph, 1.0f);
                         else recSaveFailed++;
                     } else {
-                        startPhotoFrames(&ss, recLeft(recSaveNext), recRight(recSaveNext), su->w, su->h, &su->xf, su->outX0, su->outW);
+                        // Copied so views end right after
+                        RecView v;
+                        if (recView(recSaveNext, &v)) {
+                            startPhotoFrames(&ss, v.px, su->both ? v.px + (size_t)su->w * su->h : NULL, su->w, su->h, &su->xf, su->outX0, su->outW);
+                            recViewEnd(&v);
+                        } else recSaveFailed++;
                     }
 
                     recSaveNext++;
@@ -1148,17 +1169,7 @@ int main(void)
         if (camEarly[p]) {
             // Already taken by hfrService
             camEarly[p] = false;
-        } else {
-        svcCloseHandle(camRecv[p]);
-        camRecv[p] = 0;
-        if (skipFrames[p] > 0){
-            // after restarting throw the first frame
-            skipFrames[p]--;
-            armNext(&s, p);
-            continue;
-        }
-        takeFrame(&s, p);
-        }
+        } else if (!frameIn(&s, p)) continue;
         fresh[p] = true;
         // Show frames which were loaded into recording buffers, but weren't written
         if (readyRec[p] && !recDirect()) { recDiscard(ready[p]); readyRec[p] = false; }
@@ -1206,7 +1217,7 @@ int main(void)
         if (recPending && !(s.mode == MODE_HFR && hfrAeLockAt)) {
             recPending = false;
             // HFR keeps one camera per frame
-            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1, s.liveGif };
+            RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1, s.liveGif, s.recPack };
             recStart(&su);
             // If recording fails, fall back to normal recording
             if (su.live && !gifLiveStart(&s)) recSetLive(false);

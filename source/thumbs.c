@@ -61,7 +61,6 @@ static char cellKey[THUMB_PAGE][KEY_MAX];
 static int cellState[THUMB_PAGE];
 static int pageN;
 
-static bool isStereoName(const char *n) { return strstr(n, "_3D") || strstr(n, "_3d"); }
 
 // Shrinking 
 
@@ -94,8 +93,8 @@ static inline u32 boxDiv(BoxDiv *d, u32 area)
 }
 
 // average RGB888 to scale to thumbnail size
-// Sums run along whole source rows so memory is read once and in order
-static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
+// Sum along sources to get a single memory read, also for 565
+static inline __attribute__((always_inline)) void shrinkT(const void *src, int stride, int sw, int sh, u16 *out, bool is565)
 {
     int ow, oh, xs[THUMB_W + 1], ys[THUMB_H + 1];
     fitSize(sw, sh, &ow, &oh);
@@ -108,13 +107,13 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
     for (int y = 0; y < oh; y++) {
         memset(acc, 0, sizeof acc);
         for (int yy = ys[y]; yy < ys[y + 1]; yy++) {
-            const u8 *p = src + ((size_t)yy * stride + xs[0]) * 3;
+            const u8 *p8 = (const u8 *)src + ((size_t)yy * stride + xs[0]) * 3;
+            const u16 *p16 = (const u16 *)src + (size_t)yy * stride + xs[0];
             for (int x = 0; x < ow; x++) {
                 u32 r = 0, g = 0, b = 0;
-                for (int xx = xs[x]; xx < xs[x + 1]; xx++, p += 3) {
-                    r += p[0];
-                    g += p[1];
-                    b += p[2];
+                for (int xx = xs[x]; xx < xs[x + 1]; xx++) {
+                    if (is565) { r += *p16 >> 11; g += (*p16 >> 5) & 63; b += *p16 & 31; p16++; }
+                    else { r += p8[0]; g += p8[1]; b += p8[2]; p8 += 3; }
                 }
                 acc[x][0] += r; acc[x][1] += g; acc[x][2] += b;
             }
@@ -122,42 +121,12 @@ static void shrink888(const u8* src, int stride, int sw, int sh, u16 *out)
         for (int x = 0; x < ow; x++) {
             u32 m = boxDiv(&bd, (u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
             u32 r = mulDiv(acc[x][0], m), g = mulDiv(acc[x][1], m), b = mulDiv(acc[x][2], m);
-            out[(oy + y) * THUMB_W + ox + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            out[(oy + y) * THUMB_W + ox + x] = is565 ? (u16)((r << 11) | (g << 5) | b) : (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         }
     }
 }
-
-// Same but for usual 565 frames
-static void shrink565(const u16 *src, int stride, int sw, int sh, u16 *out)
-{
-    int ow, oh, xs[THUMB_W + 1], ys[THUMB_H + 1];
-    fitSize(sw, sh, &ow, &oh);
-    spans(sw, ow, xs);
-    spans(sh, oh, ys);
-    int ox = (THUMB_W - ow) / 2, oy = (THUMB_H - oh) / 2;
-    memset(out, 0, THUMB_BYTES);
-    BoxDiv bd = { { 0, 0 }, { 0, 0 } };
-    u32 acc[THUMB_W][3];
-    for (int y = 0; y < oh; y++) {
-        memset(acc, 0, sizeof acc);
-        for (int yy = ys[y]; yy < ys[y + 1]; yy++) {
-            const u16 *p = src + (size_t)yy * stride + xs[0];
-            for (int x = 0; x < ow; x++) {
-                u32 r = 0, g = 0, b = 0;
-                for (int xx = xs[x]; xx < xs[x + 1]; xx++, p++) {
-                    r += *p >> 11;
-                    g += (*p >> 5) & 63;
-                    b += *p & 31;
-                }
-                acc[x][0] += r; acc[x][1] += g; acc[x][2] += b;
-            }
-        }
-        for (int x = 0; x < ow; x++) {
-            u32 m = boxDiv(&bd, (u32)((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])));
-            out[(oy + y) * THUMB_W + ox + x] = (u16)((mulDiv(acc[x][0], m) << 11) | (mulDiv(acc[x][1], m) << 5) | mulDiv(acc[x][2], m));
-        }
-    }
-}
+static void shrink888(const u8 *src, int stride, int sw, int sh, u16 *out) { shrinkT(src, stride, sw, sh, out, false); }
+static void shrink565(const u16 *src, int stride, int sw, int sh, u16 *out) { shrinkT(src, stride, sw, sh, out, true); }
 
 static void fromRGB(const char *name, const u8 *rgb, int w, int h, u16 *out)
 {
@@ -187,11 +156,7 @@ static void thumbHfr(const RecSetup *su, const u16 *L, const u16 *R, u16 *out)
         // Centre of sub pixels, -> cam 2
         double dx = x0 + 0.5 * fx - 0.5 - x.tx, dy = (y + 0.5) * fy - 0.5 - x.ty;
         s64 u = toFix(x.ia * dx + x.ib * dy), v = toFix(x.ic * dx + x.id * dy);
-        for (int i = 0; i < sw; i++, o += 3, u += du, v += dv) {
-            u32 c[3];
-            if (sample565(R, w, h, u, v, c)) { o[0] = ROUND14(c[0]); o[1] = ROUND14(c[1]); o[2] = ROUND14(c[2]); }
-            else o[0] = o[1] = o[2] = 0;
-        }
+        for (int i = 0; i < sw; i++, o += 3, u += du, v += dv) put565(o, R, w, h, u, v);
     }
     shrink888(pic, sw, sw, sh, out);
     free(pic);
@@ -299,31 +264,38 @@ void thumbsAddRGB(const char *name, const u8 *rgb, int w, int h)
 
 // Thumbnail creation
 
+// Recorded frame, L/R from its view
+static void thumbRec(const RecSetup *su, int i, const u16 *L, const u16 *R, u16 *out)
+{
+    bool hfr = su->mode == MODE_HFR;
+    // Warp frames
+    if (hfr && recCam(i)) { R = L; L = NULL; }
+    if (hfr) { thumbHfr(su, L, R, out); return; }
+    // Share the same layout as the gallery for modes which use 2 cameras
+    // Every feeling that I get
+    if (R && su->mode != MODE_3D) {
+        int pw, ph;
+        const char *suffix;
+        int mode = su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+        u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+        if (pic) {
+            shrink888(pic, pw, pw, ph, out);
+            free(pic);
+            return;
+        }
+    }
+    shrink565(L ? L : R, su->w, su->w, su->h, out);
+}
+
 static bool makeThumb(const char *key, u16 *out)
 {
     if (!strncmp(key, "rec:", 4)) {
         const RecSetup *su = recSetup();
         int i = atoi(key + 4);
-        const u16 *L = recLeft(i), *R = recRight(i);
-        if ( !L || su->w <=0 || su->h <= 0) return false;
-         bool hfr = su->mode == MODE_HFR;
-        // Warp frames
-        if (hfr && recCam(i)) { R = L; L = NULL; }
-        if (hfr) { thumbHfr(su, L, R, out); return true; }
-        // Share the same layout as the gallery for modes which use 2 cameras
-        // Every feeling that I get
-        if (R && su->mode != MODE_3D) {
-            int pw, ph;
-            const char *suffix;
-            int mode = su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
-            u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
-            if (pic) {
-                shrink888(pic, pw, pw, ph, out);
-                free(pic);
-                return true;
-            }
-        }
-        shrink565(L ? L : R, su->w, su->w, su->h, out);
+        RecView v;
+        if (su->w <= 0 || su->h <= 0 || !recView(i, &v)) return false;
+        thumbRec(su, i, v.px, su->both ? v.px + (size_t)su->w * su->h : NULL, out);
+        recViewEnd(&v);
         return true;
     }
 
@@ -416,25 +388,17 @@ void thumbsInit(void)
         sub[i].bottom = 1.0f - (float)((cy + 1) * THUMB_H) / TEX_SIZE;
     }
     // C1 on O3DS, C3 on N3DS
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    prio = prio + 2 > 0x3F ? 0x3F : prio + 2;
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     // 64KB
-    worker = threadCreate(workerFn, NULL, 64 * 1024, prio, n3ds ? 3 : 1, false);
-    if (!worker) worker = threadCreate(workerFn, NULL, 64 * 1024, prio, -2, false);
+    worker = threadOn(workerFn, NULL, 64 * 1024, prioBelow(2), n3ds ? 3 : 1, false);
 }
 
 void thumbsExit(void)
 {
     quit = true;
     LightEvent_Signal(&wake);
-    if (worker) {
-        threadJoin(worker, U64_MAX);
-        threadFree(worker);
-        worker = NULL;
-    }
+    threadEnd(&worker);
     for (int i = 0; i < KEEP; i++) {
         free(ent[i].pix);
         memset(&ent[i], 0, sizeof ent[i]);

@@ -532,14 +532,24 @@ static void halve(u8 *rgb, int w, int h)
 }
 
 // Data for tonemapping
-typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; } FrameSrc;
+// Hold source frame in view until frames are unpacked
+typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; RecView view; } FrameSrc;
 
 static void srcFree(FrameSrc *fs)
 {
     free(fs->rgb);
     hfrRowsEnd(fs->rows);
+    if (fs->view.px) recViewEnd(&fs->view);
     fs->rgb = NULL;
     fs->rows = NULL;
+}
+
+// Left and right halves of a recorded frame
+static void viewLR(const RecView *v, const u16 **L, const u16 **R)
+{
+    const RecSetup *su = recSetup();
+    *L = v->px;
+    *R = v->px && su->both ? v->px + (size_t)su->w * su->h : NULL;
 }
 
 // Rows per run, 640 wide bands < 8kB
@@ -772,7 +782,11 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
         rgb = hfrComposeRec(i, w, h);
         *suffix = "_HFR";
     } else {
-        rgb = photoCompose(part, su->mode, gifFbSide, recLeft(i), recRight(i), su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+        RecView v;
+        const u16 *L = NULL, *R = NULL;
+        if (recView(i, &v)) viewLR(&v, &L, &R);
+        rgb = photoCompose(part, su->mode, gifFbSide, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+        if (v.px) recViewEnd(&v);
     }
     if (!rgb) { gifFail("no RAM for frame", i); return NULL; }
     if (gifHalf) { 
@@ -789,11 +803,10 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 }
 
 // Source frame for tonemapping GIF, not used in HFR
-static const u16 *directSrc(int part, int i)
+static const u16 *directSrc(int part, const u16 *L, const u16 *R)
 {
     if (gifHalf || postActive(&gifPost)) return NULL;
     const RecSetup *su = recSetup();
-    const u16 *L = recLeft(i), *R = recRight(i);
     int m = su->mode;
     if (m == MODE_HFR || !L || ((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) return NULL;
     bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
@@ -806,7 +819,9 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
     memset(fs, 0, sizeof *fs);
     const RecSetup *su = recSetup();
     if (!gifHalf && !postActive(&gifPost)) {
-        const u16 *L = recLeft(i), *R = recRight(i);
+        const u16 *L = NULL, *R = NULL;
+        // Kept in fs while src points into it
+        if (recView(i, &fs->view)) viewLR(&fs->view, &L, &R);
         int m = su->mode;
         if (m == MODE_HFR && L && !recCam(i) && su->outX0 >= 0 && su->outW <= su->w && su->outW > su->outX0) {
             fs->src = L; fs->stride = su->w; fs->x0 = su->outX0;
@@ -815,21 +830,34 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
         }
         // Measure cam2 in HFR
         if (m == MODE_HFR && L) {
+            recViewEnd(&fs->view);
             *suffix = "_HFR";
             fs->rows = hfrRowsBegin(i, w, h);
             if (!fs->rows) gifFail("no RAM for frame", i);
             return fs->rows != NULL;
         }
-        if (directSrc(part, i)) {
+        if (directSrc(part, L, R)) {
             bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
-            fs->src = directSrc(part, i); fs->stride = su->w; fs->x0 = 0;
+            fs->src = directSrc(part, L, R); fs->stride = su->w; fs->x0 = 0;
             *w = su->w; *h = su->h;
             *suffix = two ? (part ? (m == MODE_FB ? "_F" : "_R") : (m == MODE_FB ? "_B" : "_L")) : "";
             return true;
         }
+        if (fs->view.px) recViewEnd(&fs->view);
     }
     fs->rgb = buildFrame(part, i, w, h, suffix);
     return fs->rgb != NULL;
+}
+
+// Frame end delay in cs
+static int nextDelay(u32 endUs, u32 *shownCs, int minCs)
+{
+    // Round initially
+    int dl = (int)((endUs + 5000) / 10000) - (int)*shownCs;
+    if (dl < minCs) dl = minCs;
+    if (dl > 65535) dl = 65535;
+    *shownCs += (u32)dl;
+    return dl;
 }
 
 // Frame delays
@@ -843,12 +871,7 @@ static void makeDelays(u16 *d, int n)
     u32 shownCs = 0;
     for (int i = 0; i < n; i++) {
         u32 endUs = i + 1 < n ? recTimeUs(i + 1) : recTimeUs(n - 1) + avg;
-        // Round initially
-        int dl = (int)((endUs + 5000) / 10000) - (int)shownCs;
-        if (dl < minCs) dl = minCs;
-        if (dl > 65535) dl = 65535;
-        d[i] = (u16)dl;
-        shownCs += (u32)dl;
+        d[i] = (u16)nextDelay(endUs, &shownCs, minCs);
     }
 
 }
@@ -889,7 +912,7 @@ static void pipeStop(void)
 {
     if (wr.th) {
         LightLock_Lock(&wr.lock); wr.quit = true; CondVar_Broadcast(&wr.cv); LightLock_Unlock(&wr.lock);
-        threadJoin(wr.th, U64_MAX); threadFree(wr.th);
+        threadEnd(&wr.th);
     }
     free(wr.mem);
     memset(&wr, 0, sizeof wr);
@@ -905,7 +928,10 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
     else snprintf(gifName, sizeof gifName, "POL_%04d_%c/%s.gif", gifNum, gifName[9], suffix + 1);   // POL_0001_B/F.gif
     thumbsAddRGB(g->path + sizeof(PHOTO_DIR "/") - 1, rgb0, w, h);
     // Grab directly from camera data, F0 stretched 565 into RGB
-    const u16 *src0 = directSrc(part, 0);
+    RecView v0;
+    const u16 *L0 = NULL, *R0 = NULL;
+    if (recView(0, &v0)) viewLR(&v0, &L0, &R0);
+    const u16 *src0 = directSrc(part, L0, R0);
     const RecSetup *su = recSetup();
     g->s565 = src0 && w == su->w && h == su->h;
     for (int y = 0; g->s565 && y < h; y++) {
@@ -916,6 +942,7 @@ static bool gifOpen(GifFile *g, int part, Pal *pal, const u8 *rgb0, int w, int h
             if (p[0] != E5[c >> 11] || p[1] != E6[(c >> 5) & 63] || p[2] != E5[c & 31]) { g->s565 = false; break; }
         }
     }
+    if (v0.px) recViewEnd(&v0);
     g->shown = malloc((size_t)w * h * (g->s565 ? 2 : 3) + 4);
     // LZW after last pixel
     g->idx = malloc((size_t)w * h + 4);
@@ -992,6 +1019,28 @@ static bool gifClose(GifFile *g, bool good)
     return good;
 }
 
+// Gonna burn this to a disc eventually
+static u8 *liveBuild(int part, int i, int *w, int *h, const char **suffix);
+static bool liveSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char **suffix);
+
+// Frame i data.
+enum { SRC_SAVED, SRC_LIVE, SRC_LIVE_RGB };
+static bool timedSrc(int part, int i, FrameSrc *fs, int how)
+{
+    int fw, fh;
+    const char *suffix;
+    u64 t0 = svcGetSystemTick();
+    bool got;
+    if (how == SRC_LIVE_RGB) {
+        memset(fs, 0, sizeof *fs);
+        fs->rgb = liveBuild(part, i, &fw, &fh, &suffix);
+        got = fs->rgb != NULL;
+    } else got = how == SRC_LIVE ? liveSrc(part, i, fs, &fw, &fh, &suffix) : frameSrc(part, i, fs, &fw, &fh, &suffix);
+    gifTFrames += msSince(t0);
+    busyAdd(svcGetSystemTick() - t0);
+    return got;
+}
+
 static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
 {
     int w, h;
@@ -1009,14 +1058,7 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
         gifFrame = i + 1;
         FrameSrc fs = { rgb, NULL, 0, 0, NULL };
         rgb = NULL;
-        if (i > 0) {
-            int fw, fh;
-            t0 = svcGetSystemTick();
-            bool got = frameSrc(part, i, &fs, &fw, &fh, &suffix);
-            gifTFrames += msSince(t0);
-            busyAdd(svcGetSystemTick() - t0);
-            if (!got) { good = false; break; }
-        }
+        if (i > 0 && !timedSrc(part, i, &fs, SRC_SAVED)) { good = false; break; }
         gifPut(&g, i, &fs, delays[i]);
         srcFree(&fs);
     }
@@ -1024,11 +1066,40 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
     return gifClose(&g, good);
 }
 
+// Palette color from frames 0..n-1
+// Apply filters if needed, if not, grab data straight from cameras
+static bool histFrames(u32 *hist, int part, int n, int fStep, int step, bool live)
+{
+    memset(hist, 0, 32768 * sizeof(u32));
+    if (postActive(&gifPost)) {
+        // Make sure to get colors from a filtered frame
+        for (int i = 0; i < n && (live || !gifStop); i += fStep) {
+            int w, h;
+            const char *suffix;
+            u8 *rgb = live ? liveBuild(part, i, &w, &h, &suffix) : buildFrame(part, i, &w, &h, &suffix);
+            if (!rgb) return false;
+            histAddRGB(hist, rgb, w, h);
+            free(rgb);
+        }
+        return live || !gifStop;
+    }
+    const RecSetup *su = recSetup();
+    for (int i = 0; i < n; i += step) {
+        RecView v;
+        const u16 *L, *R;
+        if (!recView(i, &v)) continue;
+        viewLR(&v, &L, &R);
+        if (gifParts == 1 || part == 0) histAdd(hist, L, su->w, su->h);
+        if (R && (gifParts == 1 || part == 1)) histAdd(hist, R, su->w, su->h);
+        recViewEnd(&v);
+    }
+    return true;
+}
+
 static void gifWorker(void *arg)
 {
     (void)arg;
     u64 t0 = svcGetSystemTick();
-    const RecSetup *su = recSetup();
     int n = recCount();
     gifFrames = n;
     u16 *delays = malloc((size_t)n * sizeof(u16));
@@ -1044,26 +1115,7 @@ static void gifWorker(void *arg)
         gifPart = part + 1;
         gifFrame = 0;
         // only use one palette for GIF
-        memset(hist, 0, 32768 * sizeof(u32));
-        if (postActive(&gifPost)) {
-            // Make sure to get colors from a filtered frame
-            int step = n > PAL_FRAMES_FILTERED ? n / PAL_FRAMES_FILTERED : 1;
-            for (int i = 0; ok && i < n && !gifStop; i += step) {
-                int w, h;
-                const char *suffix;
-                u8 *rgb = buildFrame(part, i, &w, &h, &suffix);
-                if (!rgb) { ok = false; break; }
-                histAddRGB(hist, rgb, w, h);
-                free(rgb);
-            }
-            if (!ok || gifStop) { ok = false; break; }
-        } else {
-            int step = n > PAL_FRAMES ? n / PAL_FRAMES : 1;
-            for (int i = 0; i < n; i += step) {
-                if (gifParts == 1 || part == 0) histAdd(hist, recLeft(i), su->w, su->h);
-                if (recRight(i) && (gifParts == 1 || part == 1)) histAdd(hist, recRight(i), su->w, su->h);
-            }
-        }
+        if (!histFrames(hist, part, n, n > PAL_FRAMES_FILTERED ? n / PAL_FRAMES_FILTERED : 1, n > PAL_FRAMES ? n / PAL_FRAMES : 1, false)) { ok = false; break; }
 
         P = pal;
         buildPalette(hist, cols);
@@ -1142,23 +1194,7 @@ static void liveWorker(void *arg)
     done = false;
     for (int part = 0; ok && part < parts; part++) {
         P = &pals[part];
-        memset(hist, 0, 32768 * sizeof(u32));
-        if (postActive(&gifPost)) {
-            // Make sure to get colors from a filtered frame
-            for (int i = 0; ok && i < n0; i += 2) {
-                int w, h;
-                const char *suffix;
-                u8 *rgb = liveBuild(part, i, &w, &h, &suffix);
-                if (!rgb) { ok = false; break; }
-                histAddRGB(hist, rgb, w, h);
-                free(rgb);
-            }
-        } else {
-            for (int i = 0; i < n0; i++) {
-                if (parts == 1 || part == 0) histAdd(hist, recLeft(i), su->w, su->h);
-                if (recRight(i) && (parts == 1 || part == 1)) histAdd(hist, recRight(i), su->w, su->h);
-            }
-        }
+        ok = histFrames(hist, part, n0, 2, 1, true);
         if (ok) buildPalette(hist, cols);
     }
     free(hist); free(cols);
@@ -1173,6 +1209,8 @@ static void liveWorker(void *arg)
         gifTFrames += msSince(tf);
         ok = rgb0[part] && gifOpen(&gf[part], part, &pals[part], rgb0[part], w, h, suffix, true);
         if (!ok) gifFail("no RAM for GIF buffers", -1);
+        // Let go of F0 once its written
+        if (parts > 1) { free(rgb0[part]); rgb0[part] = NULL; }
     }
 
     // Frames, same delays as makeDelays one frame at a time
@@ -1228,22 +1266,12 @@ static void liveWorker(void *arg)
             if (!estOk || n - estN >= 32 || (i + 1 >= estN && n - estN >= 4)) { estOk = recSnapPreview(n, est); estN = n; }
             endUs = estOk && i + 1 < estN ? est[i + 1] : recArrivalUs(i + 1);
         }
-        int dl = (int)((endUs + 5000) / 10000) - (int)shownCs;
-        if (dl < minCs) dl = minCs;
-        if (dl > 65535) dl = 65535;
-        shownCs += (u32)dl;
+        int dl = nextDelay(endUs, &shownCs, minCs);
         for (int part = 0; ok && part < parts; part++) {
             FrameSrc fs = { rgb0[part], NULL, 0, 0, NULL };
             rgb0[part] = NULL;
-            if (!fs.rgb) {
-                int fw, fh;
-                const char *suffix;
-                u64 tf = svcGetSystemTick();
-                bool got = liveSrc(part, i, &fs, &fw, &fh, &suffix);
-                gifTFrames += msSince(tf);
-                busyAdd(svcGetSystemTick() - tf);
-                if (!got) { ok = false; break; }
-            }
+            if (!fs.rgb && i == 0 && parts > 1 && !timedSrc(part, 0, &fs, SRC_LIVE_RGB)) { ok = false; gifFail("no RAM for frame", 0); break; }
+            if (!fs.rgb && !timedSrc(part, i, &fs, SRC_LIVE)) { ok = false; break; }
             gifPut(&gf[part], i, &fs, dl);
             srcFree(&fs);
             if (gf[part].o.err) { ok = false; gifFail("SD write error", i); }
@@ -1306,11 +1334,7 @@ static void liveWorker(void *arg)
 
 static void gifWait(void)
 {
-    if (gifThread) {
-        threadJoin(gifThread, U64_MAX);
-        threadFree(gifThread);
-        gifThread = NULL;
-    }
+    threadEnd(&gifThread);
 }
 
 static bool startJob(const Settings *s, ThreadFunc fn)
@@ -1332,12 +1356,9 @@ static bool startJob(const Settings *s, ThreadFunc fn)
     gifState = GIF_BUSY;
 
     // Handles about the same as the photo worker
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    gifMainPrio = prio;
-    if (prio < 0x3F) prio++;
+    gifMainPrio = prioBelow(0);
     // C0 included in work
-    gifThread = threadCreate(fn, NULL, 32 * 1024, prio, -2, false);
+    gifThread = threadCreate(fn, NULL, 32 * 1024, prioBelow(1), -2, false);
     return gifThread != NULL;
 }
 

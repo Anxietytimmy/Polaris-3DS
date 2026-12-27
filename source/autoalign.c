@@ -6,17 +6,18 @@
 #include <string.h>
 #include "autoalign.h"
 #include "settings.h"
+#include "workers.h"
 
 #define AA_MAX_W 256
 #define AA_MAX_H 192
 static u8 aaL[AA_MAX_W * AA_MAX_H], aaR[AA_MAX_W * AA_MAX_H];
 
 // (r*2 + g + b in 565 -> 156)
-static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst)
+static void downsampleLumaRows(const u16 *src, int w, int ds, int sw, int y0, int y1, u8 *dst)
 {
     if ((ds & 1) == 0 && (w & 1) == 0 && ((uintptr_t)src & 3) == 0) {
         u32 m = recip31((u32)(ds * ds));
-        for (int y = 0; y < sh; y++)
+        for (int y = y0; y < y1; y++)
             for (int x = 0; x < sw; x++) {
                 u32 acc = 0;
                 for (int j = 0; j < ds; j++) {
@@ -32,7 +33,7 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
         return;
     }
     u32 m = recip31((u32)(ds * ds));
-    for (int y = 0; y < sh; y++)
+    for (int y = y0; y < y1; y++)
         for (int x = 0; x < sw; x++) {
             u32 sum = 0;
             for (int j = 0; j < ds; j++) {
@@ -44,6 +45,22 @@ static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *ds
             }
             dst[y * sw + x] = (u8)mulDiv(sum, m);
         }
+}
+
+// Stacking split over cores
+typedef struct { const u16 *src; int w, ds, sw; u8 *dst; } ShrinkJob;
+static void shrinkRows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const ShrinkJob *j = (const ShrinkJob *)arg;
+    downsampleLumaRows(j->src, j->w, j->ds, j->sw, y0, y1, j->dst);
+}
+
+static void downsampleLuma(const u16 *src, int w, int ds, int sw, int sh, u8 *dst, bool par)
+{
+    if (!par) { downsampleLumaRows(src, w, ds, sw, 0, sh, dst); return; }
+    ShrinkJob j = { src, w, ds, sw, dst };
+    parallelFor(sh, 8, shrinkRows, &j);
 }
 
 // Wouldn't be me without some A11 bullshit
@@ -102,10 +119,33 @@ int alignDownsampleFactor(int w, int h)
 void alignDownsample(const u16 *src, int w, int h, u8 *dst)
 {
     int ds = alignDownsampleFactor(w, h);
-    downsampleLuma(src, w, ds, w / ds, h / ds, dst);
+    downsampleLuma(src, w, ds, w / ds, h / ds, dst, false);
 }
 
+// Calc cost of shifts
+enum { MAX_NDX = 64, MAX_NDY = 17 };
+typedef struct { const u8 *L, *R; int sw, x0, nx, minDx, maxDx, dyR, yOff; u32 (*cost)[MAX_NDY][MAX_NDX]; } CostJob;
+static void costRows(int y0, int y1, int slot, void *arg)
+{
+    const CostJob *j = (const CostJob *)arg;
+    const int sw = j->sw, x0 = j->x0, nx = j->nx, minDx = j->minDx, maxDx = j->maxDx, dyR = j->dyR;
+    u32 (*cost)[MAX_NDX] = j->cost[slot];
+    for (int y = y0 + j->yOff; y < y1 + j->yOff; y++) {
+        const u8 *lr = j->L + y * sw + x0;
+        for (int dy = -dyR; dy <= dyR; dy++) {
+            const u8 *rr = j->R + (y - dy) * sw + x0;    
+            u32 *c = cost[dy + dyR] - minDx;
+            int dx = minDx;
+            for (; dx + 3 <= maxDx; dx += 4)
+                sadRow4(lr, rr - dx, nx, &c[dx]);
+            for (; dx <= maxDx; dx++)
+                c[dx] += sadRow(lr, rr - dx, nx);
 
+        }
+    }
+}
+
+static AlignResult measureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, int w, float focalPx, float baselineMm, u64 t0, bool par);
 
 // m8 this is pure dementia
 // oi its undemented now
@@ -115,17 +155,22 @@ AlignResult runAutoAlign(const u16 *left, const u16 *right, int w, int h, float 
     int ds = alignDownsampleFactor(w, h);
     int sw = w / ds, sh = h / ds;
 
-    downsampleLuma(left,  w, ds, sw, sh, aaL);
-    downsampleLuma(right, w, ds, sw, sh, aaR);
-    return alignMeasureLuma(aaL, aaR, sw, sh, ds, w, focalPx, baselineMm, t0);
+    downsampleLuma(left,  w, ds, sw, sh, aaL, true);
+    downsampleLuma(right, w, ds, sw, sh, aaR, true);
+    return measureLuma(aaL, aaR, sw, sh, ds, w, focalPx, baselineMm, t0, true);
+}
+
+// Live align: background, one core
+AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, int w, float focalPx, float baselineMm, u64 t0)
+{
+    return measureLuma(L, R, sw, sh, ds, w, focalPx, baselineMm, t0, false);
 }
 
 // Searches on shrunk image
-AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, int w, float focalPx, float baselineMm, u64 t0)
+static AlignResult measureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, int w, float focalPx, float baselineMm, u64 t0, bool par)
 {
     AlignResult res = { false, 0.0f, 0.0f, "" };
     // Search in a 130 pixel range.
-    enum { MAX_NDX = 64, MAX_NDY = 17 };
     int minDx = -4;
     int maxDx = (130 * w / 640) / ds + 2;
     if (maxDx - minDx + 1 > MAX_NDX) maxDx = minDx + MAX_NDX - 1;
@@ -151,19 +196,19 @@ AlignResult alignMeasureLuma(const u8 *L, const u8 *R, int sw, int sh, int ds, i
     // Live align runs on a different core
     u32 cost[MAX_NDY][MAX_NDX];  
     memset(cost, 0, sizeof cost);
-    int nx = x1 - x0;
-    for (int y = y0; y < y1; y++) {
-        const u8 *lr = L + y * sw + x0;
-        for (int dy = -dyR; dy <= dyR; dy++) {
-            const u8 *rr = R + (y - dy) * sw + x0;    // right pixel that lands on (x, y) is rr[-dx]
-            u32 *c = cost[dy + dyR] - minDx;
-            int dx = minDx;
-            for (; dx + 3 <= maxDx; dx += 4)
-                sadRow4(lr, rr - dx, nx, &c[dx]);
-            for (; dx <= maxDx; dx++)
-                c[dx] += sadRow(lr, rr - dx, nx);
-
-        }
+    CostJob cj = { L, R, sw, x0, x1 - x0, minDx, maxDx, dyR, y0, NULL };
+    if (!par) {
+        cj.cost = &cost;
+        costRows(0, y1 - y0, 0, &cj);
+    } else {
+        // One table per core 
+        static u32 part[WORKERS_SLOTS][MAX_NDY][MAX_NDX];
+        memset(part, 0, sizeof part);
+        cj.cost = part;
+        parallelFor(y1 - y0, 4, costRows, &cj);
+        for (int k = 0; k < WORKERS_SLOTS; k++)
+            for (int i = 0; i < MAX_NDY; i++)
+                for (int d = 0; d < MAX_NDX; d++) cost[i][d] += part[k][i][d];
     }
     u32 best = 0xFFFFFFFFu; int bdx = 0, bdy = 0;
     u64 total = 0; int count = 0;
@@ -228,6 +273,23 @@ static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y
     return c;
 }
 
+// Stacking shifts are independent, so we can split work over cores. r = radius around ( cx, cy ). Discard shifts beyond Lim
+typedef struct { const u8 *ref, *img; int sw, x0, x1, y0, y1, step, r, cx, cy, lim; u32 *out; } ShiftJob;
+static void shiftRows(int k0, int k1, int slot, void *arg)
+{
+    (void)slot;
+    const ShiftJob *j = (const ShiftJob *)arg;
+    int side = 2 * j->r + 1;
+    for (int k = k0; k < k1; k++) {
+        int sy = j->cy + k / side - j->r, sx = j->cx + k % side - j->r;
+        u32 c = 0;
+        if (sx < -j->lim || sx > j->lim || sy < -j->lim || sy > j->lim) { j->out[k] = 0; continue; }
+        for (int y = j->y0; y < j->y1; y += j->step)
+            c += sadRow(j->ref + y * j->sw + j->x0, j->img + (y - sy) * j->sw - sx + j->x0, j->x1 - j->x0);
+        j->out[k] = c;
+    }
+}
+
 void alignSetReference(const u16 *ref, int w, int h)
 {
     int ds = w / 160; if (ds < 1) ds = 1;
@@ -235,7 +297,7 @@ void alignSetReference(const u16 *ref, int w, int h)
     refW = w; refH = h; refDs = ds;
     refSw = w / ds; refSh = h / ds;
     GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   
-    downsampleLuma(ref, w, ds, refSw, refSh, stL);
+    downsampleLuma(ref, w, ds, refSw, refSh, stL, true);
     halve8(stL, refSw, refSh, stL2);
 }
 
@@ -244,7 +306,7 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     enum { MAX_R = 12 };   
     int ds = refDs, sw = refSw, sh = refSh;
     GSPGPU_InvalidateDataCache(img, (u32)refW * refH * 2);
-    downsampleLuma(img, refW, ds, sw, sh, stR);
+    downsampleLuma(img, refW, ds, sw, sh, stR, true);
 
     int r = maxShiftPx / ds;
     if (r < 2) r = 2;
@@ -260,11 +322,14 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     if (hx1 <= hx0 || hy1 <= hy0) return false;
     u32 best = 0xFFFFFFFFu; int cbx = 0, cby = 0;
     u64 total = 0; int count = 0;
+    static u32 coarse[(MAX_R + 2) * (MAX_R + 2)];
+    {
+        ShiftJob sj = { stL2, stR2, hw, hx0, hx1, hy0, hy1, 1, hr, 0, 0, hr, coarse };
+        parallelFor((2 * hr + 1) * (2 * hr + 1), 4, shiftRows, &sj);
+    }
     for (int sy = -hr; sy <= hr; sy++)
         for (int sx = -hr; sx <= hr; sx++) {
-            u32 c = 0;
-            for (int y = hy0; y < hy1; y++)
-                c += sadRow(stL2 + y * hw + hx0, stR2 + (y - sy) * hw - sx + hx0, hx1 - hx0);
+            u32 c = coarse[(sy + hr) * (2 * hr + 1) + sx + hr];
             total += c; count++;
             if (c < best) { best = c; cbx = sx; cby = sy; }
         }
@@ -275,10 +340,16 @@ bool alignToReference(const u16 *img, int maxShiftPx, float *dx, float *dy)
     static u32 cost[2 * MAX_R + 1][2 * MAX_R + 1];
     best = 0xFFFFFFFFu;
     int bdx = 0, bdy = 0;
+    // 5x5 window at once
+    u32 win[25];
+    {
+        ShiftJob sj = { stL, stR, sw, x0, x1, y0, y1, 2, 2, 2 * cbx, 2 * cby, r, win };
+        parallelFor(25, 2, shiftRows, &sj);
+    }
     for (int sy = 2 * cby - 2; sy <= 2 * cby + 2; sy++)
         for (int sx = 2 * cbx - 2; sx <= 2 * cbx + 2; sx++) {
             if (sx < -r || sx > r || sy < -r || sy > r) continue;
-            u32 c = shiftCost(stL, stR, sw, x0, x1, y0, y1, sx, sy);
+            u32 c = win[(sy - 2 * cby + 2) * 5 + sx - 2 * cbx + 2];
             cost[sy + r][sx + r] = c;
             if (c < best) { best = c; bdx = sx; bdy = sy; }
         }

@@ -16,12 +16,18 @@ static void ledSend(const MCU_InfoLedPattern *p)
     if (ledOk) MCUHWC_SetInfoLedPattern(p);
 }
 
+// Pattern sets to ticks per frame, and frame repeats
+static void ledBase(MCU_InfoLedPattern *p, u8 ticks, u8 repeats)
+{
+    memset(p, 0, sizeof *p);
+    p->animation.ticksPerFrame = ticks;
+    p->animation.numLastFrameRepeats = repeats;
+}
+
 static void off(void)
 {
     MCU_InfoLedPattern p;
-    memset(&p, 0, sizeof p);
-    p.animation.ticksPerFrame = 1;
-    p.animation.numLastFrameRepeats = 0xFF;
+    ledBase(&p, 1, 0xFF);
     ledSend(&p);
 }
 
@@ -29,10 +35,8 @@ static void off(void)
 static void pulse(u8 r, u8 g, u8 b, u32 periodMs)
 {
     MCU_InfoLedPattern p;
-    memset(&p, 0, sizeof p);
-    p.animation.ticksPerFrame = mcuTicksFromMs(periodMs / 32);
+    ledBase(&p, mcuTicksFromMs(periodMs / 32), 0);
     p.animation.frameTransitionDelay = p.animation.ticksPerFrame;   
-    p.animation.numLastFrameRepeats = 0;                           
     for (int i = 0; i < 32; i++) {
         int t = i < 16 ? i : 31 - i;                
         u32 lvl = 40 + (u32)t * 215 / 15;            
@@ -51,9 +55,7 @@ static void pulse(u8 r, u8 g, u8 b, u32 periodMs)
 static void blink(u8 r, u8 g, u8 b, u32 periodMs)
 {
     MCU_InfoLedPattern p;
-    memset(&p, 0, sizeof p);
-    p.animation.ticksPerFrame = mcuTicksFromMs(periodMs / 32);
-    p.animation.numLastFrameRepeats = 0;
+    ledBase(&p, mcuTicksFromMs(periodMs / 32), 0);
     for (int i = 0; i < 16; i++) { p.redPattern[i] = r; p.greenPattern[i] = g; p.bluePattern[i] = b; }
     ledSend(&p);
 }
@@ -65,9 +67,7 @@ static void blink(u8 r, u8 g, u8 b, u32 periodMs)
 static void flash(u8 r, u8 g, u8 b, int count, u32 flashMs)
 {
     MCU_InfoLedPattern p;
-    memset(&p, 0, sizeof p);
-    p.animation.ticksPerFrame = mcuTicksFromMs(flashMs / 2);
-    p.animation.numLastFrameRepeats = 0xFF;
+    ledBase(&p, mcuTicksFromMs(flashMs / 2), 0xFF);
     for (int i = 0; i < count && i * 2 < 31; i++) { p.redPattern[i * 2] = r; p.greenPattern[i * 2] = g; p.bluePattern[i * 2] = b; }
     ledSend(&p);
 }

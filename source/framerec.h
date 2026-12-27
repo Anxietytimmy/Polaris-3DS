@@ -21,6 +21,7 @@ typedef struct {
     Affine xf;             
     int outX0, outW;
     bool live;               
+    bool pack;               
 } RecSetup;
 
 bool recStart(const RecSetup *setup);  
@@ -41,8 +42,10 @@ bool recActive(void);
 
 int recCount(void);
 const RecSetup *recSetup(void);
-const u16 *recLeft(int i);
-const u16 *recRight(int i);
+typedef struct { const u16 *px; int pin, slot; u16 *own; } RecView;
+bool recView(int i, RecView *v);  
+void recViewEnd(RecView *v);
+bool recHas(int i);
 int recCam(int i);
 size_t recBytes(void);
 u32 recTimeUs(int i);

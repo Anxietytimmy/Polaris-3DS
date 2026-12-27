@@ -29,6 +29,8 @@ void renderSetStatus(const char *line1, const char *line2);
 // Upload images plus a 3D component if needed
 void renderUploadPicture(const u16 *pic, int w, int h, int eye);
 void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye);
+// Gives back linear, a whole ass megabyte
+void renderGalleryDone(void);   
 void renderGallery(int w, int h);
 
 #endif 

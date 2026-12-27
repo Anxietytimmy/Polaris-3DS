@@ -158,8 +158,8 @@ static void freePic(u16 *p, bool linear) { if (linear) linearFree(p); else free(
 static void animClose(void)
 {
     anim.stop = true;
-    if (anim.thread) { threadJoin(anim.thread, U64_MAX); threadFree(anim.thread); }
-    if (anim.reader) { threadJoin(anim.reader, U64_MAX); threadFree(anim.reader); }
+    threadEnd(&anim.thread);
+    threadEnd(&anim.reader);
     if (anim.f) fclose(anim.f);
     free(anim.ring);
     free(anim.canvas); free(anim.saved); free(anim.idx); free(anim.data);
@@ -651,11 +651,8 @@ static bool animOpen(const char *path, bool stereo, bool hfr, bool play)
     markDirty((Rect){ 0, 0, anim.w, anim.h });
 
     // Thread priority. Dec on C2 N3DS
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    s32 pr1 = prio < 0x3F ? prio + 1 : 0x3F, pr2 = pr1 < 0x3F ? pr1 + 1 : 0x3F;
-    anim.reader = threadCreate(readerFn, NULL, 8 * 1024, pr1, 1, false);
-    if (!anim.reader) anim.reader = threadCreate(readerFn, NULL, 8 * 1024, pr1, -2, false);
+    s32 pr1 = prioBelow(1), pr2 = prioBelow(2);
+    anim.reader = threadOn(readerFn, NULL, 8 * 1024, pr1, 1, false);
 
     // First frame 
     snprintf(anim.err, sizeof anim.err, "corrupt GIF");
@@ -769,7 +766,8 @@ bool galleryTick(void)
     return true;
 }
 
-void galleryClose(void) { thumbsIdle(); animClose(); }
+static void picCacheFree(void);
+void galleryClose(void) { thumbsIdle(); animClose(); picCacheFree(); renderGalleryDone(); }
 
 // Free slots
 static void freeNames(void)
@@ -839,13 +837,14 @@ static void galleryScan(void)
 
 // Converts picture data to textures
 // rgb = scrW width, uploads W x H region at column X0
-static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye)
+// Shrunk to fit as 565, return NULL if we're out of memory
+static u16 *shrinkPicture(const u8 *rgb, int scrW, int x0, int w, int h, int *outW, int *outH, int *outF)
 {
     int f = 1;
     while ((w / f) > TEX_W || (h / f) > TEX_H) f++;
     int ow = w / f, oh = h / f;
     u16 *pic = malloc((size_t)ow * oh * 2);
-    if (!pic) { snprintf(galErr, sizeof galErr, "Out of memory"); return; }
+    if (!pic) return NULL;
 
     u32 m = recip31((u32)(f * f));
     for (int y = 0; y < oh; y++)
@@ -860,11 +859,77 @@ static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye
             b = mulDiv(b, m);
             pic[y * ow + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         }
+    *outW = ow; *outH = oh; *outF = f;
+    return pic;
+}
+
+// Right eye first
+static void showPicture(u16 *const pic[2], int ow, int oh, int f)
+{
+    if (pic[1]) renderUploadPicture(pic[1], ow, oh, 1);
+    renderUploadPicture(pic[0], ow, oh, 0);
+    vImgW = ow; 
+    vImgH = oh; 
+    galShrink = f;
+}
+
+static void uploadPicture(const u8 *rgb, int scrW, int x0, int w, int h, int eye)
+{
+    int ow, oh, f;
+    u16 *pic = shrinkPicture(rgb, scrW, x0, w, h, &ow, &oh, &f);
+    if (!pic) { snprintf(galErr, sizeof galErr, "Out of memory"); return; }
     renderUploadPicture(pic, ow, oh, eye);  
     free(pic);
     vImgW = ow; 
     vImgH = oh; 
     galShrink = f;
+}
+
+// Cache the most recently loaded images in the gallery to avoid having to decode them again
+// Freed when closed, and not used when saving/GIFs are loaded
+#define PIC_CACHE_MAX   64
+#define PIC_KEEP_FREE   (8u * 1024 * 1024)   
+typedef struct { char *name; u16 *pic[2]; int ow, oh, f, origW, origH; long bytes; u32 used; } CachedPic;
+static CachedPic picCache[PIC_CACHE_MAX];
+static int picCacheN;
+static u32 picClock;
+
+static bool picCacheAllowed(void) { return recCount() == 0 && !recActive() && !gifBusy() && !photoBusy(); }
+
+static void picDrop(int i)
+{
+    free(picCache[i].name); free(picCache[i].pic[0]); free(picCache[i].pic[1]);
+    picCache[i] = picCache[--picCacheN];
+}
+
+static void picCacheFree(void) { while (picCacheN) picDrop(picCacheN - 1); }
+
+static bool picDropOldest(void)
+{
+    if (!picCacheN) return false;
+    int o = 0;
+    for (int i = 1; i < picCacheN; i++) if (picCache[i].used < picCache[o].used) o = i;
+    picDrop(o);
+    return true;
+}
+
+static CachedPic *picFind(const char *name)
+{
+    for (int i = 0; i < picCacheN; i++)
+        if (!strcmp(picCache[i].name, name)) { picCache[i].used = ++picClock; return &picCache[i]; }
+    return NULL;
+}
+
+// Keep shown pictures, or free the oldest one if we're out of room
+static void picKeep(const char *name, u16 *pic[2], int ow, int oh, int f, int origW, int origH, long bytes)
+{
+    char *n = picCacheAllowed() ? strdup(name) : NULL;
+    while (n && heapFreeBytes() < PIC_KEEP_FREE && picDropOldest()) {}
+    if (!n || heapFreeBytes() < PIC_KEEP_FREE || (picCacheN == PIC_CACHE_MAX && !picDropOldest())) {
+        free(n); free(pic[0]); free(pic[1]);
+        return;
+    }
+    picCache[picCacheN++] = (CachedPic){ n, { pic[0], pic[1] }, ow, oh, f, origW, origH, bytes, ++picClock };
 }
 
 void galleryInfoText(char *out, size_t n)
@@ -901,6 +966,52 @@ void galleryInfoText(char *out, size_t n)
 }
 
 
+// Path + file size
+static long photoPath(char *path, size_t n, const char *name)
+{
+    snprintf(path, n, PHOTO_DIR "/%s", name);
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : 0;
+}
+
+// Recorded frame, L/R view
+static void loadRec(int i, const u16 *L, const u16 *R)
+{
+    const RecSetup *su = recSetup();
+    bool hfr = su->mode == MODE_HFR;
+    // Get 2 frames to warp HFR
+    if (hfr && recCam(i)) { R = L; L = NULL; }
+    // Every time we lie awake
+    if (hfr || (R && su->mode != MODE_3D)) {
+        int pw, ph;
+        const char *suffix;
+        int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+        // Replicate lined up frames
+        u8 *pic = hfr ? hfrComposeRec(i, &pw, &ph) : photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
+        if (pic) {
+            galOrigW = pw; galOrigH = ph;
+            galBytes = (long)su->w * su->h * (hfr ? 2 : 4);
+            uploadPicture(pic, pw, 0, pw, ph, 0);
+            free(pic);
+            return;
+        }
+        // If we run out of memory, then only show one camera
+    }
+    // Unwarped frame
+    if (hfr) { if (!L) L = R; R = NULL; }
+
+    if (su->w > TEX_W || su->h > TEX_H) { snprintf(galErr, sizeof galErr, "Frame too big to show"); return; }
+
+    galOrigW = su->w; galOrigH = su->h;
+    galBytes = (long)su->w * su->h * 2 * (R ? 2 : 1);
+    galShrink = 1;
+    galStereo = su->mode == MODE_3D && R;
+    if (galStereo) { renderUploadPicture(R, su->w, su->h, 1); galOrigW = su->w * 2; }
+    renderUploadPicture(L, su->w, su->h, 0);
+    vImgW = su->w; vImgH = su->h;
+    return;
+}
+
 static void galleryLoad(int idx)
 {
     animClose();
@@ -908,54 +1019,25 @@ static void galleryLoad(int idx)
     vImgW = vImgH = 0;
     galStereo = false;
     galGif = false;
+    // Once a memory save arrived, free the memory they used
+    if (!picCacheAllowed()) picCacheFree();
     if (galCount == 0) return;
     int w, h, comp;
     u8 *rgb;
     if (isRec(galFiles[idx])) {
-        // Raw RGB565
+        // Unpack RGB565 
+        RecView v;
         int i = atoi(galFiles[idx] + 4);
-        const RecSetup *su = recSetup();
-        const u16 *L = recLeft(i), *R = recRight(i);
-        if (!L) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
-        bool hfr = su->mode == MODE_HFR;
-        // HFR, take two frames to warp
-        if (hfr && recCam(i)) { R = L; L = NULL; }
-        // Every time we lie awake
-        if (hfr || (R && su->mode != MODE_3D)) {
-            int pw, ph;
-            const char *suffix;
-            int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
-            // HFR: the same lined up frame the GIF gets
-            u8 *pic = hfr ? hfrComposeRec(i, &pw, &ph) : photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
-            if (pic) {
-                galOrigW = pw; galOrigH = ph;
-                galBytes = (long)su->w * su->h * (hfr ? 2 : 4);
-                uploadPicture(pic, pw, 0, pw, ph, 0);
-                free(pic);
-                return;
-            }
-            // If we run out of memory, then only show one camera
-        }
-        // HFR: the unwarped frame
-        if (hfr) { if (!L) L = R; R = NULL; }
-
-        if (su->w > TEX_W || su->h > TEX_H) { snprintf(galErr, sizeof galErr, "Frame too big to show"); return; }
-
-        galOrigW = su->w; galOrigH = su->h;
-        galBytes = (long)su->w * su->h * 2 * (R ? 2 : 1);
-        galShrink = 1;
-        galStereo = su->mode == MODE_3D && R;
-        if (galStereo) { renderUploadPicture(R, su->w, su->h, 1); galOrigW = su->w * 2; }
-        renderUploadPicture(L, su->w, su->h, 0);
-        vImgW = su->w; vImgH = su->h;
+        if (!recView(i, &v)) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
+        loadRec(i, v.px, recSetup()->both ? v.px + (size_t)recSetup()->w * recSetup()->h : NULL);
+        recViewEnd(&v);
         return;
     }
     if (isGifName(galFiles[idx])) {
+        picCacheFree();
         char path[96];
-        snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
-        struct stat st;
-        galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
-        bool stereo = strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d");
+        galBytes = photoPath(path, sizeof path, galFiles[idx]);
+        bool stereo = isStereoName(galFiles[idx]);
         // Saving a GIF needs the free RAM, so only show the first frame meanwhile
         bool hfr = strstr(galFiles[idx], "_HFR") != NULL;
         if (!animOpen(path, stereo, hfr, !gifBusy())) {
@@ -970,18 +1052,30 @@ static void galleryLoad(int idx)
         vImgW = anim.ow; vImgH = anim.oh;
         return;
     }
-    if (isRam(galFiles[idx])) {
-        // Decode straight from the copy in memory
-        const RamPhoto *rp = ramStoreFind(galFiles[idx] + 4);
-        if (!rp) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
-        galBytes = (long)rp->size;
-        rgb = stbi_load_from_memory(rp->data, (int)rp->size, &w, &h, &comp, 3);
-    } else {
-        char path[96];
-        snprintf(path, sizeof path, PHOTO_DIR "/%s", galFiles[idx]);
-        struct stat st;
-        galBytes = (stat(path, &st) == 0) ? (long)st.st_size : 0;
-        rgb = stbi_load(path, &w, &h, &comp, 3);
+    // Get shown data from memory
+    CachedPic *cp = picCacheAllowed() ? picFind(galFiles[idx]) : NULL;
+    if (cp) {
+        galOrigW = cp->origW; galOrigH = cp->origH;
+        galBytes = cp->bytes;
+        galStereo = cp->pic[1] != NULL;
+        showPicture(cp->pic, cp->ow, cp->oh, cp->f);
+        return;
+    }
+    // Give decoding priority over saved data
+    for (int tries = 0; ; tries++) {
+        if (isRam(galFiles[idx])) {
+            // Decode straight from the copy in memory
+            const RamPhoto *rp = ramStoreFind(galFiles[idx] + 4);
+            if (!rp) { snprintf(galErr, sizeof galErr, "No longer in RAM"); return; }
+            galBytes = (long)rp->size;
+            rgb = stbi_load_from_memory(rp->data, (int)rp->size, &w, &h, &comp, 3);
+        } else {
+            char path[96];
+            galBytes = photoPath(path, sizeof path, galFiles[idx]);
+            rgb = stbi_load(path, &w, &h, &comp, 3);
+        }
+        if (rgb || tries || !picCacheN) break;
+        picCacheFree();
     }
     if (!rgb) {
         snprintf(galErr, sizeof galErr, "Can't open: %.26s", stbi_failure_reason());
@@ -990,14 +1084,21 @@ static void galleryLoad(int idx)
     galOrigW = w; galOrigH = h;
 
     // Upload 3D data if the image is actually 3D, insane concept I know
-    galStereo = (strstr(galFiles[idx], "_3D") || strstr(galFiles[idx], "_3d")) && w >= 2;
-    if (galStereo) {
-        uploadPicture(rgb, w, w / 2, w / 2, h, 1);
-        uploadPicture(rgb, w, 0, w / 2, h, 0);
-    }   else {
-        uploadPicture(rgb, w, 0, w, h, 0);
+    galStereo = isStereoName(galFiles[idx]) && w >= 2;
+    int sw = galStereo ? w / 2 : w, ow = 0, oh = 0, f = 1;
+    u16 *pic[2] = { NULL, NULL };
+    for (int e = galStereo ? 1 : 0; e >= 0; e--) {
+        pic[e] = shrinkPicture(rgb, w, e ? w / 2 : 0, sw, h, &ow, &oh, &f);
+        while (!pic[e] && picDropOldest()) pic[e] = shrinkPicture(rgb, w, e ? w / 2 : 0, sw, h, &ow, &oh, &f);
     }
     stbi_image_free(rgb);
+    if (!pic[0] || (galStereo && !pic[1])) {
+        free(pic[0]); free(pic[1]);
+        snprintf(galErr, sizeof galErr, "Out of memory");
+        return;
+    }
+    showPicture(pic, ow, oh, f);
+    picKeep(galFiles[idx], pic, ow, oh, f, galOrigW, galOrigH, galBytes);
 }
 
 
