@@ -64,6 +64,8 @@ void recFrameBegun(void);
 int recSafeCount(void);
 // before n no longer needed. 
 void recConsume(int n);
+// Allow frames to get remaining heap
+void recLiveRamDone(void);
 // Cleanup recording
 bool recFinal(void);
 bool recLive(void);

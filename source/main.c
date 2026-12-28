@@ -31,6 +31,7 @@
 #include "irled.h"
 #include "hfr.h"
 #include "hfralign.h"
+#include "campump.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -78,7 +79,9 @@ static Handle camRecv[2] = {0, 0}; // Frame recieved events
 static u16 *armed[2], *ready[2];
 static bool armedRec[2], readyRec[2];   
 static bool fresh[2];
-static u16 *bufs[2][2]; 
+// 3rd buffer only made in dual modes
+static u16 *bufs[2][PUMP_BUFS];  
+static u32 camOverflows;
 static u32 unitBytes = 0;
 static int skipFrames[2];
 static u32 hfrPend[2], hfrSeq;
@@ -126,6 +129,7 @@ static int camRestarts;
 
 static void cancelReceive(void)
 {
+    pumpStop();
     for (int p = 0; p < 2; p++)
         if (camRecv[p]) {svcCloseHandle(camRecv[p]); camRecv[p] = 0; }
 }
@@ -133,6 +137,7 @@ static void cancelReceive(void)
 // Wait for transfers to finish
 static void finishReceives(void)
 {
+    pumpStop();
     Handle h[2];
     int n = 0;
     for (int p = 0; p < 2; p++) if (camRecv[p]) h[n++] = camRecv[p];
@@ -201,6 +206,34 @@ static void startPorts(u32 ports)
     CAMU_StartCapture(ports);
 }
 
+// Used in modes where 2 cameras -> one frame
+static bool pumpMode(const Settings *s) { return isDual(s) && s->mode != MODE_HFR; }
+
+// Third buffer, given back in the other modes. Cameras have to be off
+static void pumpBuffers(bool want)
+{
+    for (int p = 0; p < 2; p++) {
+        u16 **b = &bufs[p][PUMP_BUFS - 1];
+        if (want && !*b) {
+            *b = linearAlloc(MAX_CAM_W * MAX_CAM_H * 2);
+            if (*b) GSPGPU_InvalidateDataCache(*b, MAX_CAM_W * MAX_CAM_H * 2);
+        } else if (!want && *b) {
+            if (ready[p] == *b) { ready[p] = NULL; recPin(p, NULL); }
+            if (armed[p] == *b) { armed[p] = NULL; recPin(2 + p, NULL); }
+            recDiscard(*b);   // waits for the GPU
+            *b = NULL;
+        }
+    }
+}
+
+// Hand the running receives over
+static void pumpBegin(const Settings *s)
+{
+    if (!pumpMode(s)) return;
+    PumpSetup su = { bufs, armed, ready, camRecv, errEvent, skipFrames, (u32)SIZES[s->size].w * SIZES[s->size].h * 2, (s16)unitBytes };
+    pumpStart(&su);
+}
+
 // Call whenever any RES/FPS change occurs to reconfigure cameras
 static void restartStream(const Settings *s)
 {
@@ -217,6 +250,7 @@ static void restartStream(const Settings *s)
     waitCaptureIdle();
     CAMU_Activate(SELECT_NONE);
     STEP("restart: cameras stopped", 0, 0);
+    pumpBuffers(pumpMode(s));
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
     CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
@@ -246,6 +280,7 @@ static void restartStream(const Settings *s)
     hfrPend[0] = hfrPend[1] = 0;
     camEarly[0] = camEarly[1] =  false;
     if (s->mode == MODE_HFR) hfrReset(svcGetSystemTick());
+    pumpBegin(s);
     STEP("restart done", 0, 0);
 
 
@@ -270,6 +305,7 @@ static void recoverPort(const Settings *s, int p)
 static void recoverBoth(const Settings *s)
 {
     u32 ports = activePorts(s);
+    pumpStop();
     CAMU_StopCapture(ports);
     cancelReceive();
     waitCaptureIdle();
@@ -281,6 +317,7 @@ static void recoverBoth(const Settings *s)
         armNext(s, p);
     }
     CAMU_StartCapture(ports);
+    pumpBegin(s);
 }
 
 // Take frames and close port, rearm if frame is dropped
@@ -341,7 +378,21 @@ static char alignMsg[48] = "";
 enum { MSG_OTHER, MSG_HFR, MSG_LIVE };
 static int msgOwner = MSG_OTHER;
 static char msgOwned[sizeof alignMsg];
-static void claimMsg(int owner) { msgOwner = owner; memcpy(msgOwned, alignMsg, sizeof alignMsg); }
+// Hold messages above live align and HFR lines
+#define MSG_HOLD_MS 5000
+#define MSG_HOLD_FAIL_MS 10000
+static char msgHeld[sizeof alignMsg];
+static u64 msgHeldAt;
+static void claimMsg(int owner) { msgOwner = owner; memcpy(msgOwned, alignMsg, sizeof alignMsg); msgHeld[0] = '\0'; }
+// get time since last msg
+static bool statusFree(bool busy)
+{
+    if (busy) { msgHeld[0] = '\0'; return false; }
+    if (!alignMsg[0] || (msgOwner != MSG_OTHER && !strcmp(alignMsg, msgOwned))) return true;
+    u64 now = osGetTime();
+    if (strcmp(alignMsg, msgHeld)) { memcpy(msgHeld, alignMsg, sizeof alignMsg); msgHeldAt = now; }
+    return now - msgHeldAt >= (strstr(alignMsg, "failed") ? MSG_HOLD_FAIL_MS : MSG_HOLD_MS);
+}
 static void dropStaleMsg(const Settings *s, bool liveOn)
 {
     if (msgOwner != MSG_OTHER && strcmp(alignMsg, msgOwned)) msgOwner = MSG_OTHER;
@@ -519,6 +570,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_CAL: snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
     case M_SWAP: snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
     case M_FMT: snprintf(out, n, "%s", s->png ? "PNG (slow)" : "JPG"); break;
+    case M_JPGQ: snprintf(out, n, "%d", s->jpgQuality); break;
     case M_SHUTTER: snprintf(out, n, "%s", ON_OFF(s->shutter)); break;
     case M_SHOTALIGN: snprintf(out, n, "%s", s->alignOnShot ? "On (Dual mode)" : "Off"); break;
     case M_STACK: snprintf(out, n, "%s%s", STACKS[s->stack].name, !s->stack ? "" : s->mode == MODE_DUAL ? " (2 cams)" : s->mode == MODE_SINGLE ? "" : " (n/a)"); break;
@@ -550,6 +602,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_HFRALIGN: snprintf(out, n, "%s", ON_OFF(s->hfrAlign)); break;
     case M_LIVEGIF: snprintf(out, n, "%s", s->liveGif ? "On (to SD)" : "Off"); break;
     case M_RECPACK: snprintf(out, n, "%s", ON_OFF(s->recPack)); break;
+    case M_MONITOR: snprintf(out, n, "%s", ON_OFF(s->monitor)); break;
     case M_REMEMBER: snprintf(out, n, "%s", s->remember ? "On (saved on exit)" : "Off"); break;
 
     }
@@ -653,6 +706,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_CAL: s->calMode = wrap(s->calMode + dir, 3); computeLayout(s); return false;
     case M_SWAP: s->swapLR = !s->swapLR; return false;
     case M_FMT: s->png = !s->png; return false;
+    case M_JPGQ: s->jpgQuality = (u8)clampi(s->jpgQuality + dir, JPG_Q_MIN, JPG_Q_MAX); return false;
     case M_SHUTTER: s->shutter = !s->shutter; return false;
     case M_SHOTALIGN: s->alignOnShot = !s->alignOnShot; return false;
     case M_STACK: s->stack = wrap(s->stack + dir, NUM_STACKS); return false;
@@ -683,6 +737,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_HFRALIGN: s->hfrAlign = !s->hfrAlign; hfrAlignEnable(s->hfrAlign); return false;
     case M_LIVEGIF: s->liveGif = !s->liveGif; return false;
     case M_RECPACK: s->recPack = !s->recPack; return false;
+    case M_MONITOR: s->monitor = !s->monitor; return false;
     case M_REMEMBER: s->remember = !s->remember; return false;
     case M_IRLED:
         if (!irledSupported()) return false;
@@ -734,12 +789,69 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
              "GPU %5.1f%%  %5.2f ms  cmdbuf %3.0f%%\n"
              "VRAM %4lu / 6144 KB used\n"
              "Heap %5lu / %5lu KB used\n"
-             "Linear %5lu / %5lu KB used\n",
+             "Linear %5lu / %5lu KB used\n"
+             "Camera overflows %lu  skipped %lu\n",
              fps, cpuMs, cpuBusy < 0 ? 0 : cpuBusy, cores, gpuBusy, gpuMs, cmdBuf * 100.0f,
              (6144UL * 1024 - vramFree) / 1024,
              (unsigned long)mi.uordblks / 1024, (unsigned long)__ctru_heap_size / 1024,
-             linUsed / 1024, linSize / 1024);
+             linUsed / 1024, linSize / 1024, (unsigned long)camOverflows, (unsigned long)pumpDrops());
 
+}
+
+// Status mon, 100ms refresh
+#define MON_MS 100
+static struct {
+    u64 start, next;          // ticks, start 0 = not counting yet
+    u64 idle, work;
+    double gpuMs;
+    int frames;
+    u32 core[WORKERS_MAX + 1];
+} mon;
+static int monBattery = -1;   // 1s refresh, MCU is goofy
+static bool monNew = false;   // N3DS, 4 cores
+
+// Once per drawn frame
+static void monitorFrame(bool on, u64 now, u64 idle, u64 work, double gpuMs)
+{
+    if (!on) { mon.start = 0; renderSetMonitor(NULL); return; }
+    const u64 step = (u64)(MON_MS * CPU_TICKS_PER_MSEC);
+    mon.idle += idle; mon.work += work; mon.gpuMs += gpuMs; mon.frames++;
+    if (mon.start && now < mon.next) return;
+
+    u64 ticks = now - mon.start;
+    u32 core[WORKERS_MAX + 1] = { 0 };
+    const int cores = monNew ? 4 : 2;
+    for (int c = 1; c < cores; c++) core[c] = workersTicks(c);
+    // Skip markers after long stalls
+    if (mon.start && ticks < step * 10) {
+        char out[320];
+        size_t len = 0;
+        #define ADD(...) do { if (len < sizeof out) len += snprintf(out + len, sizeof out - len, __VA_ARGS__); } while (0)
+        ADD("CPU: (%3d%%", clampi((int)(100.5 - 100.0 * mon.idle / ticks), 0, 100));
+        for (int c = 1; c < cores; c++) {
+            s32 t = (s32)(core[c] - mon.core[c]);
+            if (workersHasCore(c)) ADD(",%3d%%", clampi((int)(100.0 * t / ticks + 0.5), 0, 100));
+            else ADD(", --%%");
+        }
+        ADD("), %5.2fms\n", (double)mon.work / CPU_TICKS_PER_MSEC / mon.frames);
+        ADD("GPU: %3d%%, %5.2fms, cmdbuf %3d%%\n", clampi((int)(100.0 * mon.gpuMs * CPU_TICKS_PER_MSEC / ticks + 0.5), 0, 100),
+            mon.gpuMs / mon.frames, (int)(C3D_GetCmdBufUsage() * 100.0f + 0.5f));
+        struct mallinfo mi = mallinfo();
+        ADD("VRAM: %lu/6144KB\n", (6144UL * 1024 - (unsigned long)vramSpaceFree()) / 1024);
+        ADD("Heap: %lu/%luKB\n", (unsigned long)mi.uordblks / 1024, (unsigned long)__ctru_heap_size / 1024);
+        ADD("Linear: %lu/%luKB\n", ((unsigned long)__ctru_linear_heap_size - (unsigned long)linearSpaceFree()) / 1024, (unsigned long)__ctru_linear_heap_size / 1024);
+        if (monBattery >= 0) ADD("Battery: %d%%", monBattery);
+        else ADD("Battery: --");
+        #undef ADD
+        renderSetMonitor(out);
+    }
+    // Stay on 100ms or start over if > 100ms
+    mon.next = mon.start && now - mon.next < step ? mon.next + step : now + step;
+    mon.start = now;
+    memcpy(mon.core, core, sizeof core);
+    mon.idle = mon.work = 0;
+    mon.gpuMs = 0.0;
+    mon.frames = 0;
 }
 
 // Last exits, avoids uncessarry calls
@@ -775,7 +887,8 @@ int main(void)
      Settings s = { .mode = MODE_SINGLE, .cam = 0, .size = 0, .rate = 0, .wb = 0, .exposure = 0,
                 .dist = 2, .fineX = 0, .calMode = 1,
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
-                .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true, .liveAlign = true };
+                .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true, .liveAlign = true,
+                .jpgQuality = JPG_Q_DEFAULT };
     // Load configs from a file, took me long enough
     bool remembered = configLoad(&s, canWide);
     if (s.mode == MODE_3D && !can3D) s.mode = MODE_SINGLE;
@@ -788,7 +901,9 @@ int main(void)
     irledInit(model != CFG_MODEL_N2DSXL);
     photoInit();
     thumbsInit();
-    renderSetBattery(ledBattery());
+    monBattery = ledBattery();
+    renderSetBattery(monBattery);
+    APT_CheckNew3DS(&monNew);
     if (remembered) {
         // Setup from config
         if (s.mode == MODE_3D) renderSetStereo(true, s.wide);
@@ -839,6 +954,8 @@ int main(void)
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
+    u64 monIdle = 0;   // idle since the last drawn frame
+    u64 battMs = 0;    // last battery read in the gallery
     double gpuMsTotal = 0.0;
     u64 recMsgMs = 0;
 
@@ -998,7 +1115,9 @@ int main(void)
 
             if (galleryTick()) refreshGalleryText();
             renderSetStereo(galleryIsStereo(), s.wide);
+            u64 g0 = svcGetSystemTick();
             renderBeginFrame();
+            u64 g1 = svcGetSystemTick();
             int gw = 0, gh = 0;
             galleryPictureSize(&gw, &gh);
             renderGallery(gw, gh);
@@ -1016,6 +1135,10 @@ int main(void)
                 }
             }
             renderEndFrame();
+            if (s.monitor && osGetTime() - battMs >= 1000) { battMs = osGetTime(); monBattery = ledBattery(); renderSetBattery(monBattery); }
+            u64 g2 = svcGetSystemTick();
+            monitorFrame(s.monitor, g2, monIdle + (g1 - g0), g2 - g1, C3D_GetDrawingTime());
+            monIdle = 0;
 
             // Load after "Loading..." is on screen
             if (galPending) {
@@ -1081,7 +1204,8 @@ int main(void)
         // wait for a frame or a buffer error on whichever ports are running
         Handle wait[4];
         int kind[4], port[4], n = 0;   // 0 if error, 1 otherwise
-        if (isDual(&s)) {
+        if (pumpOn()) { wait[n] = pumpEvent(); kind[n] = 1; port[n] = 0; n++; }
+        else if (isDual(&s)) {
             for (int p = 0; p < 2; p++) { wait[n] = camRecv[p]; kind[n] = 1; port[n] = p; n++; }
             for (int p = 0; p < 2; p++) { wait[n] = errEvent[p]; kind[n] = 0; port[n] = p; n++; }
         } else {
@@ -1111,6 +1235,7 @@ int main(void)
         }
         u64 woke = svcGetSystemTick();
         idleTicks += woke - w0;
+        monIdle += woke - w0;
         u64 wake = early >= 0 ? camEarlyTick[early] : woke;
         STEP("wait done, r %d which %d", (int)r, (int)which);
         if (vblankDue) goto hfrShow;
@@ -1140,11 +1265,14 @@ int main(void)
         }
 
  
+        if (pumpOn() && pumpError() >= 0) { kind[which] = 0; port[which] = pumpError(); }
+
         // buffer errors force a restart/recalibration
         if (kind[which] == 0) {                
             STEP("buffer error, port %d", port[which], 0);
             svcClearEvent(errEvent[port[which]]);
             gifCamTrouble();
+            camOverflows++;
             if (s.mode == MODE_HFR) hfrBufferError();
             // Restart if enough errors are reached.
             if (++camErrors >= CAM_ERRORS_RESTART) {
@@ -1163,10 +1291,22 @@ int main(void)
         // Once a frame gets here, load into another buffer
         p = port[which];
         STEP("frame from port %d", p, 0);
+        if (pumpOn()) {
+            u16 *was[2] = { ready[0], ready[1] };
+            if (!pumpTake()) continue;
+            for (int k = 0; k < 2; k++) {
+                // Left over from recording in another mode
+                if (readyRec[k]) { recDiscard(was[k]); readyRec[k] = false; }
+                recPin(k, ready[k]);
+                fresh[k] = true;
+            }
+        }
         lastFrameMs = osGetTime();
         if (camRestarts) liveAlignLog("camera: frames back after %d restarts", camRestarts, 0);
         camErrors = camRestarts = 0;
-        if (camEarly[p]) {
+        if (pumpOn()) {
+            // Both taken above
+        } else if (camEarly[p]) {
             // Already taken by hfrService
             camEarly[p] = false;
         } else if (!frameIn(&s, p)) continue;
@@ -1181,7 +1321,8 @@ int main(void)
             hfrPend[p] = ++hfrSeq;
             fresh[0] = fresh[1] = false;
             // Leave recording messages alone
-            if (hfrFrame(p, wake) && !recActive() && !recPending) { hfrStatusText(alignMsg, sizeof alignMsg); claimMsg(MSG_HFR); }
+            bool lineFree = statusFree(recActive() || recPending || (recLive() && gifBusy()));
+            if (hfrFrame(p, wake) && lineFree) { hfrStatusText(alignMsg, sizeof alignMsg); claimMsg(MSG_HFR); }
 
         } else {
 
@@ -1205,10 +1346,12 @@ int main(void)
             int l = firstPort(&s);
             const u16 *L = liveOn ? ready[l] : NULL;
             const u16 *R = liveOn ? ready[l ^ 1] : NULL;
-            char before[sizeof alignMsg];
-            memcpy(before, alignMsg, sizeof alignMsg);
-            if (liveAlignUpdate(&s, L, R, liveOn, alignMsg, sizeof alignMsg)) computeLayout(&s);
-            if (strcmp(before, alignMsg)) claimMsg(MSG_LIVE);
+            char live[sizeof alignMsg] = "";
+            if (liveAlignUpdate(&s, L, R, liveOn, live, sizeof live)) computeLayout(&s);
+            if (liveOn && statusFree(recActive() || recPending || stacking || (recLive() && gifBusy())) && live[0]) {
+                memcpy(alignMsg, live, sizeof alignMsg);
+                claimMsg(MSG_LIVE);
+            }
             dropStaleMsg(&s, liveOn);
         }
         STEP("live update done", 0, 0);
@@ -1353,8 +1496,11 @@ int main(void)
         // Then everythings alright
         u64 f0 = svcGetSystemTick();
         STEP("frame begin", 0, 0);
+        renderCamTextures(&s);
         if (hp >= 0) renderBeginFrameNow();
+        else if (pumpOn()) renderBeginFrameReady();
         else renderBeginFrame();
+        pumpRelease();
         recFlushCopies();
         hfrService(&s, hp);
         u64 f1 = svcGetSystemTick();
@@ -1391,7 +1537,10 @@ int main(void)
  
         idleTicks += f1 - f0;
         workTicks += t1 - f1;
-        gpuMsTotal += C3D_GetDrawingTime();
+        double gpuMs = C3D_GetDrawingTime();
+        gpuMsTotal += gpuMs;
+        monitorFrame(s.monitor, t1, monIdle + (f1 - f0), t1 - f1, gpuMs);
+        monIdle = 0;
 
 
         //Fps counter
@@ -1409,7 +1558,8 @@ int main(void)
                        frames ? gpuMsTotal / frames : 0.0,
                        C3D_GetCmdBufUsage(), tick - lastTick);
             refreshInfo(&s);
-            renderSetBattery(ledBattery());
+            monBattery = ledBattery();
+            renderSetBattery(monBattery);
             frames = 0;
             lastFps = now;
             lastTick = tick;
@@ -1438,7 +1588,7 @@ int main(void)
     svcCloseHandle(errEvent[1]);
     camExit();
     for (int p = 0; p < 2; p++)
-        for (int b = 0; b < 2; b++)
+        for (int b = 0; b < PUMP_BUFS; b++)
             linearFree(bufs[p][b]);
     exitBase();
     return 0;

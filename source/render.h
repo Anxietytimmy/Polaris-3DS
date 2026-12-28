@@ -13,15 +13,23 @@ void renderSetStereo(bool on, bool wide);
 
 void renderBeginFrame(void);
 void renderBeginFrameNow(void);
+// same as begin frame, just without vblank
+void renderBeginFrameReady(void);
 void renderEndFrame(void);
 void renderBeginUi(void);
 
 void renderUploadFrame(const u16 *cam, int eye);
+// Picks where the camera textures live
+void renderCamTextures(const Settings *s);
 void renderSetHfrCam(int cam);
+// tmp and half can be NULL if renderShrinkInVram
+bool renderShrinkInVram(void);
 void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *half, u16 *out);
 void renderFrame(const Settings *s);
 // Battery charge
 void renderSetBattery(int pct);
+// Status monitor
+void renderSetMonitor(const char *text);
 // False on the slab
 bool renderCanWide(void);
 void renderSetStatus(const char *line1, const char *line2);

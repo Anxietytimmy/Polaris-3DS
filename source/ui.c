@@ -53,9 +53,9 @@ static const int TAB_ITEMS[NUM_PAGES][MAX_ROWS] = {
     { M_AE, M_EXP, M_WB, M_NOISE, M_STACK, M_CLEARRAM, -1 },
     { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
     { -1, -1, -1, -1, -1, -1, -1 },
-    { M_SAVERAM, M_FMT, M_RAW, M_SHUTTER, M_REMEMBER, -1, -1 },
+    { M_SAVERAM, M_FMT, M_JPGQ, M_RAW, M_SHUTTER, M_REMEMBER, -1 },
     { M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIFCLEAR, M_HFRALIGN, -1, -1 },
-    { M_WIDE, M_FBVIEW, -1, -1, -1, -1, -1 },
+    { M_WIDE, M_FBVIEW, M_MONITOR, -1, -1, -1, -1 },
     { M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1, -1, -1 },
 };
 static bool inSub(int t) { return t >= NUM_TABS; }
@@ -118,6 +118,7 @@ static bool rowShown(const Settings *s, int item)
 {
     if (item == M_IRLED) return irledSupported();
     if (item == M_WIDE) return renderCanWide();
+    if (item == M_JPGQ) return !s->png;
     if (item == M_DIST || item == M_FINEX) return isStereo(s) || s->mode == MODE_HFR;
     return true;
 }
@@ -287,10 +288,52 @@ static void cellPos(int i, float *x, float *y)
     *y = GRID_Y0 + (i / THUMB_COLS) * CELL_H + CELL_PAD_Y;
 }
 
+// JPG quality slider, the only row that reacts to holding and not just presses
+#define SLIDE_X 172
+#define SLIDE_W 96
+#define SLIDE_DELAY 400   // ms held before the d-pad repeats
+#define SLIDE_REPEAT 60
+static bool sliding = false;
+static u64 slideNext = 0;
+
+static UiAction slideTo(const Settings *s, int px)
+{
+    const int range = JPG_Q_MAX - JPG_Q_MIN;
+    int q = JPG_Q_MIN + (clampi(px - SLIDE_X, 0, SLIDE_W) * range + SLIDE_W / 2) / SLIDE_W;
+    UiAction a = { UI_NONE, 0, 0 };
+    if (q == s->jpgQuality) return a;
+    dirty = true;
+    a.kind = UI_CHANGE; a.item = M_JPGQ; a.dir = q - s->jpgQuality;
+    return a;
+}
+
+static UiAction slideHeld(const Settings *s)
+{
+    UiAction a = { UI_NONE, 0, 0 };
+    u32 held = hidKeysHeld();
+    if (!(held & KEY_TOUCH)) sliding = false;
+    if (tab != SUB_SAVING || !rowShown(s, M_JPGQ)) { sliding = false; return a; }
+    if (sliding) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        return slideTo(s, tp.px);
+    }
+    int dir = (held & KEY_RIGHT) ? +1 : (held & KEY_LEFT) ? -1 : 0;
+    if (!dir || focus < 0 || rowItem(s, tab, focus) != M_JPGQ) return a;
+    u64 now = osGetTime();
+    if (now < slideNext) return a;
+    slideNext = now + SLIDE_REPEAT;
+    dirty = true;
+    a.kind = UI_CHANGE; a.item = M_JPGQ; a.dir = dir;
+    return a;
+}
+
 UiAction uiCameraInput(const Settings *s, u32 kDown)
 {
     UiAction a = { UI_NONE, 0, 0 };
-    if (!kDown) return a;
+    if (!kDown) return slideHeld(s);
+    sliding = false;
+    slideNext = osGetTime() + SLIDE_DELAY;
     fixState(s);
     int vis[NUM_PAGES], nv = visibleTabs(vis);
     int rows = rowCount(s, tab);
@@ -324,6 +367,11 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
                 return a;
             }
             int item = rowItem(s, tab, r);
+            if (item == M_JPGQ) {
+                if (px < SLIDE_X - 10) return a;
+                sliding = true;   // follow intput
+                return slideTo(s, px);
+            }
             char val[48];
             valueFn(s, item, val, sizeof val);
             bool onOff = !strncmp(val, "On", 2) || !strcmp(val, "Off");
@@ -517,6 +565,16 @@ void uiDrawCamera(const Settings *s)
             snprintf(val, sizeof val, "%s", INFO_NAMES[infoPage < NUM_INFO ? infoPage : 0]);
         } else {
             int item = rowItem(s, tab, r);
+            if (item == M_JPGQ) {
+                float cy = y + rh * 0.5f, fill = (float)SLIDE_W * (s->jpgQuality - JPG_Q_MIN) / (JPG_Q_MAX - JPG_Q_MIN);
+                text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
+                C2D_DrawRectSolid(SLIDE_X, cy - 2, 0.5f, SLIDE_W, 4, COL_BTN);
+                C2D_DrawRectSolid(SLIDE_X, cy - 2, 0.5f, fill, 4, COL_FOCUS);
+                C2D_DrawCircleSolid(SLIDE_X + fill, cy, 0.5f, 6, COL_TEXT);
+                valueFn(s, item, val, sizeof val);
+                text(val, 306, ty, 0.5f, COL_TEXT, 2, 28);
+                continue;
+            }
             text(MENU_LABELS[item], 14, ty, 0.5f, COL_DIM, 0, 150);
             valueFn(s, item, val, sizeof val);
         }

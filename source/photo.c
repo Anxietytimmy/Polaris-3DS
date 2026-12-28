@@ -17,6 +17,7 @@
 #include "thumbs.h"
 #include "px565.h"
 #include "hfralign.h"
+#include "imgenc.h"
 
 // Image encoder
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -31,6 +32,7 @@
 typedef struct {
     int mode, w, h, num;
     bool png;
+    int quality;     // JPG
     u16 *left, *right;
     Affine xf;
     int outW;
@@ -221,10 +223,45 @@ typedef struct {
     const u16 *alpha;    
 } ResampleJob;
 
+// Make sure to hold one frame for threads, prevents running out of memory when saving in 3D
+static __thread struct { u8 *p; size_t cap; bool on, used; } keep;
+
+void picHold(bool on)
+{
+    if (!on) { picTrim(); keep.p = NULL; keep.used = false; }
+    keep.on = on;
+}
+
+void picTrim(void)
+{
+    if (keep.p && !keep.used) { free(keep.p); keep.p = NULL; }
+}
+
+u8 *picAlloc(size_t n)
+{
+    if (!keep.on) return malloc(n);
+    if (keep.p && !keep.used && n > keep.cap) picTrim();
+    if (keep.p) {
+        if (keep.used) return malloc(n);
+        keep.used = true;
+        return keep.p;
+    }
+    keep.p = malloc(n);
+    keep.cap = n;
+    keep.used = keep.p != NULL;
+    return keep.p;
+}
+
+void picFree(u8 *p)
+{
+    if (p && p == keep.p) keep.used = false;
+    else free(p);
+}
+
 // Output (ow x h RGB) -> split load on cores
 static u8 *runRows(ResampleJob *rj, int ow, int h, int chunk, RangeFn fn)
 {
-    rj->rgb = malloc((size_t)ow * h * 3);
+    rj->rgb = picAlloc((size_t)ow * h * 3);
     if (!rj->rgb) return NULL;
     rowsDone = 0;
     parallelFor(h, chunk, fn, rj);
@@ -480,19 +517,19 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
     u64 te = svcGetSystemTick();
     int ok;
     if (j->png) {
-        // Build PNGs in stb
+        // imgenc
         int len = 0;
-        stbi_write_force_png_filter = 1;
-        stbi_write_png_compression_level = 6;
-        m.data = stbi_write_png_to_mem(rgb, w * 3, w, h, 3, &len);
+        m.data = pngEncode(rgb, w, h, 6, &len);
         ok = m.data != NULL && len > 0;
         m.size = m.cap = ok ? (size_t)len : 0;
         progBytes = (u32)m.size;
     } else {
         // Start near final size to save an extra copy as buffer grows
-        size_t guess = (size_t)w * h * 3 / 4 + 4096;
+        size_t guess = (size_t)w * h * 3 / (j->quality > 95 ? 2 : 4) + 4096;
         if ((m.data = malloc(guess))) m.cap = guess;
-        ok = stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, 92);
+        ok = jpgEncode(memWrite, &m, w, h, rgb, j->quality);
+        // Its row buffers may have been what was in the way, stb needs none
+        if (ok && m.fail && m.data) { m.size = 0; m.fail = false; ok = stbi_write_jpg_to_func(memWrite, &m, w, h, 3, rgb, j->quality); }
     }
     saveT[1].encode += msSince(te);
     if (!ok || m.fail) { free(m.data); return false; }
@@ -623,6 +660,7 @@ static void jobSettings(const Settings *s)
 {
     job.ram = s->saveRam == SAVE_RAM;
     job.post = s->post;
+    job.quality = s->jpgQuality;
     job.raw = s->raw && !job.ram;
 }
 

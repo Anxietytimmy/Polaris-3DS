@@ -449,12 +449,43 @@ static bool lzwSmall(void)
     return small;
 }
 
-// Sub blocks of 255 bytes
-typedef struct { Out *o; int n; } Blk;
+// Built in outbuut buffers when data can actually fit
+typedef struct { Out *o; u8 *d; int n; } Blk;
+static void blkBegin(Blk *b)
+{
+    Out *o = b->o;
+    b->n = 0;
+    b->d = o->blk;
+    if (o->err) return;
+    if (!o->buf && wr.on) { o->buf = wrGetBuf(); o->len = 0; }
+    if (o->buf && GIF_BUF - o->len >= 256) b->d = o->buf + o->len + 1;
+}
+static void blkEnd(Blk *b)
+{
+    Out *o = b->o;
+    if (b->d == o->blk) { flushBlk(o, b->n); return; }
+    if (!b->n) return;
+    b->d[-1] = (u8)b->n;
+    o->len += (size_t)b->n + 1;
+    if (o->len == GIF_BUF) outFlush(o);
+}
 static inline void blkPut(Blk *b, u8 v)
 {
-    b->o->blk[b->n++] = v;
-    if (b->n == 255) { flushBlk(b->o, 255); b->n = 0; }
+    b->d[b->n++] = v;
+    if (b->n == 255) { blkEnd(b); blkBegin(b); }
+}
+
+// n bytes of p moved up by na bits (1-7), acc holds previous bits
+static u32 joinBits(u8 *d, const u8 *p, size_t n, u32 acc, int na)
+{
+    const int up = 32 - na;
+    for (; n >= 4; n -= 4, p += 4, d += 4) {
+        u32 v = load32(p), t = acc | v << na;
+        __builtin_memcpy(d, &t, 4);
+        acc = v >> up;
+    }
+    for (; n; n--) { acc |= (u32)*p++ << na; *d++ = (u8)acc; acc >>= 8; }
+    return acc;
 }
 
 // Join strips
@@ -462,29 +493,21 @@ static void lzwJoin(Out *o, const LzwJob *j)
 {
     u8 minSize = 8;
     outBytes(o, &minSize, 1);
-    Blk b = { o, 0 };
+    Blk b = { o, NULL, 0 };
+    blkBegin(&b);
     u32 acc = 0;
     int na = 0;
     for (int s = 0; s < j->strips; s++) {
         const u8 *p = j->bits + j->off[s];
         size_t full = j->nbits[s] / 8;
         int rem = (int)(j->nbits[s] % 8);
-        if (!na) {
-            // Byte align to run once
-            while (full) {
-                size_t k = (size_t)(255 - b.n);
-                if (k > full) k = full;
-                memcpy(o->blk + b.n, p, k);
-                b.n += (int)k; p += k; full -= k;
-                if (b.n == 255) { flushBlk(o, 255); b.n = 0; }
-            }
-        } else {
-            for (size_t k = 0; k < full; k++) {
-                acc |= (u32)p[k] << na;
-                blkPut(&b, (u8)acc);
-                acc >>= 8;
-            }
-            p += full;
+        while (full) {
+            size_t k = (size_t)(255 - b.n);
+            if (k > full) k = full;
+            if (na) acc = joinBits(b.d + b.n, p, k, acc, na);
+            else memcpy(b.d + b.n, p, k);
+            b.n += (int)k; p += k; full -= k;
+            if (b.n == 255) { blkEnd(&b); blkBegin(&b); }
         }
         if (rem) {
             acc |= ((u32)*p & ((1u << rem) - 1)) << na;
@@ -493,7 +516,7 @@ static void lzwJoin(Out *o, const LzwJob *j)
         }
     }
     if (na) blkPut(&b, (u8)acc);
-    flushBlk(o, b.n);
+    blkEnd(&b);
     u8 end = 0;
     outBytes(o, &end, 1);
 }
@@ -526,8 +549,38 @@ static void halve(u8 *rgb, int w, int h)
     for (int y = 0; y < hh; y++) {
         const u8 *a = rgb + (size_t)(2 * y) * w * 3, *b = a + (size_t)w * 3;
         u8 *o = rgb + (size_t)y * hw * 3;
-        for (int x = 0; x < hw; x++, a += 6, b += 6, o += 3)
-            for (int c = 0; c < 3; c++) o[c] = (u8)((a[c] + a[c + 3] + b[c] + b[c + 3] + 2) >> 2);
+        for (int x = 0; x < hw; x++, a += 6, b += 6, o += 3) {
+            // 2 pixels are 6 bytes, the second load starts at 2 so it never goes past them
+            u32 a0 = load32(a), a1 = load32(a + 2) >> 8, b0 = load32(b), b1 = load32(b + 2) >> 8;
+            u32 rb = addLo16(addLo16(addLo16(addLo16(0x00020002u, a0), a1), b0), b1);
+            u32 g = addHi16(addHi16(addHi16(addHi16(2, a0), a1), b0), b1);
+            o[0] = (u8)(rb >> 2); o[1] = (u8)((g & 0xFFFF) >> 2); o[2] = (u8)(rb >> 18);
+        }
+    }
+}
+
+// Don't build full size frames first, saves us about 6x the memory for fuck all reason
+typedef struct { const u16 *src; int stride, hw; u8 *out; } HalfJob;
+static void halfRows(int y0, int y1, int slot, void *arg)
+{
+    (void)slot;
+    const HalfJob *j = (const HalfJob *)arg;
+    const int hw = j->hw, st = j->stride;
+    u32 k8 = BLEND_K8, k4 = BLEND_K4;
+    __asm__("" : "+r"(k8), "+r"(k4));
+    for (int y = y0; y < y1; y++) {
+        const u16 *a = j->src + (size_t)(2 * y) * st;
+        u8 *o = j->out + (size_t)y * hw * 3;
+        for (int x = 0; x < hw; x++, a += 2, o += 3) {
+            if (GIF_PLD && !(x & 7)) { __builtin_prefetch(a + 48); __builtin_prefetch(a + st + 48); }
+            u32 p = load32(a), q = load32(a + st);
+            u32 r = wide5(p >> 8 & k8) + wide5(q >> 8 & k8);
+            u32 g = wide6(p >> 3 & k4) + wide6(q >> 3 & k4);
+            u32 b = wide5(p << 3 & k8) + wide5(q << 3 & k8);
+            o[0] = (u8)(((r & 0xFFFF) + (r >> 16) + 2) >> 2);
+            o[1] = (u8)(((g & 0xFFFF) + (g >> 16) + 2) >> 2);
+            o[2] = (u8)(((b & 0xFFFF) + (b >> 16) + 2) >> 2);
+        }
     }
 }
 
@@ -537,7 +590,9 @@ typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; RecView
 
 static void srcFree(FrameSrc *fs)
 {
-    free(fs->rgb);
+    if (fs->rgb) picFree(fs->rgb);
+    // Keep trimming if no more images are built
+    else picTrim();  
     hfrRowsEnd(fs->rows);
     if (fs->view.px) recViewEnd(&fs->view);
     fs->rgb = NULL;
@@ -771,17 +826,66 @@ static void emitFrame(Out *o, const u8 *idx, int w, Rect4 r, int delay, u8 *bits
     lzw(o, idx, w, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, bits);
 }
 
+// Take a recorded frame already in image, not used in HFR as it lacks combination or warping
+static const u16 *plainSrc(int part, const u16 *L, const u16 *R)
+{
+    const RecSetup *su = recSetup();
+    int m = su->mode;
+    if (m == MODE_HFR || !L || ((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) return NULL;
+    bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
+    return two && part ? R : L;
+}
+// Source frame for tonemapping GIF
+static const u16 *directSrc(int part, const u16 *L, const u16 *R)
+{
+    return gifHalf || postActive(&gifPost) ? NULL : plainSrc(part, L, R);
+}
+static const char *plainSuffix(int part, const u16 *R)
+{
+    int m = recSetup()->mode;
+    if (!R || (m != MODE_ALIGN && m != MODE_FB)) return "";
+    return part ? (m == MODE_FB ? "_F" : "_R") : (m == MODE_FB ? "_B" : "_L");
+}
+// Cam1 frame in HFR, only needs its crop
+static bool hfrCam1(int i)
+{
+    const RecSetup *su = recSetup();
+    return su->mode == MODE_HFR && !recCam(i) && su->outX0 >= 0 && su->outW <= su->w && su->outW > su->outX0;
+}
+// 1/2 frame from rec, NULL if we need to built it first
+static u8 *halfFrame(int part, int i, int *w, int *h, const char **suffix)
+{
+    const RecSetup *su = recSetup();
+    RecView v;
+    if (!recView(i, &v)) return NULL;
+    const u16 *L = NULL, *R = NULL;
+    viewLR(&v, &L, &R);
+    u8 *out = NULL;
+    int sw = su->w;
+    const u16 *src = plainSrc(part, L, R);
+    const char *name = plainSuffix(part, R);
+    if (L && hfrCam1(i)) { src = L + su->outX0; sw = su->outW - su->outX0; name = "_HFR"; }
+    int hw = sw / 2, hh = su->h / 2;
+    if (src && hw && hh && (out = picAlloc((size_t)hw * hh * 3))) {
+        HalfJob j = { src, su->w, hw, out };
+        parallelFor(hh, 8, halfRows, &j);
+        *w = hw; *h = hh; *suffix = name;
+    }
+    if (v.px) recViewEnd(&v);
+    return out;
+}
 
 // Finished frame for GIF
 static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 {
     const RecSetup *su = recSetup();
-    u8 *rgb;
-    if (su->mode == MODE_HFR) {
+    u8 *rgb = gifHalf ? halfFrame(part, i, w, h, suffix) : NULL;
+    const bool halved = rgb != NULL;
+    if (!halved && su->mode == MODE_HFR) {
         // Align cam2 frames with cam1 when HFR is enabled
         rgb = hfrComposeRec(i, w, h);
         *suffix = "_HFR";
-    } else {
+    } else if (!halved) {
         RecView v;
         const u16 *L = NULL, *R = NULL;
         if (recView(i, &v)) viewLR(&v, &L, &R);
@@ -789,28 +893,17 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
         if (v.px) recViewEnd(&v);
     }
     if (!rgb) { gifFail("no RAM for frame", i); return NULL; }
-    if (gifHalf) { 
+    if (gifHalf && !halved) {
         halve(rgb, *w, *h);
         *w /= 2;
         *h /= 2;
     }
     if (postActive(&gifPost) && !postProcess(rgb, *w, *h, &gifPost, NULL)) {
-        free(rgb);
+        picFree(rgb);
         gifFail("no RAM for filters", i);
         return NULL;
     }
     return rgb;
-}
-
-// Source frame for tonemapping GIF, not used in HFR
-static const u16 *directSrc(int part, const u16 *L, const u16 *R)
-{
-    if (gifHalf || postActive(&gifPost)) return NULL;
-    const RecSetup *su = recSetup();
-    int m = su->mode;
-    if (m == MODE_HFR || !L || ((m == MODE_3D || m == MODE_DUAL || (m == MODE_FB && gifFbSide)) && R)) return NULL;
-    bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
-    return two && part ? R : L;
 }
 
 // Source frame, avoid building it
@@ -823,7 +916,7 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
         // Kept in fs while src points into it
         if (recView(i, &fs->view)) viewLR(&fs->view, &L, &R);
         int m = su->mode;
-        if (m == MODE_HFR && L && !recCam(i) && su->outX0 >= 0 && su->outW <= su->w && su->outW > su->outX0) {
+        if (L && hfrCam1(i)) {
             fs->src = L; fs->stride = su->w; fs->x0 = su->outX0;
             *w = su->outW - su->outX0; *h = su->h; *suffix = "_HFR";
             return true;
@@ -837,10 +930,9 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
             return fs->rows != NULL;
         }
         if (directSrc(part, L, R)) {
-            bool two = (m == MODE_ALIGN || m == MODE_FB) && R;
             fs->src = directSrc(part, L, R); fs->stride = su->w; fs->x0 = 0;
             *w = su->w; *h = su->h;
-            *suffix = two ? (part ? (m == MODE_FB ? "_F" : "_R") : (m == MODE_FB ? "_B" : "_L")) : "";
+            *suffix = plainSuffix(part, R);
             return true;
         }
         if (fs->view.px) recViewEnd(&fs->view);
@@ -1051,7 +1143,7 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
     if (!rgb) return false;
 
     GifFile g;
-    if (!gifOpen(&g, part, pal, rgb, w, h, suffix, false)) { free(rgb); return false; }
+    if (!gifOpen(&g, part, pal, rgb, w, h, suffix, false)) { picFree(rgb); return false; }
     bool good = true;
     for (int i = 0; i < n && good && !g.o.err; i++) {
         if (gifStop) { good = false; break; }
@@ -1062,7 +1154,7 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
         gifPut(&g, i, &fs, delays[i]);
         srcFree(&fs);
     }
-    free(rgb);
+    picFree(rgb);
     return gifClose(&g, good);
 }
 
@@ -1079,7 +1171,7 @@ static bool histFrames(u32 *hist, int part, int n, int fStep, int step, bool liv
             u8 *rgb = live ? liveBuild(part, i, &w, &h, &suffix) : buildFrame(part, i, &w, &h, &suffix);
             if (!rgb) return false;
             histAddRGB(hist, rgb, w, h);
-            free(rgb);
+            picFree(rgb);
         }
         return live || !gifStop;
     }
@@ -1109,6 +1201,7 @@ static void gifWorker(void *arg)
     bool ok = n > 0 && delays && hist && cols && pal;
     if (ok) makeDelays(delays, n);
     P = pal;
+    picHold(true);
     pipeStart(1);
 
     for (int part = 0; ok && part < gifParts; part++) {
@@ -1122,6 +1215,7 @@ static void gifWorker(void *arg)
         ok = writeGif(part, pal, delays, n);
     }
     pipeStop();
+    picHold(false);
     free(delays); free(hist); free(cols); free(pal);
     gifMs = msSince(t0);
     gifState = ok ? GIF_DONE : gifStop ? GIF_STOPPED : GIF_FAILED;
@@ -1182,6 +1276,7 @@ static void liveWorker(void *arg)
     u8 *rgb0[2] = { NULL, NULL };
     bool ok = pals && gf && hist && cols && (!hfr || est);
     if (!ok) gifFail("no RAM to start", -1);
+    picHold(true);
     pipeStart(parts);
 
     // Palette from the first frames
@@ -1210,8 +1305,9 @@ static void liveWorker(void *arg)
         ok = rgb0[part] && gifOpen(&gf[part], part, &pals[part], rgb0[part], w, h, suffix, true);
         if (!ok) gifFail("no RAM for GIF buffers", -1);
         // Let go of F0 once its written
-        if (parts > 1) { free(rgb0[part]); rgb0[part] = NULL; }
+        if (parts > 1) { picFree(rgb0[part]); rgb0[part] = NULL; }
     }
+    recLiveRamDone();
 
     // Frames, same delays as makeDelays one frame at a time
     u32 shownCs = 0;
@@ -1322,10 +1418,11 @@ static void liveWorker(void *arg)
     workersAllow(~0u);
 
     for (int part = 0; gf && part < parts; part++) {
-        free(rgb0[part]);
+        picFree(rgb0[part]);
         if (!gifClose(&gf[part], ok)) ok = false;
     }
     pipeStop();
+    picHold(false);
     recConsume(recCount());
     free(pals); free(gf); free(hist); free(cols); free(est);
     gifMs = msSince(t0);

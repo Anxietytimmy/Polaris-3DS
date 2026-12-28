@@ -3,6 +3,7 @@
 #ifndef POLARIS_SETTINGS_H
 #define POLARIS_SETTINGS_H
 
+#include "simd.h"
 #include <3ds.h>
 #include <malloc.h>
 #include <string.h>
@@ -20,12 +21,12 @@
 
 // Options
 // What camera is active. Either Outer L/R or innter cam
-typedef struct{ const char *name; u32 select; u32 port; u32 color; } CamOpt;
+typedef struct{ const char *name; u32 select; u32 port; } CamOpt;
 static const CamOpt CAMS[] = 
 {
-    { "Outer 1", SELECT_OUT1, PORT_CAM1, 0xFF5050 }, //Red Badge
-    { "Outer 2", SELECT_OUT2, PORT_CAM2, 0xFFA000 }, //Amber Badge
-    { "Inner", SELECT_IN1, PORT_CAM1, 0x00A0FF }, //Blue
+    { "Outer 1", SELECT_OUT1, PORT_CAM1 },
+    { "Outer 2", SELECT_OUT2, PORT_CAM2 },
+    { "Inner", SELECT_IN1, PORT_CAM1 },
 };
 
 #define NUM_CAMS (int)(sizeof(CAMS) / sizeof(CAMS[0]))
@@ -126,6 +127,11 @@ typedef struct {
 } PostOpts;
 
 
+// JPG quality slider
+#define JPG_Q_MIN 50
+#define JPG_Q_MAX 100
+#define JPG_Q_DEFAULT 92
+
 // Settings
 typedef struct {
     int  mode, cam, size, rate, wb;
@@ -146,20 +152,22 @@ typedef struct {
     bool liveGif;    // Write GIF while its being recorded
     bool recPack;    // Compress frames in memory
     bool remember;   // Settings saved to file
+    u8 jpgQuality;   // JPG_Q_MIN to JPG_Q_MAX
+    bool monitor;    // Performance numbers in place of the battery
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
     M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR,
-    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_COUNT };
+    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_JPGQ, M_MONITOR, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames"
+    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames", "JPG quality", "Status monitor"
 };
 
 // Small helper functions
@@ -178,7 +186,17 @@ static inline size_t heapFreeBytes(void)
 // 1/2 size 8b img, 2x2 average (used for luma in align)
 static inline void halveRow(const u8 *r0, const u8 *r1, int hw, u8 *d)
 {
-    for (int x = 0; x < hw; x++)
+    int x = 0;
+    // 2 averages per pair of words
+    for (; x + 2 <= hw; x += 2) {
+        u32 a, b;
+        __builtin_memcpy(&a, r0 + 2 * x, 4);
+        __builtin_memcpy(&b, r1 + 2 * x, 4);
+        u32 s = addHi16(addLo16(addHi16(addLo16(0x00020002u, a), a), b), b) >> 2;
+        d[x] = (u8)s;
+        d[x + 1] = (u8)(s >> 16);
+    }
+    for (; x < hw; x++)
         d[x] = (u8)((r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2);
 }
 static inline void halve8(const u8 *src, int sw, int sh, u8 *dst)

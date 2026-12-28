@@ -44,6 +44,8 @@ int  workersStart(int core, void (*fn)(void *), void *arg);
 bool workersBusy(int core);             
 void workersWait(int core);  
 
+// Ticks a core has spent working
+u32 workersTicks(int core);
 // Bottom screen tasks
 void workersStatsText(char *out, size_t n, u64 elapsedTicks);
 

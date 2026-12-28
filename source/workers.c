@@ -18,6 +18,8 @@ typedef struct {
     void (*task)(void *);
     void *taskArg;
     volatile u32 busyTicks;   
+    // Start of the running task, 0 = none
+    volatile u32 startTick;
     volatile u32 taskSeq, doneSeq;
     // 1 = handed off, 2 running, 3 cancelled
     volatile int pfState;
@@ -106,9 +108,12 @@ static void workerMain(void *arg)
             }
         }
         u64 t0 = svcGetSystemTick();
+        __atomic_store_n(&w->startTick, (u32)t0 | 1u, __ATOMIC_RELEASE);
         if (mode == 1) runChunks(slot, slowCore(w->core));
         else if (mode == 2 && w->task) w->task(w->taskArg);
-        __atomic_fetch_add(&w->busyTicks, (u32)(svcGetSystemTick() - t0), __ATOMIC_RELAXED);
+        // Cleared first, a reader in between comes up short and not double
+        __atomic_store_n(&w->startTick, 0u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&w->busyTicks, (u32)(svcGetSystemTick() - t0), __ATOMIC_RELEASE);
         if (mode == 2) __atomic_store_n(&w->doneSeq, w->taskSeq, __ATOMIC_RELEASE);
         w->mode = 0;
         // Sync results, then signal completion
@@ -296,6 +301,19 @@ void workersWait(int core)
 }
 
 
+u32 workersTicks(int core)
+{
+    Worker *w = findCore(core);
+    if (!w) return 0;
+    u32 start, busy;
+    // Read again if the task ended in between
+    do {
+        busy = __atomic_load_n(&w->busyTicks, __ATOMIC_ACQUIRE);
+        start = __atomic_load_n(&w->startTick, __ATOMIC_ACQUIRE);
+    } while (busy != __atomic_load_n(&w->busyTicks, __ATOMIC_ACQUIRE));
+    return start ? busy + ((u32)svcGetSystemTick() - start) : busy;
+}
+
 void workersStatsText(char *out, size_t n, u64 elapsedTicks)
 {
     size_t len = 0;
@@ -303,7 +321,9 @@ void workersStatsText(char *out, size_t n, u64 elapsedTicks)
     for (int core = 1; core <= WORKERS_MAX; core++) {
         Worker *w = findCore(core);
         if (!w) continue;
-        u32 t = __atomic_exchange_n(&w->busyTicks, 0u, __ATOMIC_RELAXED);
+        static u32 last[WORKERS_MAX + 1];
+        u32 at = workersTicks(core), t = at - last[core];
+        if ((s32)t < 0) t = 0; else last[core] = at;
         int pct = elapsedTicks ? (int)(100.0 * t / (double)elapsedTicks + 0.5) : 0;
         if (len < n) len += snprintf(out + len, n - len, " c%d %3d%%", core, pct);
     }

@@ -136,11 +136,12 @@ static bool gpuSize(int w, int h, int *ds)
 
 static bool gpuBuffers(void)
 {
-    if (!gpuTmp) gpuTmp = linearAlloc(GPU_TMP_BYTES);
-    if (!gpuHalf) gpuHalf = linearAlloc(GPU_HALF_BYTES);
+    bool tmp = LIVE_DEBUG_LOG || !renderShrinkInVram();
+    if (tmp && !gpuTmp) gpuTmp = linearAlloc(GPU_TMP_BYTES);
+    if (tmp && !gpuHalf) gpuHalf = linearAlloc(GPU_HALF_BYTES);
     for (int e = 0; e < 2; e++)
         if (!gpuOut[e]) gpuOut[e] = linearAlloc(GPU_OUT_BYTES + GPU_GUARD);
-    return gpuTmp && gpuHalf && gpuOut[0] && gpuOut[1];
+    return (!tmp || (gpuTmp && gpuHalf)) && gpuOut[0] && gpuOut[1];
 }
 
 

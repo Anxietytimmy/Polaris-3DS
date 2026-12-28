@@ -27,6 +27,7 @@ static const Field FIELDS[] = {
     F("noise",       T_BOOL, noise, 0, 1),
     F("swaplr",      T_BOOL, swapLR, 0, 1),
     F("png",         T_BOOL, png, 0, 1),
+    F("jpgquality",  T_U8,   jpgQuality, JPG_Q_MIN, JPG_Q_MAX),
     F("lowlight",    T_INT,  stack, 0, NUM_STACKS - 1),
     F("shutter",     T_BOOL, shutter, 0, 1),
     F("alignonshot", T_BOOL, alignOnShot, 0, 1),
@@ -46,6 +47,7 @@ static const Field FIELDS[] = {
     F("hfralign",    T_BOOL, hfrAlign, 0, 1),
     F("livegif",     T_BOOL, liveGif, 0, 1),
     F("recpack",     T_BOOL, recPack, 0, 1),
+    F("monitor",     T_BOOL, monitor, 0, 1),
 };
 #undef F
 #define NUM_FIELDS (int)(sizeof FIELDS / sizeof FIELDS[0])

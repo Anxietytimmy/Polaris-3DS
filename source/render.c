@@ -13,6 +13,7 @@
 #include "vshader_shbin.h"
 #include "previewfx.h"
 #include "framerec.h"
+#include "monfont.h"
 
 static bool canWide = true;
 static bool can3D = true;
@@ -46,6 +47,14 @@ static C3D_RenderTarget *targetR = NULL;
 static bool stereoOn = false;
 // Wait for textures to be done as to not overwrite currently drawn frames
 static C3D_Tex tex[2]; // [eye]
+static C3D_Tex vtex[2];         // same for the cameras, in VRAM
+static bool camVram = false, camTried = false;
+static bool stageDirty = false;
+static u32 camSize[2];          // picture in the camera texture, w << 16 | h
+static void gpuDrain(void);
+static void camTexFree(void);
+static void fxFree(void);
+static bool statusReady(void);
 static u16 *staging; //camera frame
 static float screenW = 400.0f;
 static u32 *cmdStart = NULL;
@@ -56,7 +65,8 @@ static bool uiDrawn = false;
 // Live sharpen and dither
 // Made when needed, eats about 1MB of VRAM (We peak at 4.2MB/6, so its "fine")
 #define FX_TW 256
-#define FX_TH 1024
+#define FX_TH 1024         
+static int fxH = FX_TH;
 #define NUM_FX 3
 #define FX_A 0
 static C3D_Tex fxTex[NUM_FX];
@@ -76,6 +86,19 @@ static C3D_RenderTarget *stTarget = NULL;
 static bool stTried = false, stDirty = false, stShown = false;
 static C2D_TextBuf stBuf = NULL;
 static char stLine[2][64];
+
+// Status monitor
+#define MON_TW 256
+#define MON_TH 64
+#define MON_PAD 3
+#define MON_LINE 9
+static C3D_Tex monTex;
+static C3D_Tex icTex;
+static int icState = 0;   // 1 = ready, -1 = no memory
+static int monState = 0;       // 1 = ready, -1 = no memory
+static bool monDirty = false;
+static int monW = 0, monH = 0;
+static char monText[320];
 
 // Flush a much smaller area per ui refresh
 static u8 *c2dLo, *c2dHi;
@@ -109,6 +132,9 @@ void renderSetStereo(bool on, bool wide)
     if (on) 
     {
         if (stereoOn) return;
+        // free screens to make sure they fit before anything
+        camTexFree();  
+        fxFree();
         gfxSetWide(false);
         createTarget(false);
         gfxSet3D(true);
@@ -117,6 +143,8 @@ void renderSetStereo(bool on, bool wide)
         stereoOn = true;
     }   else {
         if (!stereoOn && renderIsWide() == (wide && canWide)) return ;
+        camTexFree();
+        fxFree();
             if (stereoOn) {
                 C3D_RenderTargetDelete(targetR);
                 targetR = NULL;
@@ -171,6 +199,31 @@ void renderGalleryDone(void)
     if (camStaging && staging) { linearFree(staging); staging = NULL; }
 }
 
+// Last vblank
+static Thread vbThread = NULL;
+static volatile bool vbQuit = false;
+static volatile u32 vbTick[2];
+static u64 endTick = 0;
+static void vbMain(void *arg)
+{
+    (void)arg;
+    while (!vbQuit) {
+        gspWaitForEvent(GSPGPU_EVENT_VBlank0, true);
+        vbTick[0] = (u32)svcGetSystemTick();
+        gspWaitForEvent(GSPGPU_EVENT_VBlank1, true);
+        vbTick[1] = (u32)svcGetSystemTick();
+    }
+}
+
+static void vbStop(void)
+{
+    if (!vbThread) return;
+    vbQuit = true;
+    threadJoin(vbThread, U64_MAX);
+    threadFree(vbThread);
+    vbThread = NULL;
+}
+
 void renderInit(bool wide, bool allowWide, bool allow3D)
 {
     canWide = allowWide;
@@ -199,6 +252,8 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     }
 
     createTarget(wide && canWide);
+    // Ensure space behind is enough for 800px/3D
+    void *hold = renderIsWide() || !(canWide || can3D) ? NULL : vramAllocAt(TOP_H * 400 * 4, (u32)target->frameBuf.colorBuf < OS_VRAM_VADDR + OS_VRAM_SIZE / 2 ? VRAM_ALLOC_A : VRAM_ALLOC_B);
 
     // Bottom screen 2D
     void *lo = linearAlloc(0x80);
@@ -210,8 +265,12 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
     bottom = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     C3D_RenderTargetSetOutput(bottom, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
 
+    if (hold) vramFree(hold);
+
     // Ensure camera VRAM area is only made if enough space is avalible, if not, fall back to linear
-    u32 later = NUM_FX * FX_TW * FX_TH * 4 + ST_TW * ST_TH * 4 + 128 * 1024;
+    // Make sure stats go first
+    statusReady();
+    u32 later = NUM_FX * FX_TW * FX_TH * 4 + 128 * 1024;
     if (allow3D && !targetR) later += TOP_H * 400 * 4;
     if (allowWide && !(wide && canWide)) later += TOP_H * 400 * 4;
     if (vramSpaceFree() >= CAM_STAGING_BYTES + later) {
@@ -227,9 +286,13 @@ void renderInit(bool wide, bool allowWide, bool allow3D)
 
 void renderExit(void)
 {
+    vbStop();
+    camTexFree();
     if (stTarget) { C3D_RenderTargetDelete(stTarget);
     C3D_TexDelete(&stTex); stTarget = NULL; }
     if (stBuf) { C2D_TextBufDelete(stBuf); stBuf = NULL;}
+    if (monState > 0) { C3D_TexDelete(&monTex); monState = 0; }
+    if (icState > 0) { C3D_TexDelete(&icTex); icState = 0; }
     for (int i = 0; i < NUM_FX; i++)
         if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
@@ -247,29 +310,94 @@ void renderExit(void)
 }
 
 // Convert rows to textures if they are in use by the camera or pictures
-static void stageToTex(const u16 *stage, int h, int eye)
+static void stageToTex(const u16 *stage, int h, C3D_Tex *t)
 {
     int rows = (h + 7) & ~7;
     if (rows > TEX_H) rows = TEX_H;
-    u16 *out = (u16 *)tex[eye ? 1 : 0].data + (size_t)(TEX_H - rows) * TEX_W;
+    u16 *out = (u16 *)t->data + (size_t)(TEX_H - rows) * TEX_W;
     C3D_SyncDisplayTransfer((u32 *)stage, GX_BUFFER_DIM(TEX_W, rows), (u32 *)out, GX_BUFFER_DIM(TEX_W, rows), TEXTURE_TRANSFER_FLAGS);
 }
 
 // copy textures with the GPU instead of having the CPU poorly pretend it can
-static void gpuToTex(const u16 *src, int stride, int h, u16 *stage, int eye)
+static void gpuToTex(const u16 *src, int stride, int h, u16 *stage, C3D_Tex *t)
 {
     u32 rowUnits = (u32)(stride * 2) / 16;
     u32 gapUnits = (u32)((TEX_W - stride) * 2) / 16;
     C3D_SyncTextureCopy((u32 *)src, GX_BUFFER_DIM(rowUnits, 0), (u32 *)stage, GX_BUFFER_DIM(rowUnits, gapUnits), (u32)stride * h * 2, GX_TRANSFER_RAW_COPY(1));
-    stageToTex(stage, h, eye);
+    stageToTex(stage, h, t);
+}
+// Put camera pictures in VRAM if there's room
+static C3D_Tex *camTex(int eye) { return camVram ? &vtex[eye] : &tex[eye]; }
+
+// Black outside of the picture, bilinear filtering reads a bit past its edge
+static void camTexClear(C3D_Tex *t)
+{
+    if (camVram) C3D_SyncMemoryFill((u32 *)t->data, 0, (u32 *)((u8 *)t->data + t->size), GX_FILL_TRIGGER | GX_FILL_16BIT_DEPTH, NULL, 0, NULL, 0);
+    else { memset(t->data, 0, t->size); C3D_TexFlush(t); }
 }
 
 // Copy cam frame into texture
-// eye: 0 = left / single camera, 1 = right camera. Goes into the current texture set.
+// eye: 0 = left / single camera, 1 = right camera.
 void renderUploadFrame(const u16 *cam, int eye)
 {
+    const u32 w = (u32)view.camW, h = (u32)view.camH;
+    eye = eye ? 1 : 0;
+    C3D_Tex *t = camTex(eye);
+    if (camSize[eye] != (w << 16 | h)) {
+        camSize[eye] = w << 16 | h;
+        camTexClear(t);
+        stageDirty = true;
+    }
+    if (camStaging && w % 32 == 0 && h % 8 == 0 && w >= 64 && w <= TEX_W && h <= MAX_CAM_H) {
+        // Tile in VRAM, then only copy its size
+        u16 *out = (u16 *)t->data + (size_t)(TEX_H - h) * TEX_W;
+        C3D_SyncDisplayTransfer((u32 *)cam, GX_BUFFER_DIM(w, h), (u32 *)camStaging, GX_BUFFER_DIM(w, h), TEXTURE_TRANSFER_FLAGS);
+        // A row of tiles is w * 8 * 2 bytes, in units of 16
+        C3D_SyncTextureCopy((u32 *)camStaging, GX_BUFFER_DIM(w, 0), (u32 *)out, GX_BUFFER_DIM(w, TEX_W - w), w * h * 2, GX_TRANSFER_RAW_COPY(1));
+        stageDirty = true;
+        return;
+    }
+    if (camStaging && stageDirty) {
+        C3D_SyncMemoryFill((u32 *)camStaging, 0, (u32 *)((u8 *)camStaging + CAM_STAGING_BYTES), GX_FILL_TRIGGER | GX_FILL_16BIT_DEPTH, NULL, 0, NULL, 0);
+        stageDirty = false;
+    }
     u16 *stage = camStaging ? camStaging : staging;
-    if (stage) gpuToTex(cam, (int)view.camW, (int)view.camH, stage, eye);
+    if (stage) gpuToTex(cam, (int)w, (int)h, stage, t);
+}
+
+static void camTexFree(void)
+{
+    camTried = false;
+    if (!camVram) return;
+    gpuDrain();
+    camVram = false;
+    for (int e = 0; e < 2; e++) { C3D_TexDelete(&vtex[e]); camSize[e] = 0; }
+}
+
+static void fxFree(void)
+{
+    for (int i = 0; i < NUM_FX; i++) {
+        if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
+        fxTried[i] = false;
+    }
+}
+
+// 800px may run out of memory, but if not render outside of frames
+void renderCamTextures(const Settings *s)
+{
+    const bool wide = renderIsWide();
+    if (wide && (s->post.denoise > 0 || s->post.sharpen > 0 || previewDitherDraws(&s->post) > 0)) { camTexFree(); return; }
+    if (camTried || !camStaging) return;
+    camTried = true;
+    if (wide) fxFree();
+    if (!C3D_TexInitVRAM(&vtex[0], TEX_W, TEX_H, GPU_RGB565)) return;
+    if (!C3D_TexInitVRAM(&vtex[1], TEX_W, TEX_H, GPU_RGB565)) { C3D_TexDelete(&vtex[0]); return; }
+    for (int e = 0; e < 2; e++) {
+        C3D_TexSetFilter(&vtex[e], GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&vtex[e], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        camSize[e] = 0;
+    }
+    camVram = true;
 }
 
 static float texV(float py) { return py / TEX_H; }
@@ -390,18 +518,50 @@ static void useTexture(bool textured)
 // Whole camera frame into a display rectangle 
 static void texRect(int eye, float x, float y, float w, float h)
 {
-    C3D_TexBind(0, &tex[eye]);
+    C3D_TexBind(0, camTex(eye));
     rect(x, y, w, h, view.camW / TEX_W, texV(view.camH), 0xFFFFFF, 1.0f);
 }
 
-// Cam indicators
+// Cam indicators 
+#define IC_TW 256
+#define IC_TH 32
+#define IC_TOP 2          // Screen row of the first texture row
+#define IC_ROWS 16
+#define IC_IND_X 160      // Indicators start here, battery at 0
+static u32 icKey = 0;
+static int icBattX, icBattW;   // Screen pixels
+static int icOff;              // Screen x to texture x
+
+// Tile bits
+static const u8 SWZ[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
+
+// Rectangle in whole screen pixels, 
+static void ink(float x, float y, float w, float h, u32 rgb, u32 a)
+{
+    int x0 = (int)x + icOff, x1 = (int)(x + w) + icOff, y0 = (int)y - IC_TOP, y1 = (int)(y + h) - IC_TOP;
+    if (x0 < 0) x0 = 0;
+    if (x1 > IC_TW) x1 = IC_TW;
+    if (y0 < 0) y0 = 0;
+    if (y1 > IC_TH) y1 = IC_TH;
+    for (int r = y0; r < y1; r++) {
+        int ty = IC_TH - 1 - r;   
+        u32 *row = (u32 *)icTex.data + (ty >> 3) * (IC_TW * 8) + (SWZ[ty & 7] << 1);
+        for (int c = x0; c < x1; c++) row[(c >> 3) * 64 + SWZ[c & 7]] = rgb << 8 | a;
+    }
+}
+static void inkQuad(float x, float y, float w, float h, u32 rgb) { ink(x, y, w, h, rgb, 255); }
+
+#define IND_SIZE 10
+#define IND_STEP 12
 static void drawIndicators(const Settings *s, float px)
 {
-    for (int k = 0; k < NUM_CAMS; k++) {
-        bool lit = s->mode == MODE_FB ? (CAMS[k].select == SELECT_IN1 || CAMS[k].select == SELECT_OUT2)
-        : isDual(s) ? (CAMS[k].select != SELECT_IN1) : (k == s->cam);
-        u32 c = lit ? CAMS[k].color : 0x283228;
-        quad((6 + k * 15) * px, 6.0f, 12.0f * px, 12.0f, c);
+    const u32 left = s->swapLR ? SELECT_OUT2 : SELECT_OUT1, right = s->swapLR ? SELECT_OUT1 : SELECT_OUT2;
+    const struct { u32 select, color; } IND[3] = { { left, 0x50D050 }, { SELECT_IN1, 0x00A0FF }, { right, 0xFF5050 } };
+    for (int k = 0; k < 3; k++) {
+        u32 cam = IND[k].select;
+        bool lit = s->mode == MODE_FB ? (cam == SELECT_IN1 || cam == SELECT_OUT2)
+        : isDual(s) ? (cam != SELECT_IN1) : (cam == CAMS[s->cam].select);
+        inkQuad((6 + k * IND_STEP) * px, 6.0f, IND_SIZE * px, IND_SIZE, lit ? IND[k].color : 0x283228);
     }
 }
 
@@ -413,35 +573,38 @@ void renderSetBattery(int pct) { battPct = pct > 100 ? 100 : pct; }
 
 static const char *const GLYPH[11][5] = {
     { "###", "#.#", "#.#", "#.#", "###" },   // 0
-    { ".#.", "##.", ".#.", ".#.", "###" },   // 1
+    { "..#", ".##", "..#", "..#", "..#" },   // 1
     { "###", "..#", "###", "#..", "###" },   // 2
     { "###", "..#", "###", "..#", "###" },   // 3
     { "#.#", "#.#", "###", "..#", "..#" },   // 4
     { "###", "#..", "###", "..#", "###" },   // 5
     { "###", "#..", "###", "#.#", "###" },   // 6
-    { "###", "..#", ".#.", ".#.", ".#." },   // 7
+    { "###", "..#", "..#", "..#", "..#" },   // 7
     { "###", "#.#", "###", "#.#", "###" },   // 8
     { "###", "#.#", "###", "..#", "###" },   // 9
     { "#.#", "..#", ".#.", "#..", "#.#" },   // %
 };
 static const char *const BATT_TXT[3] = {
     " _____  ",
-    "|     |=",
-    "|_____|= ",
+    "|     !=",
+    "|_____!= ",
 };
 // Use slashes per PX value
-#define BATT_SLASHES 8
+#define BATT_SLASHES 7
 #define SLASH_STEP 3
-#define SLASH_X0 4
+#define SLASH_ROWS 7
+#define SLASH_X0 3
 // Corner slashes
-#define BOX_X0 3
-#define BOX_X1 31
-#define CH_W 5     
-static const char *const CH_UNDER[5] = { ".....", ".....", ".....", ".....", "#####" };
-static const char *const CH_PIPE[5]  = { "..#..", "..#..", "..#..", "..#..", "..#.." };
-static const char *const CH_SLASH[9] = { "....#", "....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#....", "#...." };
-static const char *const CH_EQ[5]    = { ".....", "###..", ".....", "###..", "....." };
-#define DIGIT_CELL 2.0f
+#define BOX_X0 2
+#define BOX_X1 25
+#define CH_W 4
+static const char *const CH_UNDER[CH_W] = { "....", "....", "....", "####" };
+static const char *const CH_PIPE[CH_W]  = { ".#..", ".#..", ".#..", ".#.." };
+static const char *const CH_PIPER[CH_W] = { "..#.", "..#.", "..#.", "..#." };   
+static const char *const CH_SLASH[SLASH_ROWS] = { "...#", "...#", "..#.", "..#.", ".#..", ".#..", "#..." };
+static const char *const CH_EQ[CH_W]    = { ".##.", "....", ".##.", "...." };
+#define DIGIT_W 5
+static const float DIGIT_AT[6] = { 0, 2, 3, 5, 6, 8 };
 
 // Rows from x (400px)
 static void artRows(const char *const *rows, int n, float x, float y, float px, u32 rgb, float cell)
@@ -451,23 +614,30 @@ static void artRows(const char *const *rows, int n, float x, float y, float px, 
             if (rows[r][c] != '#') { c++; continue; }
             int c0 = c;
             while (rows[r][c] == '#') c++;
-            quad((x + c0 * cell) * px, y + r * cell, (c - c0) * cell * px, cell, rgb);
+            inkQuad((x + c0 * cell) * px, y + r * cell, (c - c0) * cell * px, cell, rgb);
         }
+}
+
+static void drawDigit(const char *const *rows, float x, float y, float px, u32 rgb)
+{
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < 3; c++)
+            if (rows[r][c] == '#') inkQuad((x + DIGIT_AT[c]) * px, y + DIGIT_AT[r], (DIGIT_AT[c + 1] - DIGIT_AT[c]) * px, DIGIT_AT[r + 1] - DIGIT_AT[r], rgb);
 }
 
 // One slash, text x x0, 1 px in 800
 // sx0 is screen resolution
 static void drawSlash(float iconX, int sx0, float sy, float px, u32 rgb)
 {
-    for (int r = 0; r < 9; r++) {
+    for (int r = 0; r < SLASH_ROWS; r++) {
         if (px > 1.5f) {
-            int sx = sx0 + 8 - r;
+            int sx = sx0 + SLASH_ROWS - 1 - r;
             if (sx < 2 * BOX_X0 || sx > 2 * BOX_X1 + 1) continue;
-            quad(iconX * px + sx, sy + r, 1.0f, 1.0f, rgb);
+            inkQuad(iconX * px + sx, sy + r, 1.0f, 1.0f, rgb);
         } else {
             int ax = sx0 + (int)(strchr(CH_SLASH[r], '#') - CH_SLASH[r]);
             if (ax < BOX_X0 || ax > BOX_X1) continue;
-            quad((iconX + ax) * px, sy + r, px, 1.0f, rgb);
+            inkQuad((iconX + ax) * px, sy + r, px, 1.0f, rgb);
         }
     }
 }
@@ -477,7 +647,7 @@ static const char *const *charGlyph(char ch)
     switch (ch) {
     case '_': return CH_UNDER;
     case '|': return CH_PIPE;
-    case '/': return CH_SLASH;
+    case '!': return CH_PIPER;
     case '=': return CH_EQ;
     default:  return NULL;
     }
@@ -486,23 +656,26 @@ static const char *const *charGlyph(char ch)
 static void drawBattery(float px)
 {
     if (battPct < 0) return;
-    // 3 rows of 5px from y
+    // 3 rows of 4px from y
+    bool wide = px > 1.5f;
     const float y = 4.0f, right = 400.0f - 6.0f;
     const int cols = (int)strlen(BATT_TXT[1]);
-    const float iconW = cols * CH_W, glyphW = 3 * DIGIT_CELL, gap = DIGIT_CELL;
+    const float iconW = cols * CH_W, glyphW = DIGIT_W, gap = wide ? 1.5f : 2.0f;
     // R->L, then digits
     int g[4], n = 0, v = battPct;
     g[n++] = 10;
     do { g[n++] = v % 10; v /= 10; } while (v && n < 4);
     float iconX = right - iconW;
-    float textR = iconX - 3.0f;
+    float textR = iconX - 2.0f;
     float left = textR - n * glyphW - (n - 1) * gap;
     // Background so a bright image doesn't flashbang it
-    rect((left - 2.0f) * px, y - 2.0f, (right + 2.0f - (left - 2.0f)) * px, 3 * CH_W + 4.0f, 0.0f, 0.0f, 0x000000, 0.45f);
-    for (int k = 0; k < n; k++) artRows(GLYPH[g[k]], 5, textR - (k + 1) * glyphW - k * gap, y + CH_W, px, 0xF2F2F2, DIGIT_CELL);
+    icBattX = (int)((left - 2.0f) * px);
+    icBattW = (int)((right + 2.0f) * px) - icBattX;
+    icOff = -icBattX;
+    ink(icBattX, y - 2.0f, icBattW, 3 * CH_W + 4.0f, 0x000000, 115);   // 45%
+    for (int k = 0; k < n; k++) drawDigit(GLYPH[g[k]], textR - (k + 1) * glyphW - k * gap, y + CH_W, px, 0xF2F2F2);
     // Show charge slashes
     // When using 800px, slashes are 1px wide
-    bool wide = px > 1.5f;
     int count = wide ? 2 * BATT_SLASHES : BATT_SLASHES, sx0 = wide ? 2 * SLASH_X0 : SLASH_X0;
     int lit = (battPct * count + 50) / 100;
     if (battPct > 0 && lit < 1) lit = 1;
@@ -510,15 +683,118 @@ static void drawBattery(float px)
     for (int r = 0; r < 3; r++)
         for (int c = 0; BATT_TXT[r][c]; c++) {
             const char *const *gl = charGlyph(BATT_TXT[r][c]);
-            if (gl) artRows(gl, 5, iconX + c * CH_W, y + r * CH_W, px, 0xF2F2F2, 1.0f);
+            if (gl) artRows(gl, CH_W, iconX + c * CH_W, y + r * CH_W, px, 0xF2F2F2, 1.0f);
         }
     // Half slashes for gap filling
     // Fill 800px space 
-    int extra = wide ? 3 : 1;
+    int extra = wide ? 2 : 1;
     int k0 = lit > 0 ? -extra : 0, k1 = lit >= count ? count + extra : lit;
     for (int k = k0; k < k1; k++) drawSlash(iconX, sx0 + k * SLASH_STEP, y + CH_W, px, fill);
 }
 
+
+// Only call while the GPU is idle
+static void iconsUpdate(const Settings *s, float px)
+{
+    if (icState < 0) return;
+    u32 key = 1u << 31 | (px > 1.5f) << 30 | (u32)(battPct + 1) << 16 | (u32)s->mode << 8 | (u32)s->cam << 4 | s->swapLR;
+    if (key == icKey) return;
+    if (!icState) {
+        if (!C3D_TexInit(&icTex, IC_TW, IC_TH, GPU_RGBA8)) { icState = -1; return; }
+        C3D_TexSetFilter(&icTex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&icTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        icState = 1;
+    }
+    icKey = key;
+    memset(icTex.data, 0, IC_TW * IC_TH * 4);
+    icBattW = 0;
+    drawBattery(px);
+    icOff = IC_IND_X - (int)(6 * px);
+    drawIndicators(s, px);
+    C3D_TexFlush(&icTex);
+}
+
+static void iconPart(float x, float w, float h, int u)
+{
+    float u0 = (float)u / IC_TW, u1 = (u + w) / IC_TW, v1 = h / IC_TH;
+    C3D_ImmDrawBegin(GPU_TRIANGLE_STRIP);
+    vtx(x, IC_TOP, u0, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x, IC_TOP + h, u0, v1, 0xFFFFFF, 1.0f);
+    vtx(x + w, IC_TOP, u1, 0.0f, 0xFFFFFF, 1.0f);
+    vtx(x + w, IC_TOP + h, u1, v1, 0xFFFFFF, 1.0f);
+    C3D_ImmDrawEnd();
+}
+
+static void drawIcons(float px, bool battery)
+{
+    if (icState <= 0) return;
+    C3D_TexBind(0, &icTex);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    iconPart(6 * px, (2 * IND_STEP + IND_SIZE) * px, IC_ROWS, IC_IND_X);
+    if (battery && icBattW) iconPart(icBattX, icBattW, IC_ROWS, 0);
+    useTexture(false);
+}
+
+// Status monitor
+void renderSetMonitor(const char *text)
+{
+    if (!text) text = "";
+    if (!strncmp(monText, text, sizeof monText - 1)) return;
+    if (!monText[0]) monW = 0;
+    snprintf(monText, sizeof monText, "%s", text);
+    monDirty = true;
+}
+
+// Only when GPU idles, text into texture manually. 
+static void monitorDraw(void)
+{
+    monDirty = false;
+    if (!monText[0] || monState < 0) return;
+    if (!monState) {
+        if (!C3D_TexInit(&monTex, MON_TW, MON_TH, GPU_LA4)) { monState = -1; return; }
+        C3D_TexSetFilter(&monTex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&monTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        monState = 1;
+    }
+    u8 *dst = (u8 *)monTex.data;
+    memset(dst, 0x09, MON_TW * MON_TH);   // black, 60%
+    int x = MON_PAD, y = MON_PAD;
+    for (const char *p = monText; *p; p++) {
+        if (*p == '\n') { x = MON_PAD; y += MON_LINE; continue; }
+        const MonGlyph *g = NULL;
+        for (int i = 0; i < MON_GLYPHS && !g; i++) if (MON_FONT[i].c == *p) g = &MON_FONT[i];
+        if (!g || x + g->w + MON_PAD > MON_TW || y + MF_ROWS > MON_TH) continue;
+        for (int r = 0; r < MF_ROWS; r++) {
+            int ty = MON_TH - 1 - (y + r);   // textures start at the bottom
+            u8 *row = dst + (ty >> 3) * (MON_TW * 8) + (SWZ[ty & 7] << 1);
+            for (int b = g->row[r], tx = x; b; b >>= 1, tx++)
+                if (b & 1) row[(tx >> 3) * 64 + SWZ[tx & 7]] = 0xFF;
+        }
+        x += g->w + 1;
+        // Only growns, prevents random twiches with random changes
+        if (x - 1 + MON_PAD > monW) monW = x - 1 + MON_PAD;
+    }
+    monH = y + 7 + MON_PAD;
+    if (monH > MON_TH) monH = MON_TH;
+    C3D_TexFlush(&monTex);
+}
+
+// Upper right, false if there's nothing to show
+static bool drawMonitor(float px)
+{
+    if (!monText[0] || monState <= 0) return false;
+    C3D_TexBind(0, &monTex);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    rect((396.0f - monW) * px, 2.0f, monW * px, monH, (float)monW / MON_TW, (float)monH / MON_TH, 0xFFFFFF, 1.0f);
+    useTexture(false);
+    return true;
+}
 
 // Front + Back side by side { x, y, w, h }
 static void fbSideRects(float r[2][4])
@@ -566,11 +842,11 @@ static void drawCameraImages(const Settings *s, int eye)
     // if 3D is enabled then use both cameras to align.
     if (eye == 1 || (eye < 0 && s->mode == MODE_HFR && hfrCam)) 
     {
-        C3D_TexBind(0, &tex[1]);
+        C3D_TexBind(0, camTex(1));
         imageStrip(&view.rightXf, 0.0f, view.camW, 1.0f, 1.0f);
     } else {
         // Use the left camera as a reference
-        C3D_TexBind(0, &tex[0]);
+        C3D_TexBind(0, camTex(0));
         imageStrip(&IDENTITY, 0.0f, view.camW, 1.0f, 1.0f);
     }
 
@@ -580,7 +856,7 @@ static void drawCameraImages(const Settings *s, int eye)
         // It gets better
     } else if  (s->mode == MODE_ALIGN) {
         // Offset R image by 50%, depends on calibration if seems are there or not
-        C3D_TexBind(0, &tex[1]);
+        C3D_TexBind(0, camTex(1));
         imageStrip(&view.rightXf, 0.0f, view.camW, 0.5f, 0.5f);
     }
     else if (s->mode == MODE_DUAL) {
@@ -591,7 +867,7 @@ static void drawCameraImages(const Settings *s, int eye)
         if (seamU < view.camW) {
             if (seamU < 0.0f) seamU = 0.0f;
             float fadeStart = seamU - feather < 0.0f ? 0.0f : seamU - feather;
-            C3D_TexBind(0, &tex[1]);
+            C3D_TexBind(0, camTex(1));
             if (seamU > fadeStart) imageStrip(&view.rightXf, fadeStart, seamU, 0.0f, 1.0f);
             imageStrip(&view.rightXf, seamU, view.camW, 1.0f, 1.0f);
         }
@@ -633,7 +909,9 @@ static bool fxReady(int i)
 {
     if (fxTried[i]) return fxTarget[i] != NULL;
     fxTried[i] = true;
-    if (!C3D_TexInitVRAM(&fxTex[i], FX_TW, FX_TH, GPU_RGBA8)) return false;
+    // All three have the same size, renderSetStereo drops them when it changes
+    fxH = renderIsWide() ? FX_TH : FX_TH / 2;
+    if (!C3D_TexInitVRAM(&fxTex[i], FX_TW, (u16)fxH, GPU_RGBA8)) return false;
     fxTarget[i] = C3D_RenderTargetCreateFromTex(&fxTex[i], GPU_TEXFACE_2D, 0, -1);
     if (!fxTarget[i]) { C3D_TexDelete(&fxTex[i]); return false; }
     C3D_TexSetFilter(&fxTex[i], GPU_NEAREST, GPU_NEAREST);
@@ -667,7 +945,7 @@ static void drawOnScreen(C3D_RenderTarget *t)
 
 // Texcoords from the framebuffer position: tc = ((fx + ox) * sx, (fy + oy) * sy)
 typedef struct { float ox, oy, sx, sy; } TcMap;
-static TcMap fxMap(float ox, float oy) { TcMap m = { ox, oy, 1.0f / FX_TW, 1.0f / FX_TH }; return m; }
+static TcMap fxMap(float ox, float oy) { TcMap m = { ox, oy, 1.0f / FX_TW, 1.0f / fxH }; return m; }
 static const TcMap THR_MAP = { 0.0f, 0.0f, 1.0f / THR_SIZE, 1.0f / THR_SIZE };
 
 // Quad over { x, y, w, h}, where (x , y) are FB Pixels (240 - y, screenW - x)
@@ -941,7 +1219,7 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     }
     useTexture(false);
 
-    if (fbSide) { drawIndicators(s, px); drawBattery(px); drawStatus(); return; }
+    if (fbSide) { drawIcons(px, !drawMonitor(px)); drawStatus(); return; }
  
     // Anything outside our region gets masked
     float right = view.originX + view.dispW;
@@ -963,14 +1241,15 @@ static void renderView(const Settings *s, C3D_RenderTarget *t, int eye)
     }
 
     // Set camera indicator when both cameras are set.
-    drawIndicators(s, px);
-    drawBattery(px);
+    drawIcons(px, !drawMonitor(px));
     drawStatus();
 }
 
 void renderFrame(const Settings *s)
 {
     if (stDirty && statusReady()) statusDraw();
+    if (monDirty) monitorDraw();
+    iconsUpdate(s, renderIsWide() ? 2.0f : 1.0f);
     restoreState();
     // get 3D slider states
     if (s->mode == MODE_3D && stereoOn)
@@ -990,9 +1269,17 @@ void renderUploadPictureLinear(const u16 *pic, int stride, int h, int eye)
     if (!staging) return;
     if (h > TEX_H) h = TEX_H;
     GSPGPU_FlushDataCache(pic, (u32)stride * h * 2);
-    gpuToTex(pic, stride, h, staging, eye);
+    camSize[eye ? 1 : 0] = 0;
+    gpuToTex(pic, stride, h, staging, &tex[eye ? 1 : 0]);
 }
 
+
+// Wait until the GPU is done with everything queued, only outside of a frame
+// SyndDisplayTransfer should do this, but it doesn't, instead returning when an older transfer has already left
+static void gpuDrain(void)
+{
+    C3D_RenderTargetSetOutput(bottom, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
+}
 
 // upload gallery data
 void renderUploadPicture(const u16 *pic, int w, int h, int eye)
@@ -1000,13 +1287,16 @@ void renderUploadPicture(const u16 *pic, int w, int h, int eye)
     u16 *staging = stagingGet();
     if (!staging) return;
     if (h > TEX_H) h = TEX_H;
+    // Stage both eyes, 1st frame may still be on its way to texture
+    gpuDrain();
     for (int y = 0; y < h; y++)
         memcpy(staging + y * TEX_W, pic + y * w, (size_t)w * 2);
     // Only upload rows the picture uses, saves around 1MB
     int rows = (h + 7) & ~7;
     if (rows > TEX_H) rows = TEX_H;
     GSPGPU_FlushDataCache(staging, (u32)TEX_W * rows * 2);
-    stageToTex(staging, h, eye);
+    camSize[eye ? 1 : 0] = 0;
+    stageToTex(staging, h, &tex[eye ? 1 : 0]);
 }
 
 
@@ -1016,9 +1306,9 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     C3D_RenderTargetClear(t, C3D_CLEAR_ALL, 0x000000FF, 0);
     C3D_FrameDrawOn(t);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLocProjection, &projection);
-    if (vImgW <= 0 || vImgH <= 0) return;
-
     float px = renderIsWide() ? 2.0f : 1.0f;
+    if (vImgW <= 0 || vImgH <= 0) { useTexture(false); drawMonitor(px); return; }
+
     float physW, physH;
     if (vImgW * 240 >= vImgH * 400) { physW = 400.0f; physH = 400.0f * vImgH / vImgW; }
     else  { physH = 240.0f; physW = 240.0f * vImgW / vImgH; }
@@ -1031,6 +1321,8 @@ static void drawGallery(C3D_RenderTarget *t, int eye, int vImgW, int vImgH)
     useTexture(true);
     C3D_TexBind(0, &tex[eye ? 1 : 0]);
     rect(x, y, w, h, u1, v1, 0xFFFFFF, 1.0f);
+    useTexture(false);
+    drawMonitor(px);
 }
 
 void renderBeginFrame(void)
@@ -1043,6 +1335,24 @@ void renderBeginFrame(void)
 void renderBeginFrameNow(void)
 {
     C3D_FrameBegin(0);
+    cmdStart = gpuCmdBuf;
+    recFrameBegun();
+}
+
+// Wait for vblank only if the last frame hasn't been shown, C3D looses 16ms just waiting because of course it does
+void renderBeginFrameReady(void)
+{
+    if (!vbThread) {
+        s32 prio = 0x30;
+        svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+        vbTick[0] = vbTick[1] = (u32)svcGetSystemTick();
+        vbQuit = false;
+        vbThread = threadCreate(vbMain, NULL, 4 * 1024, prio - 5, 0, false);
+        if (!vbThread) { renderBeginFrame(); return; }
+    }
+    C3D_FrameBegin(0);   
+    u32 shown = (u32)(endTick + (u64)((C3D_GetDrawingTime() + 0.3f) * CPU_TICKS_PER_MSEC));
+    if ((s32)(vbTick[0] - shown) < 0 || (s32)(vbTick[1] - shown) < 0) C3D_FrameSync();
     cmdStart = gpuCmdBuf;
     recFrameBegun();
 }
@@ -1085,6 +1395,7 @@ void renderEndFrame(void)
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     }
+    endTick = svcGetSystemTick();
     uiDrawn = false;
     cmdStart = NULL;
 }
@@ -1104,6 +1415,8 @@ void renderEndFrame(void)
 
 void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *half, u16 *out)
 {
+    // camStaging free after uploads
+    if (camStaging) { tmp = camStaging; half = camStaging + (size_t)w * h; stageDirty = true; }
     u32 full = GX_BUFFER_DIM(w, h), hd = GX_BUFFER_DIM(w / 2, h / 2);
     C3D_SyncDisplayTransfer((u32 *)cam, full, (u32 *)tmp, full, DS_TO_TILED);
     if (factor != 4) {
@@ -1115,11 +1428,14 @@ void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *ha
     C3D_SyncDisplayTransfer((u32 *)tmp, hd, (u32 *)out, hd, DS_SHRINK);
 }
 
+bool renderShrinkInVram(void) { return camStaging != NULL; }
+
 bool renderStereoOn(void) { return stereoOn; }
 
 // Gallery picture
 void renderGallery(int w, int h)
 {
+    if (monDirty) monitorDraw();
     restoreState();
     drawGallery(target, 0, w, h);
     if (stereoOn && osGet3DSliderState() > 0.0f) drawGallery(targetR, 1, w, h);

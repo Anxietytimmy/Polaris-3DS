@@ -15,7 +15,9 @@
 #include "framerec.h"
 #include "workers.h"
 #include "hfralign.h"
+#include "photo.h"
 #include "px565.h"
+#include "simd.h"
 
 #define HA_LOW_W 160      // measure at about this width
 #define HA_STEP 8         // node spacing, low res pixels
@@ -26,6 +28,7 @@
 #define HA_CONF 0.8f      // best match must be under this 
 #define HA_NEAR_MS 45     // Discard threshold 
 #define HA_MAX_LOW (256 * 192)
+#define HA_MAX_SW (2 * HA_LOW_W)   // ds rounds down, so low res is always 1/2 target size
 
 // Try a small window to align, faster than searching almost everything before
 #ifndef HFR_SEEDED
@@ -70,10 +73,41 @@ static void lumaInit(void)
     }
 }
 
+// same avg for ds2/4, used in every size above 320 wide
+// 2 pixels per word, at 2R + G + B, top bits repeated, sums are then guaranteed under 16b per half
+static inline __attribute__((always_inline)) void lumaEven(const LumaJob *lj, int y0, int y1, const int ds)
+{
+    const int w = lj->g->w, sw = lj->g->sw, sh = ds == 4 ? 6 : 4;
+    for (int y = y0; y < y1; y++) {
+        const u16 *row = lj->src + (size_t)(y * ds) * w;
+        u8 *o = lj->dst + (size_t)y * sw;
+        u32 k5 = 0x001F001Fu, k6 = 0x003F003Fu;
+        __asm__("" : "+r"(k5), "+r"(k6));
+        for (int x = 0; x < sw; x++, row += ds) {
+            const u16 *p = row;
+            if (!(x * ds & 15)) for (int j = 0; j < ds; j++) __builtin_prefetch(row + j * w + 32);
+            u32 acc = 0;
+            for (int j = 0; j < ds; j++, p += w)
+                for (int i = 0; i < ds; i += 2) {
+                    u32 c = load32(p + i);
+                    acc += (c >> 11 & k5) << 4;
+                    acc += (c >> 5 & k6) << 2;
+                    acc += (c & k5) << 3;
+                    acc += c >> 12 & 0x000E000Eu;
+                    acc += c >> 9 & 0x00030003u;
+                    acc += c >> 2 & 0x00070007u;
+                }
+            o[x] = (u8)(((acc & 0xFFFF) + (acc >> 16)) >> sh);
+        }
+    }
+}
+
 static void lumaRows(int y0, int y1, int slot, void *arg)
 {
     (void)slot;
     const LumaJob *lj = (const LumaJob *)arg;
+    if (lj->g->ds == 4) { lumaEven(lj, y0, y1, 4); return; }
+    if (lj->g->ds == 2) { lumaEven(lj, y0, y1, 2); return; }
     const u16 *src = lj->src;
     const Geo *g = lj->g;
     u8 *dst = lj->dst;
@@ -115,23 +149,36 @@ static void invert(const Affine *m, Inv *v)
 typedef struct { const u8 *r2; const Geo *g; const Inv *v; u8 *dst; } WarpLowJob;
 static inline __attribute__((always_inline)) void warpLowT(const u8 *r2, const Geo *g, const Inv *v, u8 *dst, bool pow2, int b0, int b1)
 {
-    float ds = (float)g->ds, rds = 1.0f / ds;
-    for (int b = b0; b < b1; b++)
-        for (int a = 0; a < g->sw; a++) {
-            float px = (a + 0.5f) * ds - 0.5f - v->tx, py = (b + 0.5f) * ds - 0.5f - v->ty;
-            float qx = pow2 ? (v->ia * px + v->ib * py + 0.5f) * rds - 0.5f : (v->ia * px + v->ib * py + 0.5f) / ds - 0.5f;
-            float qy = pow2 ? (v->ic * px + v->id * py + 0.5f) * rds - 0.5f : (v->ic * px + v->id * py + 0.5f) / ds - 0.5f;
+    // use locals so we don't reload per pixel for no reason
+    const float ds = (float)g->ds, rds = 1.0f / ds, tx = v->tx, ty = v->ty, ib = v->ib, id = v->id;
+    const int sw = g->sw, sh = g->sh;
+    const float maxX = sw - 1.001f, maxY = sh - 1.001f;
+    // Column transforms are the same per row
+    float ca[HA_MAX_SW], cc[HA_MAX_SW];
+    for (int a = 0; a < sw; a++) {
+        float px = (a + 0.5f) * ds - 0.5f - tx;
+        ca[a] = v->ia * px;
+        cc[a] = v->ic * px;
+    }
+    for (int b = b0; b < b1; b++) {
+        const float py = (b + 0.5f) * ds - 0.5f - ty, rx = ib * py, ry = id * py;
+        u8 *o = dst + b * sw;
+        for (int a = 0; a < sw; a++) {
+            float qx = pow2 ? (ca[a] + rx + 0.5f) * rds - 0.5f : (ca[a] + rx + 0.5f) / ds - 0.5f;
+            float qy = pow2 ? (cc[a] + ry + 0.5f) * rds - 0.5f : (cc[a] + ry + 0.5f) / ds - 0.5f;
             if (qx < 0.0f) qx = 0.0f;
             if (qy < 0.0f) qy = 0.0f;
-            if (qx > g->sw - 1.001f) qx = g->sw - 1.001f;
-            if (qy > g->sh - 1.001f) qy = g->sh - 1.001f;
+            if (qx > maxX) qx = maxX;
+            if (qy > maxY) qy = maxY;
             int x0 = (int)qx, y0 = (int)qy;
             float fx = qx - x0, fy = qy - y0;
-            const u8 *p = r2 + y0 * g->sw + x0;
-            int x1 = x0 + 1 < g->sw ? 1 : 0, y1 = y0 + 1 < g->sh ? g->sw : 0;
-            float top = p[0] + (p[x1] - p[0]) * fx, bot = p[y1] + (p[y1 + x1] - p[y1]) * fx;
-            dst[b * g->sw + a] = (u8)(top + (bot - top) * fy + 0.5f);
+            const u8 *p = r2 + y0 * sw + x0;
+            int x1 = x0 + 1 < sw ? 1 : 0, y1 = y0 + 1 < sh ? sw : 0;
+            int p00 = p[0], p10 = p[x1], p01 = p[y1], p11 = p[y1 + x1];
+            float top = p00 + (p10 - p00) * fx, bot = p01 + (p11 - p01) * fx;
+            o[a] = (u8)(top + (bot - top) * fy + 0.5f);
         }
+    }
 }
 
 static void warpLowRows(int b0, int b1, int slot, void *arg)
@@ -160,16 +207,26 @@ static void highPassCols(int x0, int x1, int slot, void *arg)
     const int R = HP_R, sw = j->sw, sh = j->sh;
     const u8 *img = j->img;
     u16 *tmp = j->tmp;
-    // Columns of 9 summed
-    for (int x = x0; x < x1; x++) {
+    // Colums of 9 row by row summed
+    // Each row is made of the above row, plus inoming rows, minus the outgoing row
+    const int n = x1 - x0;
+    u16 *t = tmp + x0;
+    for (int x = 0; x < n; x++) {
         u32 acc = 0;
-        for (int k = -R; k <= R; k++) acc += img[(k < 0 ? 0 : k >= sh ? sh - 1 : k) * sw + x];
-        for (int y = 0; y < sh; y++) {
-            tmp[y * sw + x] = (u16)acc;
-            int out = y - R < 0 ? 0 : y - R, in = y + R + 1 >= sh ? sh - 1 : y + R + 1;
-            acc += img[in * sw + x];
-            acc -= img[out * sw + x];
+        for (int k = -R; k <= R; k++) acc += img[(k < 0 ? 0 : k >= sh ? sh - 1 : k) * sw + x0 + x];
+        t[x] = (u16)acc;
+    }
+    for (int y = 0; y + 1 < sh; y++, t += sw) {
+        const u8 *out = img + (y - R < 0 ? 0 : y - R) * sw + x0, *in = img + (y + R + 1 >= sh ? sh - 1 : y + R + 1) * sw + x0;
+        int x = 0;
+        for (; x + 4 <= n; x += 4) {
+            u32 i = load32(in + x), o = load32(out + x);
+            u32 d02 = sub16(lo16(i), lo16(o)), d13 = sub16(hi16(i), hi16(o));
+            u32 a = add16(load32(t + x), zipBot16(d02, d13)), b = add16(load32(t + x + 2), zipTop16(d02, d13));
+            __builtin_memcpy(t + sw + x, &a, 4);
+            __builtin_memcpy(t + sw + x + 2, &b, 4);
         }
+        for (; x < n; x++) t[sw + x] = (u16)(t[x] + in[x] - out[x]);
     }
 }
 
@@ -178,23 +235,30 @@ static void highPassRows(int p0, int p1, int slot, void *arg)
     (void)slot;
     const HighPassJob *j = (const HighPassJob *)arg;
     const int R = HP_R, sw = j->sw, sh = j->sh, hw = sw / 2, hh = sh / 2;
-    const u32 m = recip31((2 * R + 1) * (2 * R + 1));
+    // x / 81 up to 81 * 255 fits in 22b, saves us long mul
+    const u32 m = (1u << 22) / ((2 * R + 1) * (2 * R + 1)) + 1u;
+    #define HP_PUT(x) do { int v_ = (int)row[x] - (int)(acc * m >> 22); row[x] = (u8)(v_ < -64 ? 64 : v_ > 63 ? 191 : v_ + 128); } while (0)
     // Then rows of those, take average
     for (int y = 2 * p0; y < 2 * p1 && y < sh; y++) {
         const u16 *t = j->tmp + y * sw;
         u8 *row = j->img + y * sw;
         u32 acc = 0;
         for (int k = -R; k <= R; k++) acc += t[k < 0 ? 0 : k >= sw ? sw - 1 : k];
-        for (int x = 0; x < sw; x++) {
-            int v = (int)row[x] - (int)mulDiv(acc, m);
-            int out = x - R < 0 ? 0 : x - R, in = x + R + 1 >= sw ? sw - 1 : x + R + 1;
-            acc += t[in];
-            acc -= t[out];
-            row[x] = (u8)(v < -64 ? 64 : v > 63 ? 191 : v + 128);
-        }
+        // Only the ends need their columns clamped
+        int x = 0;
+        const int left = R < sw ? R : sw, right = sw - R - 1;
+        #define HP_EDGE(end) for (; x < (end); x++) { \
+            HP_PUT(x); \
+            acc += t[x + R + 1 >= sw ? sw - 1 : x + R + 1]; \
+            acc -= t[x - R < 0 ? 0 : x - R]; }
+        HP_EDGE(left)
+        for (; x < right; x++) { HP_PUT(x); acc += t[x + R + 1]; acc -= t[x - R]; }
+        HP_EDGE(sw)
+        #undef HP_EDGE
         // Halve res
         if ((y & 1) && (y >> 1) < hh) halveRow(row - sw, row, hw, j->half + (y >> 1) * hw);
     }
+    #undef HP_PUT
 }
 
 static void highPass(u8 *img, int sw, int sh, u16 *tmp, u8 *half)
@@ -262,7 +326,11 @@ static void blockRows(int j0, int j1, int slot, void *arg)
             u32 s = 0, s2 = 0;
             for (int y = 0; y < side; y++) {
                 const u8 *r = bj->A + (by0 + y) * sw + bx0;
-                for (int x = 0; x < side; x++) { s += r[x]; s2 += (u32)r[x] * r[x]; }
+                for (int x = 0; x < side; x += 4) {
+                    u32 q = load32(r + x), l = lo16(q), h = hi16(q);
+                    s = usad8(q, 0, s);
+                    s2 = mulAdd16(h, h, mulAdd16(l, l, s2));
+                }
             }
             float n = (float)(side * side), mean = s / n;
             if (s2 / n - mean * mean < HA_VAR_MIN) continue;
@@ -617,9 +685,6 @@ static const s32 RECIP16[SPAN] = { 0, 65536, 32768, 21845, 16384, 13107, 10923, 
 #ifndef HFR_PLD
 #define HFR_PLD 1
 #endif
-static u8 G6[2048];
-static void g6Init(void) { for (int i = 0; i < 2048; i++) G6[i] = E6[i & 63]; }
-
 static inline __attribute__((always_inline)) void warpSpanFast(const u16 *cam2, int w, s64 u, s64 v, s64 stepU, s64 stepV, int n, u8 *o)
 {
     // 2x2 pixels
@@ -635,21 +700,14 @@ static inline __attribute__((always_inline)) void warpSpanFast(const u16 *cam2, 
         q[k][1] = load32(r0 + w);
         q[k][2] = ((u32)u >> 21) | ((u32)v >> 21) << 16;
     }
-    const u8 *e5 = E5, *g6 = G6;
+    u32 k8 = BLEND_K8, k4 = BLEND_K4;
+    __asm__("" : "+r"(k8), "+r"(k4));   // stay in registers
     for (int k = 0; k < n; k++, o += 3) {
-        u32 top = q[k][0], bot = q[k][1], fr = q[k][2];
-        u32 p00 = top & 0xFFFF, p10 = top >> 16, p01 = bot & 0xFFFF, p11 = bot >> 16;
-        s32 fx = (s32)(fr & 0xFFFF), fy = (s32)(fr >> 16);
-        s32 a, b, t, d;
-        a = e5[p00 >> 11]; b = e5[p10 >> 11]; t = (a << 11) + (b - a) * fx;
-        a = e5[p01 >> 11]; b = e5[p11 >> 11]; d = (a << 11) + (b - a) * fx;
-        o[0] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
-        a = g6[p00 >> 5]; b = g6[p10 >> 5]; t = (a << 11) + (b - a) * fx;
-        a = g6[p01 >> 5]; b = g6[p11 >> 5]; d = (a << 11) + (b - a) * fx;
-        o[1] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
-        a = e5[p00 & 31]; b = e5[p10 & 31]; t = (a << 11) + (b - a) * fx;
-        a = e5[p01 & 31]; b = e5[p11 & 31]; d = (a << 11) + (b - a) * fx;
-        o[2] = (u8)(((u32)((t << 11) + (d - t) * fy) + (1u << 21)) >> 22);
+        u32 fr = q[k][2], c[3];
+        blend565(q[k][0], q[k][1], fr & 0xFFFF, (s32)(fr >> 16), k8, k4, c);
+        o[0] = (u8)((c[0] + (1u << 21)) >> 22);
+        o[1] = (u8)((c[1] + (1u << 21)) >> 22);
+        o[2] = (u8)((c[2] + (1u << 21)) >> 22);
     }
 }
 
@@ -755,8 +813,6 @@ static bool drawSetup(DrawJob *d, const u16 *cam1, const u16 *cam2, const u16 *f
     d->cam1 = cam1; d->cam2 = cam2; d->fill = fill; d->f = f; d->w = w; d->h = h; d->x0 = outX0; d->ew = ew;
     d->colI = *cols; d->colW = *cols ? *cols + ew + 1 : NULL; d->segEnd = *cols ? *cols + 2 * (ew + 1) : NULL;
     invXf(xf, &d->xf);
-    static volatile int g6Ready;
-    if (!__atomic_load_n(&g6Ready, __ATOMIC_ACQUIRE)) { g6Init(); __atomic_store_n(&g6Ready, 1, __ATOMIC_RELEASE); }
     if (f) {
         int *ci = *cols, *cw = *cols + ew + 1, *se = *cols + 2 * (ew + 1);
         for (int x = 0; x <= ew; x++) {
@@ -875,7 +931,7 @@ u8 *hfrComposeRec(int i, int *picW, int *picH)
 {
     HfrRows *r = hfrRowsBegin(i, picW, picH);
     if (!r) return NULL;
-    u8 *rgb = malloc((size_t)r->d.ew * r->d.h * 3);
+    u8 *rgb = picAlloc((size_t)r->d.ew * r->d.h * 3);
     if (rgb) {
         r->d.rgb = rgb;
         parallelFor(r->d.h, 8, drawRows, &r->d);

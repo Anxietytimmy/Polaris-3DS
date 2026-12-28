@@ -113,6 +113,11 @@ static int packFrames, rawHeld;
 static size_t frameBytes(void);
 static bool arenaWanted = false;
 static size_t heapAtStart;
+// Keep enough memory for live GIF no matter what
+static volatile bool gifHasRam;
+// Need 8 frames minimum
+#define REC_LIVE_WAIT_FRAMES 12   
+void recLiveRamDone(void) { __atomic_store_n(&gifHasRam, true, __ATOMIC_RELEASE); }
 
 // Margin for late frames/heap
 #define REC_ARENA_MARGIN (1u * 1024 * 1024)
@@ -250,7 +255,7 @@ static bool slabNext(void)
 
 static int packH(void);
 
-// Store frame pk (n Bytes) in blocks, splitting if anything fails
+// Store frame pk (n Bytes, straight from rcEncode) in blocks, splitting if anything fails
 #define SLAB_ALIGN(x) (((x) + 7) & ~(size_t)7)
 static PackHead *slabStore(const u8 *pk, size_t n)
 {
@@ -292,8 +297,8 @@ out:
     slotsUnlock();
     if (!ph) return NULL;
     ph->n = (u32)n; ph->split = (u32)split; ph->tail = tail; ph->base = base;
-    memcpy(ph + 1, pk, first);
-    if (tail) memcpy(tail, pk + first, n - first);
+    rcCopyOut(pk, su.w, H, 0, split, (u8 *)(ph + 1));
+    if (tail) rcCopyOut(pk, su.w, H, split, ns, tail);
     return ph;
 }
 
@@ -445,6 +450,7 @@ bool recStart(const RecSetup *setup)
     } else {
         // Made if linear is out, only after livegif has buffers ready
         arenaWanted = true;
+        gifHasRam = false;
         heapAtStart = heapAtStartShown;
     }
     active = true;
@@ -534,18 +540,21 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
         f = linearAlloc(bytes);
         lin = f != NULL;
     }
+    // Handle slow starts, and no GIF cases
+    bool hold = su.live && !__atomic_load_n(&gifHasRam, __ATOMIC_ACQUIRE) && count >= REC_LIVE_WAIT_FRAMES;
     // Use slots similarly to realtime recording
     if (su.pack) {
         if (!f && su.live && arenaWanted) arenaMake();
         // Reserve room for saving data
-        if (!f && nFree <= 1 && !arenaWanted) arenaGrowKeep(su.live ? REC_ARENA_GROW_KEEP : REC_ARENA_MARGIN + frameBytes());
+        if (!f && nFree <= 1 && !arenaWanted && !hold) arenaGrowKeep(su.live ? REC_ARENA_GROW_KEEP : REC_ARENA_MARGIN + frameBytes());
         if (!f) f = popSlot(1);
     } else {
     if (!f && su.live && arenaWanted) arenaMake();
-    if (!f && su.live && !nFree && !arenaWanted) arenaGrow();
+    if (!f && su.live && !nFree && !arenaWanted && !hold) arenaGrow();
     if (!f && su.live && nFree) f = popSlot(0);
     else if (!f && !su.live) f = malloc(bytes);
     }
+    if (!f && hold) return false;   // skip this one, the next may fit
     if (!f) {
         char r[40];
         snprintf(r, sizeof r, "full, ~%luMB free", (unsigned long)((heapFreeBytes() + linearSpaceFree()) >> 20));
