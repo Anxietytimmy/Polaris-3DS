@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "workers.h"
+#include "camgate.h"
 
 
 typedef struct {
@@ -68,6 +69,7 @@ static void runChunks(int slot, bool slow)
     u64 t0 = svcGetSystemTick();
     int units = 0;
     for (;;) {
+        camGate();
         if (slow) {
             // Remaining data for faster threads
             int left = job.n - __atomic_load_n(&job.next, __ATOMIC_ACQUIRE) - c;
@@ -177,6 +179,7 @@ static Worker *findCore(int core)
     return NULL;
 }
 
+
 bool workersHasCore(int core) { return findCore(core) != NULL; }
 
 // Hey look its that one game
@@ -190,6 +193,27 @@ static void dispatch(Worker *w, int mode)
 
 // Cores avalible for parallelFor
 static __thread u32 allowMask = 0xFFFFFFFFu;
+
+// Core1 limit set
+static void core1Limit(int limit)
+{
+    static int now = WORKERS_CORE1_LIMIT;
+    if (limit == now) return;
+    now = limit;
+    Worker *w = findCore(1);
+    bool got = false;
+    for (int k = 0; w && !(got = tryClaim(w)) && k < 200; k++) svcSleepThread(1000 * 1000);
+    APT_SetAppCpuTimeLimit((u32)limit);
+    if (got) setFree(w);
+}
+
+void workersForCams(bool on)
+{
+    static int isNew = -1;
+    if (isNew < 0) { bool n = false; APT_CheckNew3DS(&n); isNew = n; }
+    if (isNew) core1Limit(on ? WORKERS_CORE1_LIMIT_CAMS : WORKERS_CORE1_LIMIT);
+}
+
 void workersAllow(u32 coreMask) { allowMask = coreMask; }
 
 // Time caller waited on helpers

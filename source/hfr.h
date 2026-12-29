@@ -8,6 +8,8 @@
 void hfrReset(u64 now);
 // Frame on P0/P1, true when the status line should be updated
 bool hfrFrame(int port, u64 tick);
+// offset by 16ms~
+bool hfrPhaseStep(bool idle);
 // Display counts for the Info page
 void hfrShown(u64 now);
 void hfrDropped(void);

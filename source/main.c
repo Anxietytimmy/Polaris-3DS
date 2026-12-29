@@ -32,6 +32,7 @@
 #include "hfr.h"
 #include "hfralign.h"
 #include "campump.h"
+#include "camgate.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -165,7 +166,9 @@ static void waitCaptureIdle(void)
 static void armInto(const Settings *s, int p, u16 *buf)
 {
     const SizeOpt *z = &SIZES[s->size];
+    camGateArm(p, true);
     CAMU_SetReceiving(&camRecv[p], buf, portMask(p), (u32)z->w * z->h * 2, (s16)unitBytes);
+    camGateArm(p, false);
     armed[p] = buf;
     recPin(2 + p, buf);
 }
@@ -235,6 +238,30 @@ static void pumpBegin(const Settings *s)
 }
 
 // Call whenever any RES/FPS change occurs to reconfigure cameras
+// If using both cameras, then capture both
+// Inner and outer cams need to be specifically synced as well
+static void syncCams(const Settings *s)
+{
+    if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
+    else if (isDual(s) && s->mode != MODE_HFR) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
+}
+
+// If syncs fail, measure our offset and then resync
+#define SYNC_APART_US 4000
+#define SYNC_TRIES 4
+#define SYNC_EVERY_MS 700
+static int syncTries;
+static void syncCheck(const Settings *s)
+{
+    static u64 last;
+    u64 now = osGetTime();
+    if (syncTries >= SYNC_TRIES || now - last < SYNC_EVERY_MS || pumpApart() < SYNC_APART_US) return;
+    last = now;
+    syncTries++;
+    syncCams(s);
+    pumpApartReset();
+}
+
 static void restartStream(const Settings *s)
 {
 
@@ -251,6 +278,8 @@ static void restartStream(const Settings *s)
     CAMU_Activate(SELECT_NONE);
     STEP("restart: cameras stopped", 0, 0);
     pumpBuffers(pumpMode(s));
+    workersForCams(true);
+    camGateReset();
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
     CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
@@ -261,11 +290,10 @@ static void restartStream(const Settings *s)
     CAMU_SetTransferBytes(ports, unitBytes, z->w, z->h);
  
     CAMU_Activate(sel);
-    // If using both cameras, then capture both
-    // Inner and outer cams need to be specifically synced as well
-    if (s->mode == MODE_FB) CAMU_SynchronizeVsyncTiming(SELECT_IN1, SELECT_OUT2);
-    else if (isDual(s) && s->mode != MODE_HFR) CAMU_SynchronizeVsyncTiming(SELECT_OUT1, SELECT_OUT2);
     applyImageSettings(s);
+    // Last, in case the settings above move the timing again
+    syncCams(s);
+    syncTries = 0;
     startPorts(ports);
 
     fresh[0] = fresh[1] = false;
@@ -536,6 +564,8 @@ static void enterGallery(void)
     CAMU_StopCapture(PORT_BOTH);
     waitCaptureIdle();
     CAMU_Activate(SELECT_NONE);
+    workersForCams(false);
+    camGateReset();
     galPending = GAL_OPEN;
     uiSetGallery("Loading...");
     uiSetGalleryStatus("Loading...");
@@ -609,7 +639,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
 }
 
 // Info tab
-static char statsText[400] = "Stats appear after a second\n";
+static char statsText[560] = "Stats appear after a second\n";
 // GIF thread load
 static char gifLoadText[48] = "";
 
@@ -763,6 +793,7 @@ extern u32 __ctru_heap_size, __ctru_linear_heap_size;
 
 //We build you until nothing remains
 //The egg cracks and the truth will emerge out of you
+
 // Performance monitor
 static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, double gpuMs, float cmdBuf, u64 elapsedTicks)
 {
@@ -790,11 +821,11 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
              "VRAM %4lu / 6144 KB used\n"
              "Heap %5lu / %5lu KB used\n"
              "Linear %5lu / %5lu KB used\n"
-             "Camera overflows %lu  skipped %lu\n",
+             "Overflows %lu (%lu late)  skipped %lu\n",
              fps, cpuMs, cpuBusy < 0 ? 0 : cpuBusy, cores, gpuBusy, gpuMs, cmdBuf * 100.0f,
              (6144UL * 1024 - vramFree) / 1024,
              (unsigned long)mi.uordblks / 1024, (unsigned long)__ctru_heap_size / 1024,
-             linUsed / 1024, linSize / 1024, (unsigned long)camOverflows, (unsigned long)pumpDrops());
+             linUsed / 1024, linSize / 1024, (unsigned long)camOverflows, (unsigned long)pumpLate(), (unsigned long)pumpDrops());
 
 }
 
@@ -896,6 +927,7 @@ int main(void)
 
     renderInit(s.wide, canWide, can3D);
     workersInit();
+    camGateInit();
     uiInit(valueText);
     ledInit();
     irledInit(model != CFG_MODEL_N2DSXL);
@@ -1196,6 +1228,8 @@ int main(void)
         }
 
         if (restart) restartStream(&s);
+        if (pumpOn() && !recActive() && !recPending) syncCheck(&s);
+        if (s.mode == MODE_HFR && !restart && hfrPhaseStep(!recActive() && !recPending) && !recActive()) applyImageSettings(&s);
         hfrAeUpdate(&s);
         uiSetRecording(recActive() || recPending);
         if (kDown) { uiInvalidate(); refreshInfo(&s); }
@@ -1265,6 +1299,9 @@ int main(void)
         }
 
  
+        // previously handled overflows
+        static u32 pumpSeen = 0;
+        for (u32 n = pumpOverflows(); pumpSeen != n; pumpSeen++) { gifCamTrouble(); camOverflows++; }
         if (pumpOn() && pumpError() >= 0) { kind[which] = 0; port[which] = pumpError(); }
 
         // buffer errors force a restart/recalibration
@@ -1362,10 +1399,14 @@ int main(void)
             // HFR keeps one camera per frame
             RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1, s.liveGif, s.recPack };
             recStart(&su);
+            // Setup, only one camera as to not wait for no reason
+            hfrService(&s, p);   
             // If recording fails, fall back to normal recording
             if (su.live && !gifLiveStart(&s)) recSetLive(false);
+            hfrService(&s, p);
             recMsgMs = 0;
             if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
+            hfrService(&s, p);
 
         }
         if (recActive()) {
@@ -1509,16 +1550,21 @@ int main(void)
             int warp = hp != firstPort(&s);
             renderSetHfrCam(warp);
             renderUploadFrame(ready[hp], warp);
+            liveAlignFrame(0);   // finish what dual left behind
+            liveAlignFrame(1);
         } else if (isDual(&s)) {
             int l = firstPort(&s);
             renderUploadFrame(ready[l], 0);
+            liveAlignFrame(0);   // while the picture is still in VRAM
             STEP("uploaded left", 0, 0);
             renderUploadFrame(ready[l ^ 1], 1);
+            liveAlignFrame(1);
         }   else {
             renderUploadFrame(ready[p], 0);
+            liveAlignFrame(0);
+            liveAlignFrame(1);
         }
         STEP("uploaded", 0, 0);
-        liveAlignFrame();
         STEP("live frame done", 0, 0);
         renderFrame(&s);
         STEP("drawn", 0, 0);

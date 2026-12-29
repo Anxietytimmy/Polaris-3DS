@@ -1,5 +1,6 @@
 #include <3ds.h>
 #include <string.h>
+#include "settings.h"
 #include "led.h"
 
 static bool ledOk = false;
@@ -11,9 +12,39 @@ static int shown = -1;
 
 static aptHookCookie hook;
 
+// Of all things, the LED could stall as we wait for MCU to do anything
+static Thread sender;
+static LightLock nextLock, mcuLock;
+static LightEvent sendWake;
+static MCU_InfoLedPattern next;
+static bool pending;
+static volatile bool senderQuit;
+
+static void senderFn(void *arg)
+{
+    (void)arg;
+    while (!senderQuit) {
+        LightEvent_Wait(&sendWake);
+        LightLock_Lock(&mcuLock);
+        LightLock_Lock(&nextLock);
+        bool go = pending;
+        MCU_InfoLedPattern p = next;
+        pending = false;
+        LightLock_Unlock(&nextLock);
+        if (go) MCUHWC_SetInfoLedPattern(&p);
+        LightLock_Unlock(&mcuLock);
+    }
+}
+
 static void ledSend(const MCU_InfoLedPattern *p)
 {
-    if (ledOk) MCUHWC_SetInfoLedPattern(p);
+    if (!ledOk) return;
+    if (!sender) { MCUHWC_SetInfoLedPattern(p); return; }
+    LightLock_Lock(&nextLock);
+    next = *p;
+    pending = true;
+    LightLock_Unlock(&nextLock);
+    LightEvent_Signal(&sendWake);
 }
 
 // Pattern sets to ticks per frame, and frame repeats
@@ -29,6 +60,20 @@ static void off(void)
     MCU_InfoLedPattern p;
     ledBase(&p, 1, 0xFF);
     ledSend(&p);
+}
+
+// Force LED off if we are about to close
+static void offNow(void)
+{
+    if (!ledOk) return;
+    MCU_InfoLedPattern p;
+    ledBase(&p, 1, 0xFF);
+    LightLock_Lock(&nextLock);
+    pending = false;
+    LightLock_Unlock(&nextLock);
+    LightLock_Lock(&mcuLock);
+    MCUHWC_SetInfoLedPattern(&p);
+    LightLock_Unlock(&mcuLock);
 }
 
 // Smoothly fade LED
@@ -100,7 +145,7 @@ static void ledAptHook(APT_HookType type, void *param)
 {
     (void)param;
     if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONSLEEP || type == APTHOOK_ONEXIT) {
-        off();
+        offNow();
         shown = LEDST_IDLE;
     }
 }
@@ -112,6 +157,11 @@ void ledInit(void)
 {
     ledOk = R_SUCCEEDED(mcuHwcInit());
     if (!ledOk) return;
+    LightLock_Init(&nextLock);
+    LightLock_Init(&mcuLock);
+    LightEvent_Init(&sendWake, RESET_ONESHOT);
+    senderQuit = false;
+    sender = threadCreate(senderFn, NULL, 4 * 1024, prioBelow(1), -2, false);
     aptHook(&hook, ledAptHook, NULL);
     off();
     shown = LEDST_IDLE;
@@ -120,9 +170,15 @@ void ledInit(void)
 // Grab battery data from here since MCU is already open anyway
 int ledBattery(void)
 {
+    static int last = -1;
     u8 level = 0;
-    if (!ledOk || R_FAILED(MCUHWC_GetBatteryLevel(&level))) return -1;
-    return level > 100 ? 100 : level;
+    if (!ledOk) return -1;
+    // dont wait for LED
+    if (LightLock_TryLock(&mcuLock)) return last;
+    bool ok = R_SUCCEEDED(MCUHWC_GetBatteryLevel(&level));
+    LightLock_Unlock(&mcuLock);
+    last = !ok ? -1 : level > 100 ? 100 : level;
+    return last;
 }
 
 
@@ -131,7 +187,12 @@ int ledBattery(void)
 void ledExit(void)
 {
     if (!ledOk) return;
-    off();
+    if (sender) {
+        senderQuit = true;
+        LightEvent_Signal(&sendWake);
+        threadEnd(&sender);
+    }
+    offNow();
     aptUnhook(&hook);
     mcuHwcExit();
     ledOk = false;

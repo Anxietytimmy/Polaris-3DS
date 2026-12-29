@@ -7,6 +7,7 @@
 #include <string.h>
 #include "reccodec.h"
 #include "workers.h"
+#include "camgate.h"
 
 // Rows per strip/Pixels per block
 #define RC_STRIP 16     
@@ -93,6 +94,7 @@ static void encStrips(int s0, int s1, int slot, void *arg)
     for (int s = s0; s < s1; s++) {
         u8 *base = j->tmp + headBytes(j->h) + (size_t)s * stripMax(w);
         BitOut b = { (u32 *)base, 0, 0 };
+        camGate();
         int y0 = s * RC_STRIP, y1 = y0 + RC_STRIP < j->h ? y0 + RC_STRIP : j->h;
         for (int y = y0; y < y1; y++) {
             const u16 *row = j->src + (size_t)y * w;
@@ -144,6 +146,7 @@ void rcCopyOut(const u8 *tmp, int w, int h, int k0, int k1, u8 *dst)
     if (!k0) { memcpy(dst, tmp, headBytes(h)); dst += headBytes(h); }
     for (int s = k0; s < k1; s++) {
         size_t n = off[s + 1] - off[s];
+        camGate();
         memcpy(dst, tmp + headBytes(h) + (size_t)s * stripMax(w), n);
         dst += n;
     }
@@ -197,6 +200,7 @@ static void decStrips(int s0, int s1, int slot, void *arg)
     for (int s = s0; s < s1; s++) {
         const u8 *at = s < j->split ? data + off[s] : j->tail + (off[s] - off[j->split]);
         BitIn b = { (const u32 *)at, 0, 0 };
+        camGate();
         if ((uintptr_t)at & 2) { b.acc = *(const u16 *)at; b.n = 16; b.i = (const u32 *)(at + 2); }
         int y0 = s * RC_STRIP, y1 = y0 + RC_STRIP < j->h ? y0 + RC_STRIP : j->h;
         for (int y = y0; y < y1; y++) {

@@ -221,6 +221,7 @@ typedef struct {
     int ew;             
     int fadeX;          
     const u16 *alpha;    
+    bool quiet;          // not a photo, leave its progress alone
 } ResampleJob;
 
 // Make sure to hold one frame for threads, prevents running out of memory when saving in 3D
@@ -302,8 +303,8 @@ static void stitchRows(int y0, int y1, int slot, void *arg)
         // Feather into the right camera, then right only past the left frame
         s64 u, v;
         rowStart(&rj->xf, leftEnd, y, &u, &v);
-        for (int x = leftEnd; x < ow; x++, o += 3, u += rj->xf.dU, v += rj->xf.dV) {
-            if (x >= w) { put565(o, j->right, w, h, u, v); continue; }
+        int fadeEnd = w < ow ? w : ow;
+        for (int x = leftEnd; x < fadeEnd; x++, o += 3, u += rj->xf.dU, v += rj->xf.dV) {
             u32 R[3];
             bool has = sample565(j->right, w, h, u, v, R);
             u16 p = l[x];
@@ -315,34 +316,40 @@ static void stitchRows(int y0, int y1, int slot, void *arg)
             o[1] = (u8)((L1 * la + R[1] * a + (1u << 23)) >> 24);
             o[2] = (u8)((L2 * la + R[2] * a + (1u << 23)) >> 24);
         }
+        if (fadeEnd < ow) warpRow(o, j->right, w, h, u, v, rj->xf.dU, rj->xf.dV, ow - fadeEnd);
     }
-    rowsProgress(y1 - y0, h);
+    if (!rj->quiet) rowsProgress(y1 - y0, h);
 }
 
 
 // If dual mode is active, stretch the camera frame
 // How can I be sure im here
-static u8 *stitch(const PhotoJob *j)
+static bool stitchSetup(ResampleJob *rj)
 {
-    int w = j->w, h = j->h, ow = j->outW;
+    const PhotoJob *j = rj->j;
+    int w = j->w;
     float fadeStart = (float)w - j->feather;
     float invFeather = 1.0f / j->feather;
-
-    ResampleJob rj = { .j = j };
-    invXf(&j->xf, &rj.xf);
+    invXf(&j->xf, &rj->xf);
     // first column at or past fadeStart
     int fadeX = (int)fadeStart;
     if ((float)fadeX < fadeStart) fadeX++;
     if (fadeX < 0) fadeX = 0;
     if (fadeX > w) fadeX = w;
     u16 *alpha = malloc((size_t)(w - fadeX + 1) * sizeof *alpha);
-    if (!alpha) return NULL;
+    if (!alpha) return false;
     for (int x = fadeX; x < w; x++) alpha[x - fadeX] = (u16)((x - fadeStart) * invFeather * 1024.0f + 0.5f);
-    rj.fadeX = fadeX;
-    rj.alpha = alpha;
+    rj->fadeX = fadeX;
+    rj->alpha = alpha;
+    return true;
+}
 
-    u8 *rgb = runRows(&rj, ow, h, 8, stitchRows);
-    free(alpha);
+static u8 *stitch(const PhotoJob *j)
+{
+    ResampleJob rj = { .j = j };
+    if (!stitchSetup(&rj)) return NULL;
+    u8 *rgb = runRows(&rj, j->outW, j->h, 8, stitchRows);
+    free((void *)rj.alpha);
     return rgb;
 
 }
@@ -401,9 +408,9 @@ static void sideBySideRows(int y0, int y1, int slot, void *arg)
         row565(oL, j->left + y * w + x0, ew);
         s64 u, v;
         rowStart(&rj->xf, x0, y, &u, &v);
-        for (int x = 0; x < ew; x++, oR += 3, u += rj->xf.dU, v += rj->xf.dV) put565(oR, j->right, w, h, u, v);
+        warpRow(oR, j->right, w, h, u, v, rj->xf.dU, rj->xf.dV, ew);
     }
-    rowsProgress(y1 - y0, h);
+    if (!rj->quiet) rowsProgress(y1 - y0, h);
 }
 
 
@@ -810,6 +817,45 @@ int photoTakeNumber(void) { return takePhotoNumber(); }
 int photoComposeParts(int mode, bool fbSide, bool hasRight)
 {
     return hasRight && (mode == MODE_ALIGN || (mode == MODE_FB && !fbSide)) ? 2 : 1;
+}
+
+// 3D and dual pictures in runs of rows, without ever having all of it in RAM
+struct PicRows { PhotoJob j; ResampleJob rj; RangeFn fn; int picW; };
+
+PicRows *picRowsBegin(int mode, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix)
+{
+    if ((mode != MODE_3D && mode != MODE_DUAL) || !left || !right || outW <= outX0 || outW <= 0) return NULL;
+    PicRows *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->j = (PhotoJob){ .mode = mode, .w = w, .h = h, .left = (u16 *)left, .right = (u16 *)right, .xf = *xf, .outX0 = outX0, .outW = outW, .feather = 24.0f * w / 640.0f };
+    r->rj.j = &r->j;
+    r->rj.quiet = true;
+    if (mode == MODE_3D) {
+        r->rj.ew = outW - outX0;
+        invXf(xf, &r->rj.xf);
+        r->fn = sideBySideRows;
+        r->picW = 2 * r->rj.ew;
+    } else {
+        if (!stitchSetup(&r->rj)) { free(r); return NULL; }
+        r->fn = stitchRows;
+        r->picW = outW;
+    }
+    *picW = r->picW; *picH = h; *suffix = mode == MODE_3D ? "_3D" : "";
+    return r;
+}
+
+void picRowsDraw(const PicRows *r, int y0, int y1, u8 *out)
+{
+    ResampleJob rj = r->rj;
+    rj.rgb = out - (size_t)y0 * r->picW * 3;   // row y0 goes to out
+    r->fn(y0, y1, 0, &rj);
+}
+
+void picRowsEnd(PicRows *r)
+{
+    if (!r) return;
+    free((void *)r->rj.alpha);
+    free(r);
 }
 
 u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,

@@ -127,4 +127,36 @@ static inline void put565(u8 *o, const u16 *img, int w, int h, s64 u, s64 v)
     if (!get565(o, img, w, h, u, v)) o[0] = o[1] = o[2] = 0;
 }
 
+// Steps where 0 <= a + step * d < lim, cut down to what lo and hi already are
+static inline void warpSpan(s64 a, s64 d, s64 lim, int *lo, int *hi)
+{
+    if (d < 0) { a = lim - 1 - a; d = -d; }
+    if (a >= lim || (d == 0 && a < 0)) { *hi = *lo; return; }
+    if (d == 0) return;
+    s64 from = a < 0 ? (-a + d - 1) / d : 0, to = (lim - a + d - 1) / d;
+    if (from > *lo) *lo = from < *hi ? (int)from : *hi;
+    if (to < *hi) *hi = to > *lo ? (int)to : *lo;
+}
+
+// n pixels of put565. Checking the edges once per row leaves enough registers for everything else
+static inline void warpRow(u8 *o, const u16 *img, int w, int h, s64 u, s64 v, s64 dU, s64 dV, int n)
+{
+    int lo = 0, hi = n, x = 0;
+    warpSpan(u, dU, (s64)(w - 1) << 32, &lo, &hi);
+    warpSpan(v, dV, (s64)(h - 1) << 32, &lo, &hi);
+    for (; x < lo; x++, o += 3, u += dU, v += dV) put565(o, img, w, h, u, v);
+    u32 k8 = BLEND_K8, k4 = BLEND_K4;
+    __asm__("" : "+r"(k8), "+r"(k4));
+    for (; x < hi; x++, o += 3, u += dU, v += dV) {
+        const u16 *p = img + (int)(v >> 32) * w + (int)(u >> 32);
+        u32 top = load32(p), bot = load32(p + w), c[3];
+        blend565(top, bot, (u32)u >> 21, (s32)((u32)v >> 21), k8, k4, c);
+        // >> 8 and ROUND14 in one
+        o[0] = (u8)((c[0] + (1u << 21)) >> 22);
+        o[1] = (u8)((c[1] + (1u << 21)) >> 22);
+        o[2] = (u8)((c[2] + (1u << 21)) >> 22);
+    }
+    for (; x < n; x++, o += 3, u += dU, v += dV) put565(o, img, w, h, u, v);
+}
+
 #endif

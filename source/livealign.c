@@ -8,6 +8,7 @@
 #include "workers.h"
 #include "render.h"
 #include "livealign.h"
+#include "campump.h"
 
 #define LUMA_MAX (256 * 192)
 #define GPU_TMP_BYTES (640 * 480 * 2)
@@ -230,16 +231,13 @@ void liveAlignCancel(void)
 }
 
 // Queue a reqested GPU Shrink and mark the previous one as done
-void liveAlignFrame(void)
+// Call right after each eye is uploaded, left first
+void liveAlignFrame(int eye)
 {
-    if (gpuState == GPU_QUEUED) gpuState = GPU_READY;   
-    if (gpuState == GPU_REQUESTED) {
-        dbg("frame %dx%d ds %d: GPU shrink...", reqW, reqH, reqDs);
-        renderDownscale(reqFrame[0], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[0]);
-        renderDownscale(reqFrame[1], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[1]);
-        dbg("frame %dx%d ds %d: GPU shrink done", reqW, reqH, reqDs);
-        gpuState = GPU_QUEUED;
-    }
+    if (!eye && gpuState == GPU_QUEUED) gpuState = GPU_READY;
+    if (gpuState != GPU_REQUESTED) return;
+    renderDownscale(reqFrame[eye], reqW, reqH, reqDs, gpuTmp, gpuHalf, gpuOut[eye]);
+    if (eye) gpuState = GPU_QUEUED;
 }
 
 static void setJobCommon(Settings *s, int w, int h)
@@ -286,7 +284,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     if (gpuState == GPU_READY) {
         gpuState = GPU_IDLE;
         if (reqW == (int)view.camW && reqH == (int)view.camH) {
-            for (int e = 0; e < 2; e++) GSPGPU_InvalidateDataCache(gpuOut[e], (u32)(reqW / reqDs) * (reqH / reqDs) * 2);
+            for (int e = 0; e < 2; e++) camInvalidate(gpuOut[e], (u32)(reqW / reqDs) * (reqH / reqDs) * 2);
             job.gpu = true;
             job.ds = reqDs; job.ow = reqW / reqDs; job.oh = reqH / reqDs;
             job.flip = check.flip; job.bgr = check.bgr;

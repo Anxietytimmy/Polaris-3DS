@@ -42,5 +42,10 @@ u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *ri
 // Next free POL_ number
 int photoTakeNumber(void);
 
+// 3D/Dual in a few rows, reserve L/R until we are done
+typedef struct PicRows PicRows;
+PicRows *picRowsBegin(int mode, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix);
+void picRowsDraw(const PicRows *r, int y0, int y1, u8 *out);
+void picRowsEnd(PicRows *r);
 
 #endif

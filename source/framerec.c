@@ -6,6 +6,7 @@
 #include "framerec.h"
 #include "reccodec.h"
 #include "workers.h"
+#include "campump.h"
 
 
 static u16 *frames[REC_MAX_FRAMES];
@@ -563,18 +564,18 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
     }
     if (lin) {
         // Drop cache for GPU writes
-        GSPGPU_InvalidateDataCache(f, (u32)bytes);
+        camInvalidate(f, (u32)bytes);
         queueCopy(left, f, (u32)one);
         if (su.both && right) queueCopy(right, f + (size_t)su.w * su.h, (u32)one);
         else if (su.both) {
             memset(f + (size_t)su.w * su.h, 0, one);
-            GSPGPU_FlushDataCache(f + (size_t)su.w * su.h, (u32)one);
+            camFlush(f + (size_t)su.w * su.h, (u32)one);
         }
     } else {
-        GSPGPU_InvalidateDataCache(left, (u32)one);
+        camInvalidate(left, (u32)one);
         memcpy(f, left, one);
         if (su.both && right) {
-            GSPGPU_InvalidateDataCache(right, (u32)one);
+            camInvalidate(right, (u32)one);
             memcpy(f + (size_t)su.w * su.h, right, one);
         } else if (su.both) {
             memset(f + (size_t)su.w * su.h, 0, one);

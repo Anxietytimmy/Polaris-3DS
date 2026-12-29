@@ -6,6 +6,7 @@
 #include "imgenc.h"
 #include "settings.h"
 #include "simd.h"
+#include "camgate.h"
 #include "workers.h"
 #include "stb_image_write.h"
 
@@ -230,6 +231,7 @@ static void jpgRows(int r0, int r1, int slot, void *arg)
     int dc[3];
     bool have = false;
     for (int r = r0; r < r1; r++) {
+        camGate();
         if (!have) dcBefore(j, 0, j->row0 + r, dc);
         u32 *base = (u32 *)(j->mem + (size_t)r * j->cap);
         JBits b = { base, 0, 32 };

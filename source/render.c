@@ -14,6 +14,7 @@
 #include "previewfx.h"
 #include "framerec.h"
 #include "monfont.h"
+#include "campump.h"
 
 static bool canWide = true;
 static bool can3D = true;
@@ -50,6 +51,7 @@ static C3D_Tex tex[2]; // [eye]
 static C3D_Tex vtex[2];         // same for the cameras, in VRAM
 static bool camVram = false, camTried = false;
 static bool stageDirty = false;
+static const u16 *staged = NULL;   // cam frame that is tiled in camStaging right now
 static u32 camSize[2];          // picture in the camera texture, w << 16 | h
 static void gpuDrain(void);
 static void camTexFree(void);
@@ -352,6 +354,7 @@ void renderUploadFrame(const u16 *cam, int eye)
         // Tile in VRAM, then only copy its size
         u16 *out = (u16 *)t->data + (size_t)(TEX_H - h) * TEX_W;
         C3D_SyncDisplayTransfer((u32 *)cam, GX_BUFFER_DIM(w, h), (u32 *)camStaging, GX_BUFFER_DIM(w, h), TEXTURE_TRANSFER_FLAGS);
+        staged = cam;
         // A row of tiles is w * 8 * 2 bytes, in units of 16
         C3D_SyncTextureCopy((u32 *)camStaging, GX_BUFFER_DIM(w, 0), (u32 *)out, GX_BUFFER_DIM(w, TEX_W - w), w * h * 2, GX_TRANSFER_RAW_COPY(1));
         stageDirty = true;
@@ -361,6 +364,7 @@ void renderUploadFrame(const u16 *cam, int eye)
         C3D_SyncMemoryFill((u32 *)camStaging, 0, (u32 *)((u8 *)camStaging + CAM_STAGING_BYTES), GX_FILL_TRIGGER | GX_FILL_16BIT_DEPTH, NULL, 0, NULL, 0);
         stageDirty = false;
     }
+    staged = NULL;
     u16 *stage = camStaging ? camStaging : staging;
     if (stage) gpuToTex(cam, (int)w, (int)h, stage, t);
 }
@@ -1381,6 +1385,42 @@ static bool c2dBracketOk(void)
     return c2dOk == 1;
 }
 
+// C2D wont tell how many buffers a frame used, so instead get its context
+typedef struct {
+    float pos[3], texcoord[2], ptcoord[2];
+    u32 color;
+} C2dVertex;
+typedef struct {
+    DVLB_s *shader;
+    shaderProgram_s program;
+    C3D_AttrInfo attrInfo;
+    C3D_BufInfo bufInfo;
+    C3D_ProcTex ptBlend, ptCircle;
+    C3D_ProcTexLut ptBlendLut, ptCircleLut;
+    u32 sceneW, sceneH;
+    C2dVertex *vtxBuf;
+    u16 *idxBuf;
+    size_t vtxBufSize, vtxBufPos;
+    size_t idxBufSize, idxBufPos;
+} C2dContext;
+extern C2dContext __C2Di_Context __attribute__((weak));
+
+// Only flush text rendered, false if the frame changes
+static bool c2dFlushUsed(void)
+{
+    const C2dContext *c = &__C2Di_Context;
+    if (!c || !c2dLo || c2dHi <= c2dLo) return false;
+    const u8 *v = (const u8 *)c->vtxBuf, *i = (const u8 *)c->idxBuf;
+    if (c->vtxBufSize != 4 * C2D_DEFAULT_MAX_OBJECTS || c->idxBufSize != 6 * C2D_DEFAULT_MAX_OBJECTS) return false;
+    if (c->vtxBufPos > c->vtxBufSize || c->idxBufPos > c->idxBufSize) return false;
+    if (v < c2dLo || v + c->vtxBufSize * sizeof(C2dVertex) > c2dHi) return false;
+    if (i < c2dLo || i + c->idxBufSize * sizeof(u16) > c2dHi) return false;
+    if (c->vtxBufPos) camFlush(v, (u32)(c->vtxBufPos * sizeof(C2dVertex)));
+    if (c->idxBufPos) camFlush(i, (u32)(c->idxBufPos * sizeof(u16)));
+    return true;
+}
+
+
 // Have to modify this for 2D as their buffers are seperate. 
 void renderEndFrame(void)
 {
@@ -1388,7 +1428,7 @@ void renderEndFrame(void)
         C3D_FrameEnd(0);
     } else {
     // Only write draw buffers and CMD List
-    if (uiDrawn) GSPGPU_FlushDataCache(c2dLo, (u32)(c2dHi - c2dLo));
+    if (uiDrawn && !c2dFlushUsed()) camFlush(c2dLo, (u32)(c2dHi - c2dLo));
     if (cmdStart) {
         u32 words = (u32)(gpuCmdBuf - cmdStart) + gpuCmdBufOffset;
         GSPGPU_FlushDataCache(cmdStart, words * 4);
@@ -1396,6 +1436,7 @@ void renderEndFrame(void)
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     }
     endTick = svcGetSystemTick();
+    staged = NULL;
     uiDrawn = false;
     cmdStart = NULL;
 }
@@ -1416,9 +1457,12 @@ void renderEndFrame(void)
 void renderDownscale(const u16 *cam, int w, int h, int factor, u16 *tmp, u16 *half, u16 *out)
 {
     // camStaging free after uploads
-    if (camStaging) { tmp = camStaging; half = camStaging + (size_t)w * h; stageDirty = true; }
+    const bool vram = camStaging != NULL, there = vram && staged == cam;
+    if (vram) { tmp = camStaging; half = camStaging + (size_t)w * h; stageDirty = true; }
+    staged = NULL;
     u32 full = GX_BUFFER_DIM(w, h), hd = GX_BUFFER_DIM(w / 2, h / 2);
-    C3D_SyncDisplayTransfer((u32 *)cam, full, (u32 *)tmp, full, DS_TO_TILED);
+    // Use upload if we just finished, if not then this is similar enough
+    if (!there) C3D_SyncDisplayTransfer((u32 *)cam, full, (u32 *)tmp, full, vram ? TEXTURE_TRANSFER_FLAGS : DS_TO_TILED);
     if (factor != 4) {
         C3D_SyncDisplayTransfer((u32 *)tmp, full, (u32 *)out, full, DS_SHRINK);
         return;

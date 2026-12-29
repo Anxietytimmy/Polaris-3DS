@@ -50,8 +50,46 @@ static float wrap01(float v) { v = fmodf(v, 1.0f); return v < 0.0f ? v + 1.0f : 
 static float wrapHalf(float v) { v = wrap01(v + 0.5f); return v - 0.5f; }
 static double periodMs(void) { return perT > 0.0 ? perT / TICKS_MS : 1000.0 / 30.0; }
 
+// 16ms is best however a 25-75% allowance is good enough 
+#define PH_OK 0.25f
+#define PH_TRIES 6
+static enum { PH_WAIT, PH_SLOW, PH_DONE } phState;
+static int phTries;
+static u64 phUntil;
+
+static void phMeasure(u64 now)
+{
+    lastArr[0] = lastArr[1] = 0;
+    nSamples = vsCount = 0;
+    arrPhase = -1.0f;
+    haveMean = false;
+    settleUntil = now + (u64)(HFR_SETTLE_MS * TICKS_MS);
+}
+
+bool hfrPhaseStep(bool idle)
+{
+    if (phState == PH_DONE) return false;
+    if (phState == PH_SLOW) {
+        if (osGetTime() < phUntil) return false;
+        CAMU_SetFrameRate(SELECT_OUT2, FRAME_RATE_30);
+        phMeasure(svcGetSystemTick());
+        phState = PH_WAIT;
+        return true;
+    }
+    if (!idle || !haveMean) return false;
+    if (fabsf(meanPhase - 0.5f) <= PH_OK || phTries >= PH_TRIES) { phState = PH_DONE; return false; }
+    phTries++;
+    // handle 20fps
+    CAMU_SetFrameRate(SELECT_OUT2, FRAME_RATE_20);
+    phUntil = osGetTime() + 50;
+    phState = PH_SLOW;
+    return false;
+}
+
 void hfrReset(u64 now)
 {
+    phTries = 0;
+    phState = PH_WAIT;
     lastArr[0] = lastArr[1] = 0;
     perT = 0.0;
     nSamples = vsCount = 0;

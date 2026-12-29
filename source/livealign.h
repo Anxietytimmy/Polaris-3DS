@@ -12,7 +12,7 @@ bool liveAlignAvailable(void);
 
 bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active, char *msg, size_t msgSize);
 
-void liveAlignFrame(void);
+void liveAlignFrame(int eye);
 
 void liveAlignCancel(void);
 

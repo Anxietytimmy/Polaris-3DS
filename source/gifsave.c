@@ -10,6 +10,7 @@
 #include "postfx.h"
 #include "hfralign.h"
 #include "workers.h"
+#include "camgate.h"
 #include "px565.h"
 
 // Save frames written into RAM as a GIF
@@ -206,6 +207,7 @@ static __attribute__((noinline)) u8 nearestSlow(int key)
 // Save with 2 threads.
 // One builds data while the other writes in 256kb chunks on SD
 
+
 // SD writer
 #define GIF_POOL_MAX 4
 typedef struct { FILE *f; u8 *p; size_t n; volatile bool *err; } WrReq;
@@ -386,6 +388,7 @@ static inline __attribute__((always_inline)) void lzwStripsT(int s0, int s1, int
         if (s == 0) PUT(CLEAR, 9);
         u32 prefix = j->idx[(size_t)(j->y0 + ya) * j->stride + j->x0];
         for (int y = ya; y < yb; y++) {
+            camGate();
             const u8 *row = j->idx + (size_t)(j->y0 + y) * j->stride + j->x0;
             const u8 *px = row + (y == ya ? 1 : 0), *end = row + j->w;
             if (px >= end) continue;
@@ -586,7 +589,7 @@ static void halfRows(int y0, int y1, int slot, void *arg)
 
 // Data for tonemapping
 // Hold source frame in view until frames are unpacked
-typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; RecView view; } FrameSrc;
+typedef struct { u8 *rgb; const u16 *src; int stride, x0; HfrRows *rows; RecView view; PicRows *pic; } FrameSrc;
 
 static void srcFree(FrameSrc *fs)
 {
@@ -594,9 +597,11 @@ static void srcFree(FrameSrc *fs)
     // Keep trimming if no more images are built
     else picTrim();  
     hfrRowsEnd(fs->rows);
+    picRowsEnd(fs->pic);
     if (fs->view.px) recViewEnd(&fs->view);
     fs->rgb = NULL;
     fs->rows = NULL;
+    fs->pic = NULL;
 }
 
 // Left and right halves of a recorded frame
@@ -621,6 +626,8 @@ typedef struct {
     const u16 *src;   
     int stride, sx0;
     const HfrRows *rows;  
+    const PicRows *pic;
+    int bandH;
     u8 **band;
     // Shown in 565, saves BW
     bool s565;   
@@ -766,16 +773,18 @@ static void quantRows(int y0, int y1, int slot, void *arg)
     const QuantJob *j = (const QuantJob *)arg;
     const int w = j->w;
     const u8 *lut = P->lut;
-    u8 *band = j->rows ? j->band[slot] : NULL;
+    u8 *band = j->band ? j->band[slot] : NULL;
     int bandY = y0, bandEnd = y0;
     for (int y = y0; y < y1; y++) {
+        camGate();
         const u8 *__restrict p = j->rgb ? j->rgb + (size_t)y * w * 3 : NULL;
         if (band) {
             // Avoid building a full frame
             if (y >= bandEnd) {
                 bandY = y;
-                bandEnd = y + QUANT_BAND < y1 ? y + QUANT_BAND : y1;
-                hfrRowsDraw(j->rows, bandY, bandEnd, band);
+                bandEnd = y + j->bandH < y1 ? y + j->bandH : y1;
+                if (j->pic) picRowsDraw(j->pic, bandY, bandEnd, band);
+                else hfrRowsDraw(j->rows, bandY, bandEnd, band);
             }
             p = band + (size_t)(y - bandY) * w * 3;
         }
@@ -789,11 +798,11 @@ typedef struct { int x0, y0, x1, y1; } Rect4;
 // Color from RGB or 565 cam direct data
 static Rect4 quantFrame(const FrameSrc *fs, u8 *shown, bool s565, u8 *idx, int *rowX, int w, int h, bool first)
 {
-    QuantJob j = { fs->rgb, shown, idx, w, rowX, first, { 0 }, fs->src, fs->stride, fs->x0, fs->rows, NULL, s565 };
+    QuantJob j = { fs->rgb, shown, idx, w, rowX, first, { 0 }, fs->src, fs->stride, fs->x0, fs->rows, fs->pic, w > MAX_CAM_W ? QUANT_BAND / 2 : QUANT_BAND, NULL, s565 };
     // 1 band per worker slot
     static u8 bandMem[WORKERS_SLOTS][((MAX_CAM_W * 3 * QUANT_BAND + 4) + 31) & ~31] __attribute__((aligned(32)));
     u8 *bands[WORKERS_SLOTS];
-    if (fs->rows) {
+    if (fs->rows || fs->pic) {
         for (int k = 0; k < WORKERS_SLOTS; k++) bands[k] = bandMem[k];
         j.band = bands;
     }
@@ -934,6 +943,13 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
             *w = su->w; *h = su->h;
             *suffix = plainSuffix(part, R);
             return true;
+        }
+        // Same for 3D and dual, as long as a band fits
+        if (L && R && (m == MODE_3D || m == MODE_DUAL)) {
+            fs->pic = picRowsBegin(m, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+            if (fs->pic && *w <= 2 * MAX_CAM_W) return true;
+            picRowsEnd(fs->pic);
+            fs->pic = NULL;
         }
         if (fs->view.px) recViewEnd(&fs->view);
     }
@@ -1399,7 +1415,9 @@ static void liveWorker(void *arg)
         if (ours && restT > (u64)SYSCLOCK_ARM11)
             ours = (u64)workE * restT > 2 * (u64)(restE ? restE : 1) * workT;
         if (errs && ours && !c1Blamed) {
-            liveDuty = liveDuty > 20 ? liveDuty / 2 : 10;
+            // N3DS overflow cost in non HFR is only 1 frame
+            const int least = n3ds && !hfr ? 50 : 10;
+            liveDuty = liveDuty / 2 > least ? liveDuty / 2 : least;
             calmSince = now;
         } else if (now - calmSince > (u64)SYSCLOCK_ARM11 && liveDuty < 100) {
             liveDuty = liveDuty + 10 > 100 ? 100 : liveDuty + 10;

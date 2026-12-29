@@ -25,6 +25,8 @@
 #define WORKERS_SLOTS (WORKERS_MAX + 1)
 // % to take from Core1 for ourselves
 #define WORKERS_CORE1_LIMIT 65
+// Limit C1 to 30% on N3DS to prevent stalls.
+#define WORKERS_CORE1_LIMIT_CAMS 30
 
 void workersInit(void);
 void workersExit(void);
@@ -38,6 +40,8 @@ void parallelFor(int n, int minChunk, RangeFn fn, void *arg);
 void workersAllow(u32 coreMask); 
 // Ticks waiting on helpers
 u32 workersTakeWaitTicks(void);
+// While both cameras run, give more time to C1, only on N3DSs
+void workersForCams(bool on);
 
 // Run  fn(arg) on fastest idle core
 int  workersStart(int core, void (*fn)(void *), void *arg);
