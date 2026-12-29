@@ -227,9 +227,22 @@
 ### Status monitor
 - When enabled, it replaces the battery life indicator for a small status monitor
 - It displays current CPU/GPU/RAM/Battery stats
+- usage is refreshed every 100ms, while the battery is refreshed every 1 sceond
 - It will persist in the gallery as well
 
+## Dual/3D
 
+### Calibration/Left Camera
+- Controls if hardware calibration data is used or not
+- Should always be enabled except for edge cases
+- Left camera controls which outer camera is considered the left one.
+- In every singel model I have tested, it has always been Outer2, but if yours is different for whatever reason, the option is there
+
+### Align on shot/Live align
+- Align on shot will run alignment for cameras once a picture is taken.
+- Disabling will rely on either manual calibration or the last alignment 
+- Live align will scan the cameras to alight depending on the current scene in real time. 
+- It will also run while recording. 
 
 ### Notification LED
 - Flashing Blue indicates saving data, Red indicates RAM frames and orange indicates low light stacking.
