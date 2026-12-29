@@ -97,28 +97,18 @@
 - Frame rate sets the maximum exposure time, lower values will allow for more light to reach the sensor
 - This results in less noise or more light in a scene.
 
-### Top screen
-- Controls the display mode. 
-- Every 3DS model except the 2DS has an unused 800x240 mode for the top screen.
-- Presumably this was for previewing 3D during development
-- The 2DS cannot use this due to lacking the pixels, as it is simply one large screen split in half.
-- 800px will double the horizontal resolution. allowing for sharper and clearer previews and image viewing for an almost nonexistant performance penalty.
-- 3D will force 400px as the paralax barrier despite using 800 lines, splits into 400 per eye.
-
-### Front + Back view
-- Chooses how Front + Back displays the camera and saves the image
-- Insert has the outer camera as much larger than the inner.
-- The inner is then shown in a small window on the lower right frame.
-- Side by side shows them as the name implies.
-- Choosing side by side will also stitch together the cameras when saving them.
-
 ### IR LED
 - Only avalible on N3DS/N3DSXL
 - Face tracking on N3DS is facilitated in low light conditions by an Infrared LED on the side of the front camera.
 - This also results in the front camera on these models being extremely sensitive to infrared light
 - Not only does this result in some very intersting captures outdoors, but it also meanas that a surpringly good night vision experience.
 
-## Image settings
+### Distance/Fine X
+- Only shown in modes that use both outer cameras
+- Distance is a toggle which causes a more granular alignment measurement for the cameras
+- Fine X allows for adjusting the offsets of camera alignment manually, by 2px in either direction
+
+## Photo settings
 ### Auto Exposure/Exposure
 - Controls weather the 3DS will automatically adjust exposure and ISO or if it should be disabled
 - As of right now, I haven't found a way to manually set exposure/ISO values, so this is as close as it gets
@@ -134,48 +124,9 @@
 - Off can reduce the time taken when writing images and is recommend to be off for stacking
 - Forced off for HFR.
 
-### Gif Size
-- Save GIFS as full size or half size
-- Relative to the saved resolution
-- Can increase live gif performance
-
-### Clear after save
-- Controls how the user is prompted after saving a series of frames.
-- Ask prompts the user, Always will clear, and never is self explainitory.
-
-### HFR Align
-- Controls if Gifs are aligned in post, similar to auto align when using HFR.
-- If this is not enabled, then the image will shift perspectives constantly, especially the closer an object is.
-
-## Photo settings
-### Low Light
-- Controls the amount of frames stacked for low light conditons
-- At 16frames, there is an option to instead stack images for denoising only
-- Dependiong on the mode, it will also use both cameras to increase its effect.
-
-### Photo format
-- Sets JPG or PNG as the format of choice for saved images
-
-### Save RAW
-- Toggle saving a .DNG file
-- The 3DS camera doesn't actually support sending raw camera data, so what is written is the RGB565 data recieved.
-- .DNG files are saved alongside the chosen format
-- Not used in RAM as files saved there are already RAW
-
-### Save to
-- Sets save location, either the SD card or RAM
-- RAM has 4-8MB for saving images, only really inteded for testing.
-
-### Shutter sound
-- Sets if the shutter sound is active or not
-
 ### Clear RAM
-- Pressing this resets all images stored in RAM, useful after frames have been written.
-
-### Live GIF
-- Enabling this will record GIF data as it is being saved to memory
-- The recording will end when either memory is exhausted or 16384 frames are reached in total
-- Disabling will instad save frames directly into memory before following the usual prompts
+- Shows how much memory is in use by photos in memory or frames
+- Pressing it will clear everything in it.
 
 ## Post Process filter settings
 ### Color
@@ -191,73 +142,94 @@
 ### Dither
 - Simple dithering effect, between 1/2 bit dithering with or without bayer.
 
-### Remember settings
-- When enabled, this will read and write to a configuration file (settings.ini), all current settings
-- It will be saved on exit, at which point the settings will be restored once the app is opened again
-
-## Dual/3D settings
-### Distance
-- Sets the distance value used for automatic alignment
-- Pressing A sets this to automatic.
-
-### Fine X/Calibration
-- Per pixel X value for the camera displacement
-- Useful if camera calibration is incorrect or otherwise misbehaving
-- Calibration toggles if the default calibration stored on device should be used or ignored
-
-### Left Camera
-- Chooses which camera is assigned as the left one
-- So far on every model I have tested it has been Outer 2, but if for some reason it is flipped on yours, the option is there
-
-### Align on shot
-- Enable or disable camera aligment calibration when taking a picture
-
-### Live Align
-- Controls realtime alignment of the camera view for Dual/3D Mode
-- On all models, it samples 30 times per second and adjusts accordingly.
-- On O3DS, for some reason 400x240 in 3D crashes live align entirely.
-- To get around this, 400x240 scaling falls back on the CPU, which is much slower.
 
 ## Info
-### Calibration
-- Displays the calibration pulled from the hardware
-- Shows the viewing angle, distance and other factors for the outer cameras
 
+## View tab
 ### Stats
-- Status checks, displays framerate, time taken
-- CPU usage per core (4 on N3/2DS and 2 on O3/2DS)
-- GPU usage, time taken, and CMDBUF usage
-- VRAM usage
-- Linear/Heap usage
-- Baseline values for pixel data
+- Displays current statistics of the app
+- Shows current frame rate, CPU time per frame, CPU usage per core
+- GPU usage, GPU frame time, cmdbuf usage
+- VRAM, Heap, Linear usage
+- Overflows and skipped camera frames
+- Base values for live align, as well as the current shift in px and % increase
 
 ### Saving
-- Displays current ram usage
-- HFR data
-- GIF recording data
-- Time taken for ecoding/saving/post process
-- Time spend on GIFs on core 0
+- Displays stats of currently saving or last saved process.
+- Shows how many phots are in memory as well as used space
+- Time taken saving, as well as time taken per saving process
+- Amount of photos in file
+
+### Calibration
+- Displays calibration values of the two outer caneras
+- Useful for determining distance issues, or corrupt information
 
 ### HFR Timing
-- Displays the time taken for frames to arrive
-- Also shows errors, skipped draws, and desync events.
+- Only displayed if HFR is used
+- Displays the time taken per camera for frames to arrive, the offset, shown vs skipped and buffer errors
 
-### Gallery
-### Photos
-- View saved photos and replay gifs. The top screen displays the current image, while the bottom screen shows a thumbnail view of 12 total images per page.
-- Gifs and 3D pictures are indicated with a small badge on the thumbnail.
-- Text near the bottom shows the file name as well as the resolution of the image.
+## Settings
 
-### RAM 
-- Shows the currently saved images in memory
-- A save button is displayed if frames are in memory.
-- When chosen, the option is given to save as a GIF or save each frame as an individual image.
+## Saving
 
-### Info
-- Shows the total photo and number, filename, resolution, and size.
-- Gifs will display their frame rate and rendering stats.
-- Due to decoding not being fast enough for real time rendering, GIFs will buffer for a maximum of 5 seconds before playback begins.
-- This is much more prevalent on O3DS, however once all frames are decoded, they will stay in memory to ensure smooth playback
+### Save to/ Photo format
+- Choice of saving to SD directly or into a small pool in memory for testing
+- Choice of saving as JPG or PNG
+
+### JPG Quality
+- Only visible if saving as JPG
+- Configurable from 50-100
+- Colors are saved at half res below 90, default is 92
+
+### Save RAW
+- Toggles saving a .DNG file or not. 
+
+### Shutter sound
+- Controls if the camera makes a sound when a picture is taken
+
+### Remember settings
+- Settings are saved to /Polaris/config.ini
+- If disabled, then settings will be their defaults when the app is opened again
+- If enabled, then every setting will be retained on the next boot
+
+## GIF
+
+### Live GIF/Compress Frames
+- Live GIF will attempt to save GIF data as it is being recorded. 
+- If this is not used, then frames will be recorded until memory is exhausted
+- Recomended to be left on as it extends recording time by 20% even in the wrost cases
+- Compress frames will use very basic compression to try to fit more recording time.
+- In certain scenarions, especially on O3DS it can worsen performance if used in combination with Live GIF
+- For O3DS, Live GIF + Compression can be used with at least a 10% increase to recording time
+- N3DS will see about a 20-50% increase in time, if not being sustained outright
+
+### Gif Size/Clear after save
+- Gif size sets the saved resolution of the GIF, either 50% or full
+- Works off the base resolution (ie 640x480 -> 320x240)
+- Clear after save controls if the user is prompted as to what to do when frames are finished saving if not using live GIF
+- Ask will always pop up a dialog asking if frames should be cleared, Always and never are self explainitory
+
+## Display
+
+### Top Screen
+- Controls the resolution of the top display
+- On all 3DS consoles except the 2DS, a 800px mode is avalible
+- Normally, only a 400x240 mode is used, with 3D technically using 800px, but splitting it into 400px per eye.
+- This will instead display 2D content in the 800px window, allowing for sharper everything for almost no performance cost
+- Will be forced to 400 for 3D to function, and will not be displayed on 2DS
+- Can in some occasions cause worse GPU performance under very specific cirumstances
+
+### Front + Back view
+- Controls how front + back images are previewed and saved
+- Insert will display the front camera as a small window in the bottom right of the preview, and save the images as seperate files
+- Side by side will combine the two and display them side by side, stitching both and saving only one file
+
+### Status monitor
+- When enabled, it replaces the battery life indicator for a small status monitor
+- It displays current CPU/GPU/RAM/Battery stats
+- It will persist in the gallery as well
+
+
 
 ### Notification LED
 - Flashing Blue indicates saving data, Red indicates RAM frames and orange indicates low light stacking.
