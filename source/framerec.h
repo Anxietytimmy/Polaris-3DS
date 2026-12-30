@@ -25,7 +25,7 @@ typedef struct {
 } RecSetup;
 
 bool recStart(const RecSetup *setup);  
-bool recAdd(const u16 *left, const u16 *right); 
+bool recAdd(const u16 *left, const u16 *right, u64 tick); 
 bool recAddCam(const u16 *frame, int cam, u64 tick);
 
 // Cam writes directly into recording memory, only works for Single/HFR as other modes depend on double buffer to function
@@ -45,7 +45,6 @@ const RecSetup *recSetup(void);
 typedef struct { const u16 *px; int pin, slot; u16 *own; } RecView;
 bool recView(int i, RecView *v);  
 void recViewEnd(RecView *v);
-bool recHas(int i);
 int recCam(int i);
 size_t recBytes(void);
 u32 recTimeUs(int i);

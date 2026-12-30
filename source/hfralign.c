@@ -104,7 +104,6 @@ static inline __attribute__((always_inline)) void lumaEven(const LumaJob *lj, in
 
 static void lumaRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const LumaJob *lj = (const LumaJob *)arg;
     if (lj->g->ds == 4) { lumaEven(lj, y0, y1, 4); return; }
     if (lj->g->ds == 2) { lumaEven(lj, y0, y1, 2); return; }
@@ -183,7 +182,6 @@ static inline __attribute__((always_inline)) void warpLowT(const u8 *r2, const G
 
 static void warpLowRows(int b0, int b1, int slot, void *arg)
 {
-    (void)slot;
     const WarpLowJob *j = (const WarpLowJob *)arg;
     if (!(j->g->ds & (j->g->ds - 1))) warpLowT(j->r2, j->g, j->v, j->dst, true, b0, b1);
     else warpLowT(j->r2, j->g, j->v, j->dst, false, b0, b1);
@@ -202,7 +200,6 @@ typedef struct { u8 *img; int sw, sh; u16 *tmp; u8 *half; } HighPassJob;
 
 static void highPassCols(int x0, int x1, int slot, void *arg)
 {
-    (void)slot;
     const HighPassJob *j = (const HighPassJob *)arg;
     const int R = HP_R, sw = j->sw, sh = j->sh;
     const u8 *img = j->img;
@@ -232,7 +229,6 @@ static void highPassCols(int x0, int x1, int slot, void *arg)
 
 static void highPassRows(int p0, int p1, int slot, void *arg)
 {
-    (void)slot;
     const HighPassJob *j = (const HighPassJob *)arg;
     const int R = HP_R, sw = j->sw, sh = j->sh, hw = sw / 2, hh = sh / 2;
     // x / 81 up to 81 * 255 fits in 22b, saves us long mul
@@ -309,7 +305,6 @@ static inline u32 coarseCost(const u32 *ref, const u8 *b, int hw)
 
 static void blockRows(int j0, int j1, int slot, void *arg)
 {
-    (void)slot;
     const BlockJob *bj = (const BlockJob *)arg;
     const Geo *g = bj->g;
     int sw = g->sw, sh = g->sh, hw = sw / 2, hh = sh / 2, side = 2 * HA_HALF;
@@ -792,7 +787,6 @@ static void drawBand(const DrawJob *d, int y0, int y1, u8 *out)
 
 static void drawRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const DrawJob *d = (const DrawJob *)arg;
     drawBand(d, y0, y1, d->rgb + (size_t)y0 * d->ew * 3);
     if (d->pct) __atomic_store_n(d->pct, __atomic_add_fetch(d->done, y1 - y0, __ATOMIC_RELAXED) * 100 / d->h, __ATOMIC_RELAXED);

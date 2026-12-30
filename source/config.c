@@ -43,11 +43,15 @@ static const Field FIELDS[] = {
     F("fbside",      T_BOOL, fbSide, 0, 1),
     F("gifhalf",     T_BOOL, gifHalf, 0, 1),
     F("gifclear",    T_U8,   gifClear, 0, NUM_CLEARS - 1),
+    F("gif60",       T_U8,   gif60, 0, NUM_GIF60 - 1),
     F("irled",       T_BOOL, irLed, 0, 1),
     F("hfralign",    T_BOOL, hfrAlign, 0, 1),
     F("livegif",     T_BOOL, liveGif, 0, 1),
     F("recpack",     T_BOOL, recPack, 0, 1),
     F("monitor",     T_BOOL, monitor, 0, 1),
+    F("night",       T_BOOL, night, 0, 1),
+    F("shutterspeed", T_U8,  speed, 0, NUM_SPEEDS - 1),
+    F("iso",         T_U8,   iso, 0, NUM_ISOS - 1),
 };
 #undef F
 #define NUM_FIELDS (int)(sizeof FIELDS / sizeof FIELDS[0])

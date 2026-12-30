@@ -57,8 +57,35 @@ static const RateOpt RATES[] =
     { "15FPS", FRAME_RATE_15 },
     { "10FPS", FRAME_RATE_10 },
     { "5FPS", FRAME_RATE_5 },
+    { "58FPS whole view", FRAME_RATE_30 },
+    { "58FPS middle", FRAME_RATE_30 },
 };
 #define NUM_RATES (int)(sizeof(RATES) / sizeof(RATES[0]))
+#define RATE_FAST 7
+// below 20fps the camera's clockrate is lower
+#define SLOW_CLOCK(rate) ((rate) >= 3 && (rate) < RATE_FAST)   
+
+// 58fps is possible by reading only half the camera data, either every other pair or only middle rows.
+// Two cameras get a longer frame so their time limits are the same as 30
+typedef struct { SizeOpt size; u16 top, bottom, rows, frame[2]; } FastOpt;
+static const FastOpt FASTS[NUM_RATES - RATE_FAST] = {
+    { { "640x232, stretched", SIZE_VGA, 640, 232 }, 0, 487, 3 << 2 | 1 << 5, { 264, 274 } },
+    { { "640x240, middle", SIZE_VGA, 640, 240 }, 120, 367, 1 << 2 | 1 << 5, { 268, 278 } },
+};
+
+static inline bool isFast(int w, int h) { return w == 640 && h <= 240; }
+static inline bool isSquashed(int w, int h) { return w == 640 && h == 232; }
+
+// Manual shutter/ISO. 100 is about the lowest gain equivalent, and above 1000ms the camera restarts
+typedef struct { const char *name; u32 us; } SpeedOpt;
+static const SpeedOpt SPEEDS[] = {
+    { "Hold", 0 }, { "1/2000", 500 }, { "1/1000", 1000 }, { "1/500", 2000 }, { "1/250", 4000 }, { "1/125", 8000 },
+    { "1/100", 10000 }, { "1/60", 16667 }, { "1/50", 20000 }, { "1/30", 33333 }, { "1/15", 66667 }, { "1/8", 125000 },
+    { "1/4", 250000 }, { "1/2", 500000 }, { "1s", 1000000 },
+};
+#define NUM_SPEEDS (int)(sizeof(SPEEDS) / sizeof(SPEEDS[0]))
+static const u16 ISOS[] = { 0, 100, 150, 200, 300, 400, 600, 800, 1200, 1600 };   // 0 = Hold
+#define NUM_ISOS (int)(sizeof(ISOS) / sizeof(ISOS[0]))
 
 // WB values
 typedef struct { const char *name; CAMU_WhiteBalance wb; } WbOpt;
@@ -102,6 +129,10 @@ enum { SAVE_SD, SAVE_RAM, };
 // Handling of recorded frames once saved
 enum { CLEAR_ASK, CLEAR_ALWAYS, CLEAR_NEVER, NUM_CLEARS };
 static const char *const CLEAR_NAMES[NUM_CLEARS] = { "Ask", "Always", "Never" };
+
+// Handle HFR/58fps gifs, since their step rate isn't entirely standard
+enum { GIF60_FULL, GIF60_50, GIF60_SLOW, NUM_GIF60 };
+static const char *const GIF60_NAMES[NUM_GIF60] = { "Full speed", "50FPS", "Slow 0.5x" };
 
 // Post process
 typedef struct { const char *name; bool mono; u8 mul[3], add[3]; } ColorOpt;
@@ -147,6 +178,7 @@ typedef struct {
     bool fbSide;
     bool gifHalf;
     u8 gifClear;
+    u8 gif60;        // GIF60_, speed of the GIFs past 50fps
     bool irLed;
     bool hfrAlign;   // line HFR camera 2 frames up with camera 1 when saving
     bool liveGif;    // Write GIF while its being recorded
@@ -154,20 +186,22 @@ typedef struct {
     bool remember;   // Settings saved to file
     u8 jpgQuality;   // JPG_Q_MIN to JPG_Q_MAX
     bool monitor;    // Performance numbers in place of the battery
+    bool night;      // Official night mode, sets gain to 4x
+    u8 speed, iso;   // Speed/iso
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
     M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR,
-    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_JPGQ, M_MONITOR, M_COUNT };
+    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_JPGQ, M_MONITOR, M_NIGHT, M_SPEED, M_ISO, M_GIF60, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames", "JPG quality", "Status monitor"
+    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames", "JPG quality", "Status monitor", "Night mode", "Shutter speed", "ISO", "60FPS GIFs"
 };
 
 // Small helper functions

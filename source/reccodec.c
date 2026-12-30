@@ -88,7 +88,6 @@ typedef struct { const u16 *src; int w, h; u8 *tmp; u32 *size; } EncJob;
 
 static void encStrips(int s0, int s1, int slot, void *arg)
 {
-    (void)slot;
     const EncJob *j = (const EncJob *)arg;
     const int w = j->w;
     for (int s = s0; s < s1; s++) {
@@ -192,7 +191,6 @@ typedef struct { const u8 *in, *tail; int split, w, h; u16 *dst; } DecJob;
 
 static void decStrips(int s0, int s1, int slot, void *arg)
 {
-    (void)slot;
     const DecJob *j = (const DecJob *)arg;
     const int w = j->w;
     const u32 *off = (const u32 *)j->in;
@@ -234,7 +232,6 @@ void rcDecodeSplit(const u8 *in, const u8 *tail, int split, int w, int h, u16 *d
     parallelFor(strips(h), 2, decStrips, &j);
 }
 
-void rcDecode(const u8 *in, int w, int h, u16 *dst) { rcDecodeSplit(in, NULL, strips(h), w, h, dst); }
 
 int rcStrips(int h) { return strips(h); }
 size_t rcStripStart(const u8 *in, int h, int k) { return headBytes(h) + ((const u32 *)in)[k]; }

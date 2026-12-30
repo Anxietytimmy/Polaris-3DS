@@ -50,6 +50,8 @@ void workersWait(int core);
 
 // Ticks a core has spent working
 u32 workersTicks(int core);
+// Count other threads instead of just actively working camera ones
+void workersMark(bool on);
 // Bottom screen tasks
 void workersStatsText(char *out, size_t n, u64 elapsedTicks);
 

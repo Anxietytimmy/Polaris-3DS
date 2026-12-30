@@ -264,7 +264,6 @@ static const u8 DITHER4[4][4] = {
 
 static void finishRows(int start, int end, int slot, void *arg)
 {
-    (void)slot;
     const FinishJob *f = (const FinishJob *)arg;
     u8 *rgb = f->rgb;
     const u16 *lut = f->lut;

@@ -11,7 +11,6 @@ static inline u32 lumaW(u32 p) { return mulAdd16(lo16(p), 77 | 29 << 16, 150 * (
 
 // Dividing on A11 is pain
 static inline int div255(int v) { return (v + 128 + ((v + 128) >> 8)) >> 8; }
-static inline int iabs(int v) { return v < 0 ? -v : v; }
 // RGB8 rows into one word loads, the last byte reconstructed
 static inline u32 loadRgb(const u8 *p) { return p[0] | (u32)p[1] << 8 | (u32)p[2] << 16; }
 
@@ -301,7 +300,6 @@ static inline __attribute__((always_inline)) void toneSpan(const ToneJob *j, int
 
 static void toneRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     ToneJob *j = (ToneJob *)arg;
     const int d = !j->levels ? D_NONE : j->fs ? D_FS : D_BAYER;
 #define KIND(m, s) (d == D_NONE ? toneSpan(j, y0, y1, m, s, D_NONE) : d == D_FS ? toneSpan(j, y0, y1, m, s, D_FS) : toneSpan(j, y0, y1, m, s, D_BAYER))

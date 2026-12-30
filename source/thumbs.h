@@ -20,6 +20,9 @@ void thumbsAddRGB(const char *name, const u8 *rgb, int w, int h);
 // Page show on bottom screen, if thumbnails are missing then they get queued to be generated
 bool thumbsPage(const char *const *keys, int n);
 
+// Thumbnails left to make
+bool thumbsBusy(void);
+
 // Per cell status
 // Where 0 = loading, 1 = ready, 2 = failed
 int thumbsCellState(int cell);

@@ -11,6 +11,8 @@ void camGateReset(void);
 void camGateArm(int p, bool start);
 // Wait 4ms at most for buffers
 void camGateWait(u32 beforeUs);
+// True if no camera needs a buffer for that long
+bool camGateQuiet(u32 us);
 
 extern volatile bool camGateOn;
 void camGateSlow(void);

@@ -97,6 +97,16 @@
 - Frame rate sets the maximum exposure time, lower values will allow for more light to reach the sensor
 - This results in less noise or more light in a scene.
 
+## 58FPS
+- 58FPS is avalible Single,Dual and 3D modes. In Dual/3D its closer to 56FPS
+- This mode requires a shutter speed at or below 1/60, being darker and noiser by nececity
+- 58FPS is done by only reading half of the avalible rows, with two variants to choose from
+- Whole view keeps the aspect ratio, however it drops resolution to 320x232, post processed back to 640x464, GIFs are saved at the orinal resolution
+- Middle is instead 640x240, cutting the vertical FOV in half
+- When switching into this mode, the camera will meter at 33ms before switching over to 58fps.
+- Brightness will be adjusted with the scene unelss we are recording
+- Low light staking is disabled
+
 ### IR LED
 - Only avalible on N3DS/N3DSXL
 - Face tracking on N3DS is facilitated in low light conditions by an Infrared LED on the side of the front camera.
@@ -111,10 +121,16 @@
 ## Photo settings
 ### Auto Exposure/Exposure
 - Controls weather the 3DS will automatically adjust exposure and ISO or if it should be disabled
-- As of right now, I haven't found a way to manually set exposure/ISO values, so this is as close as it gets
 - When using auto exposure, the exposure setting acts as a bias, while without it, it can sometimes influence the final image
 - However most of the time it seems to just do nothing at all except when set to a positive value
 - In HFR mode, it is enabled for one second before locking, with Manual set to -5.
+
+### Shutter speed/ISO
+- Shown when disabling auto exposure
+- Functional in all modes, shutter goes from 0.5ms->1000ms.
+- ISO goes from 100->1600
+- Hold uses auto exposure for that given target
+- Independent of settings, the camera will still meter for white balance
 
 ### White Balance
  - Allows the user to have WB be automatically set or manually set to a desired value
@@ -123,6 +139,10 @@
 - Toggles the camera's default Noise Filter on or off
 - Off can reduce the time taken when writing images and is recommend to be off for stacking
 - Forced off for HFR.
+
+### Night mode
+- Uses Nintendo's official night mode, which raises gain to 4x on O3DS or 6x on N3DS
+- Adds pretty heaviy noise
 
 ### Clear RAM
 - Shows how much memory is in use by photos in memory or frames
@@ -203,9 +223,14 @@
 - For O3DS, Live GIF + Compression can be used with at least a 10% increase to recording time
 - N3DS will see about a 20-50% increase in time, if not being sustained outright
 
-### Gif Size/Clear after save
+### Gif Size/Clear after save/60FPS GIF's
 - Gif size sets the saved resolution of the GIF, either 50% or full
 - Works off the base resolution (ie 640x480 -> 320x240)
+- 60FPS GIFs sets how recordings from HFR and 58FPS modes are saved
+- To make a long story short 60fps in a GIF is all over the place.
+- Full speed will keep every frame, 50fps discards frames but is the most compatible
+- Many browsers will play at half rates instead of proper 60
+- Slow 0.5x will keep every frame but force playback to half speed to get a pretty terrible slow mo effect
 - Clear after save controls if the user is prompted as to what to do when frames are finished saving if not using live GIF
 - Ask will always pop up a dialog asking if frames should be cleared, Always and never are self explainitory
 

@@ -586,7 +586,7 @@ static bool addFrame(const u16 *left, const u16 *right, int cam, u64 tick)
 }
 
 
-bool recAdd(const u16 *left, const u16 *right) { return addFrame(left, right, 0, 0); }
+bool recAdd(const u16 *left, const u16 *right, u64 tick) { return addFrame(left, right, 0, tick); }
 bool recAddCam(const u16 *frame, int cam, u64 tick) { return addFrame(frame, NULL, cam ? 1 : 0, tick); }
 
 static int cmpU32(const void *a, const void *b)
@@ -612,7 +612,7 @@ static bool snapFit(int n, u32 *out)
         int c = cams[i];
         if (last[c] >= 0) {
             u32 g = tus[i] - tus[last[c]];
-            if (g > 25000 && g < 45000) d[nd++] = g;
+            if (g > 14000 && g < 45000) d[nd++] = g;
         }
         last[c] = i;
     }
@@ -845,4 +845,3 @@ void recViewEnd(RecView *v)
     v->pin = v->slot = -1;
 }
 
-bool recHas(int i) { return i >= 0 && i < count && (frames[i] || packed[i]); }

@@ -121,6 +121,9 @@ static int pickCore(void)
 
 bool liveAlignAvailable(void) { return pickCore() >= 0; }
 
+// Leave out a few rows at 58fps, or the GPU could not shrink it
+static int alignRows(void) { int h = (int)view.camH; return isFast((int)view.camW, h) ? h & ~31 : h; }
+
 // Sizes the GPU can handle, shrink 2x or 4x with multiples of 8
 static bool gpuSize(int w, int h, int *ds)
 {
@@ -283,7 +286,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     // GPU side done
     if (gpuState == GPU_READY) {
         gpuState = GPU_IDLE;
-        if (reqW == (int)view.camW && reqH == (int)view.camH) {
+        if (reqW == (int)view.camW && reqH == alignRows()) {
             for (int e = 0; e < 2; e++) camInvalidate(gpuOut[e], (u32)(reqW / reqDs) * (reqH / reqDs) * 2);
             job.gpu = true;
             job.ds = reqDs; job.ow = reqW / reqDs; job.oh = reqH / reqDs;
@@ -299,7 +302,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
     u64 now = osGetTime();
     if (now - lastStart < (core == 2 ? LIVE_ALIGN_MS_N3DS : LIVE_ALIGN_MS)) return changed;
     lastStart = now;
-    int w = (int)view.camW, h = (int)view.camH, ds;
+    int w = (int)view.camW, h = alignRows(), ds;
 
     bool gpuOk = gpuSize(w, h, &ds), bufOk = gpuOk && gpuBuffers();
     if (gpuOk && !bufOk) dbg("%dx%d: GPU buffers failed, %d KB linear free", w, h, (int)(linearSpaceFree() / 1024));

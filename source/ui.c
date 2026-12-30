@@ -4,6 +4,7 @@
 #include <string.h>
 #include "settings.h"
 #include "ui.h"
+#include "camregs.h"
 #include "thumbs.h"
 #include "irled.h"
 #include "render.h"
@@ -46,15 +47,15 @@
 
 // Settings tab, because some things are just clutter
 enum { SUB_SAVING = NUM_TABS, SUB_GIF, SUB_DISPLAY, SUB_DUAL, NUM_PAGES };
-#define NUM_SUBS (NUM_PAGES - NUM_TABS)
 static const char *const TAB_NAMES[NUM_PAGES] = { "Camera", "Photo", "Post", "Info", "Saving", "GIF", "Display", "Dual/3D" };
-static const int TAB_ITEMS[NUM_PAGES][MAX_ROWS] = {
-    { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, M_DIST, M_FINEX },
-    { M_AE, M_EXP, M_WB, M_NOISE, M_STACK, M_CLEARRAM, -1 },
+#define TAB_MAX (MAX_ROWS + 2)   // some are never shown together
+static const int TAB_ITEMS[NUM_PAGES][TAB_MAX] = {
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, M_DIST, M_FINEX, -1 },
+    { M_AE, M_EXP, M_SPEED, M_ISO, M_WB, M_NOISE, M_NIGHT, M_STACK, M_CLEARRAM },
     { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
     { -1, -1, -1, -1, -1, -1, -1 },
     { M_SAVERAM, M_FMT, M_JPGQ, M_RAW, M_SHUTTER, M_REMEMBER, -1 },
-    { M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIFCLEAR, M_HFRALIGN, -1, -1 },
+    { M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIF60, M_GIFCLEAR, M_HFRALIGN, -1 },
     { M_WIDE, M_FBVIEW, M_MONITOR, -1, -1, -1, -1 },
     { M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1, -1, -1 },
 };
@@ -112,6 +113,10 @@ static int visibleTabs(int *list)
 // Bar cells
 static int barCells(int nv) { return inSub(tab) ? nv + 1 : nv; }
 
+// Replace exposure bias and night mode with shutter/iso
+static bool camModes(const Settings *s) { return (s->mode == MODE_SINGLE || s->mode == MODE_DUAL || s->mode == MODE_3D) && camRegsReady(); }
+static bool canManual(const Settings *s) { return !s->autoExp && camModes(s); }
+
 // Leave out rows which don't work on other models
 // Only show DUAL settings if we are actually in DUAL, insane concept
 static bool rowShown(const Settings *s, int item)
@@ -119,13 +124,16 @@ static bool rowShown(const Settings *s, int item)
     if (item == M_IRLED) return irledSupported();
     if (item == M_WIDE) return renderCanWide();
     if (item == M_JPGQ) return !s->png;
+    if (item == M_SPEED || item == M_ISO) return canManual(s);
+    if (item == M_SIZE || item == M_STACK) return s->rate < RATE_FAST || !camModes(s);   // 58fps has its own size
+    if (item == M_EXP || item == M_NIGHT) return !canManual(s);
     if (item == M_DIST || item == M_FINEX) return isStereo(s) || s->mode == MODE_HFR;
     return true;
 }
 
 static int rowItem(const Settings *s, int t, int r)
 {
-    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++)
+    for (int i = 0; i < TAB_MAX && TAB_ITEMS[t][i] >= 0; i++)
         if (rowShown(s, TAB_ITEMS[t][i]) && r-- == 0) return TAB_ITEMS[t][i];
     return -1;
 }
@@ -136,7 +144,7 @@ static int rowCount(const Settings *s, int t)
 {
     if (t == TAB_INFO) return 2;
     int n = 0;
-    for (int i = 0; i < MAX_ROWS && TAB_ITEMS[t][i] >= 0; i++) if (rowShown(s, TAB_ITEMS[t][i])) n++;
+    for (int i = 0; i < TAB_MAX && TAB_ITEMS[t][i] >= 0; i++) if (rowShown(s, TAB_ITEMS[t][i])) n++;
     return n;
 }
 

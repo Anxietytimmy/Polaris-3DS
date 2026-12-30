@@ -7,6 +7,11 @@
 // Recovering from overflows restarts cameras, which leads to visible stutter. 
 // To kinda solve that, we keep 3 buffers ready for cameras to recover somewhat transparently, its seperate to main as to not be bothered by vblank or GPU issues
 #define PUMP_BUFS 3
+// See I2C instanity, but in short for faster frame rates, reserve an additional buffer
+#define PUMP_BUFS_FAST 4
+// Smaller frames go two to a buffer, enough for a queue
+#define PUMP_SLOTS (2 * PUMP_BUFS_FAST)
+#define PUMP_QUEUE 5
 // overflows within limits, bullshit with cam
 #define PUMP_RETRIES 4
 #define PUMP_RETRY_MS 150
@@ -17,13 +22,15 @@
 
 // Shared with main
 typedef struct {
-    u16 *(*bufs)[PUMP_BUFS];      // [port][buffer], One written to, one shown, one ready
+    u16 *(*bufs)[PUMP_BUFS_FAST];      // [port][buffer], One written to, one shown, one ready
     u16 **armed, **ready;         // [port], ready
     Handle *recv;                 // [port], receives already running
     const Handle *err;            // [port]
     int *skip;                    // [port], frames to throw away
+    u32 ports;                    // bit per port, single camera modes can use it too
     u32 bytes;
     s16 unit;
+    u32 half;                     // where the second frame in a buffer goes, 0 if there is no room
 } PumpSetup;
 
 // false if the thread can't start
@@ -35,9 +42,13 @@ bool pumpOn(void);
 Handle pumpEvent(void);
 // Overflow, -1 if fine
 int  pumpError(void);
-// Move the newest matching pair into ready
+// Move the oldest matching pair into ready, that is the newest one without a queue
 bool pumpTake(void);
-// Called if the GPU is done before frames arrive
+// True if the next one is waiting already
+bool pumpMore(void);
+// When the one in ready came in
+u64  pumpTick(void);
+// Called when a frame begins, the GPU is done with the last one
 void pumpRelease(void);
 // Same as the GSPGPU ones, but in pieces the cameras can get in between
 void camFlush(const void *p, u32 bytes);

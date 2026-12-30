@@ -226,7 +226,6 @@ static void dcBefore(const Jpg *j, int mx, int my, int dc[3])
 
 static void jpgRows(int r0, int r1, int slot, void *arg)
 {
-    (void)slot;
     Jpg *j = (Jpg *)arg;
     int dc[3];
     bool have = false;

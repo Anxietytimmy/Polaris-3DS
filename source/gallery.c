@@ -16,6 +16,7 @@
 #include "gifsave.h"
 #include "thumbs.h"
 #include "hfralign.h"
+#include "workers.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -64,18 +65,42 @@ static int cmpName(const void *a, const void *b)
 // Another decodes and leaves the frames in memory unless it runs out. 
 // If we are out of memory then its the same as before, double buffered and frames are dropped when it takes too long
 // Main displays frames, but we decode ahead of time 
+// Helpers on the other cores unpack the frames after that one, they only depend on each other once drawn
 // All of this because no L2 btw.
 
 #define GIF_RING        (1u << 20)          // read buffer
 #define GIF_RING_CHUNK  (128 * 1024)        // SD read
 #define GIF_KEEP_FREE   (8u * 1024 * 1024)  // Max mem for app 
+#define LATE_MS         8                   // Half a refresh, or 60fps skips frames it still has time for
 #define GIF_BUFFER_MAX  5000                // max dec time
+
+#define DEC_HELPERS 2
+#define DEC_JOBS (DEC_HELPERS + 3)          // frames read ahead of the one drawn
 
 // emtpy if x1 <= 0
 typedef struct { int x0, y0, x1, y1; } Rect;   
 
 typedef struct { u16 *pic[2]; u64 at; int seq; Rect dirty; volatile bool ready; } AnimSlot;  
 typedef struct { u16 *pic[2]; u16 delay; bool linear; } CachedFrame;
+
+// 8 Byte code entries, mainly to accomodate O3DS. Header holds 4 bytes to keep noisy gifs full.
+// link = prefix code, where last byte << 12 and length << 20
+typedef struct { u32 head, link; } LzwEnt;  
+
+// A frame between the file and the canvas
+enum { J_FREE, J_READY, J_BUSY, J_DONE };
+typedef struct {
+    volatile int state;
+    int kind;                  // 1 = frame, 0 = file broken, -1 = GIF has only one
+    u8 *data, *idx;            // compressed, pallete indicies
+    size_t dataCap, idxCap, dn;
+    int x, y, w, h, got, minSize;
+    int transp, dispose, delay;
+    bool interlaced, loop;     // loop = first frame of another pass
+    const u16 *pal;
+    u16 lpal[256];
+    long end;                  // file offset after it
+} DecJob;
 
 static struct {
     FILE *f;
@@ -85,32 +110,40 @@ static struct {
     int stride;                // picture row length
     bool linear;               // slots in linear memory
     bool stereo;
-    u16 gpal[256], lpal[256];  // colour tables as 565
+    u16 gpal[256];             // colour table as 565
     bool hasGpal;
     u16 *canvas;               // current image data, w x h
     u16 *saved;                // restore previous frame
-    u8 *idx;                   // pallete indicies
-    u8 *data;                  // frame compressed data
-    size_t dataCap;
+    // Frames in progress, jobRd is drawn next and jobWr read next
+    DecJob job[DEC_JOBS];
+    int nJobs;
+    u32 jobRd, jobWr;
+    bool jobEnd;               // nothing left to read
+    LightLock jobLock;
+    CondVar jobCv;
+    Thread helper[DEC_HELPERS];
+    LzwEnt *lzwTab[DEC_HELPERS];
+    u32 helped;                // frames they unpacked
     int delay, transp, dispose;     // frame cntrl block
     Rect fr;                        // previous frame rectanlge
     int frDispose;                  // handle previous frame
     int frameDelay;                 // delay between frames
     int firstDelay;                 // frame 0's
     int frames;                     // frames this pass
-    bool hfr;                       // 60fps Gif
+    bool ours;                      // Saved by this app, 60fps works
     bool looped;                    // loop back to previous frames
     // Read-ahead
     u8 *ring;
     volatile u32 ringWr, ringRd;
     volatile bool ringErr;
-    long pos;                       // file offset for dec
+    long pos, drawnPos;             // file offset read / drawn
     Thread reader;
     // Frame cache
     CachedFrame *cache;             // 4096 entries
     size_t cacheBudget, cacheUsed;
     volatile int cachedN;           // Frames 0 - X in memory
     volatile bool cacheDone;        // All frames
+    u32 loadMs;                     // time that took
     volatile bool live;             // Empty memory, dec as usual
     volatile int liveFrom;
     volatile u32 cacheDelaySum;     // ms of GIF in memory
@@ -158,11 +191,18 @@ static void freePic(u16 *p, bool linear) { if (linear) linearFree(p); else free(
 static void animClose(void)
 {
     anim.stop = true;
+    if (anim.nJobs) {
+        LightLock_Lock(&anim.jobLock);
+        CondVar_Broadcast(&anim.jobCv);
+        LightLock_Unlock(&anim.jobLock);
+    }
     threadEnd(&anim.thread);
+    for (int i = 0; i < DEC_HELPERS; i++) { threadEnd(&anim.helper[i]); free(anim.lzwTab[i]); }
     threadEnd(&anim.reader);
     if (anim.f) fclose(anim.f);
     free(anim.ring);
-    free(anim.canvas); free(anim.saved); free(anim.idx); free(anim.data);
+    free(anim.canvas); free(anim.saved);
+    for (int i = 0; i < DEC_JOBS; i++) { free(anim.job[i].idx); free(anim.job[i].data); }
     for (int s = 0; s < 2; s++)
         for (int e = 0; e < 2; e++) freePic(anim.slot[s].pic[e], anim.linear);
     for (int i = 0; i < anim.cachedN; i++)
@@ -193,7 +233,6 @@ static bool ringFill(void)
 // I sure do wonder
 static void readerFn(void *arg)
 {
-    (void)arg;
     while (!anim.stop) {
         if (GIF_RING - (anim.ringWr - anim.ringRd) < GIF_RING_CHUNK) { svcSleepThread(1000000LL); continue; }
         if (!ringFill()) { anim.ringErr = true; break; }
@@ -239,12 +278,9 @@ static bool skipBlocks(void)
     return n == 0;
 }
 
-// 8 Byte code entries, mainly to accomodate O3DS. Header holds 4 bytes to keep noisy gifs full.
-// link = prefix code, where last byte << 12 and length << 20
-typedef struct { u32 head, link; } LzwEnt;  
-static int lzwDecode(const u8 *d, size_t dn, int minSize, u8 *out, int n)
+// ent has 4097 entries, [4096]: where adds go once the table is full
+static __attribute__((noinline)) int lzwDecode(LzwEnt *ent, const u8 *d, size_t dn, int minSize, u8 *out, int n)
 {
-    static LzwEnt ent[4097];   // [4096]: where adds go once the table is full
     if (minSize < 2 || minSize > 8) return 0;
     int clear = 1 << minSize, eoi = clear + 1;
     for (int i = 0; i < clear; i++) { ent[i].head = (u32)i; ent[i].link = ((u32)i << 12) | (1u << 20); }
@@ -312,12 +348,10 @@ static void applyDisposal(void)
     markDirty(r);
 }
 
-// Decode the next frame.
-static int animDecode(void)
+// Read the next frame, 0 if the file is broken or closing, -1 if there's only one
+static int parseFrame(DecJob *j)
 {
-    applyDisposal();
-    anim.fr.x1 = 0;
-    anim.looped = false;
+    j->loop = false;
     for (;;) {
         int tag = anim.pos >= anim.fileEnd ? 0x3B : gByte();   
         if (tag == 0x21) {
@@ -337,82 +371,47 @@ static int animDecode(void)
         if (tag == 0x2C) {
             u8 b[9];
             if (!gRead(b, 9)) return 0;
-            int x = b[0] | (b[1] << 8), y = b[2] | (b[3] << 8), w = b[4] | (b[5] << 8), h = b[6] | (b[7] << 8);
-            const u16 *pal = anim.gpal;
+            j->x = b[0] | (b[1] << 8); j->y = b[2] | (b[3] << 8); j->w = b[4] | (b[5] << 8); j->h = b[6] | (b[7] << 8);
+            j->pal = anim.gpal;
             if (b[8] & 0x80) {
-                if (!readPal(anim.lpal, 2 << (b[8] & 7))) return 0;
-                pal = anim.lpal;
+                if (!readPal(j->lpal, 2 << (b[8] & 7))) return 0;
+                j->pal = j->lpal;
             } else if (!anim.hasGpal) {
                 return 0;
             }
-            bool interlaced = b[8] & 0x40;
-            int minSize = gByte();
+            j->interlaced = b[8] & 0x40;
+            j->minSize = gByte();
             // Gather data
             u64 t0 = svcGetSystemTick();
             size_t dn = 0;
             int n;
             while ((n = gByte()) > 0) {
-                if (dn + 255 > anim.dataCap) {
-                    size_t cap = anim.dataCap ? anim.dataCap * 2 : 64 * 1024;
-                    u8 *p = realloc(anim.data, cap);
+                // 3 spare bytes for the last code
+                if (dn + 255 + 3 > j->dataCap) {
+                    size_t cap = j->dataCap ? j->dataCap * 2 : 64 * 1024;
+                    u8 *p = realloc(j->data, cap);
                     if (!p) return 0;
-                    anim.data = p; anim.dataCap = cap;
+                    j->data = p; j->dataCap = cap;
                 }
-                if (!gRead(anim.data + dn, (u32)n)) return 0;
+                if (!gRead(j->data + dn, (u32)n)) return 0;
                 dn += (size_t)n;
             }
             if (n < 0) return 0;
-            if (dn + 3 > anim.dataCap) {
-                u8 *p = realloc(anim.data, dn + 3);
-                if (!p) return 0;
-                anim.data = p; anim.dataCap = dn + 3;
-            }
-            anim.data[dn] = anim.data[dn + 1] = anim.data[dn + 2] = 0;
+            if (dn) j->data[dn] = j->data[dn + 1] = j->data[dn + 2] = 0;
+            j->dn = dn;
             // Clip to image
-            if (x >= anim.w || y >= anim.h || w <= 0 || h <= 0) { w = h = 0; }
-            int cw = x + w > anim.w ? anim.w - x : w, ch = y + h > anim.h ? anim.h - y : h;
-            u64 t1 = svcGetSystemTick();
-            int got = w && h ? lzwDecode(anim.data, dn, minSize, anim.idx, w * h) : 0;
-            u64 t2 = svcGetSystemTick();
-            anim.rdTicks += (u32)(t1 - t0);
-            anim.lzwTicks += (u32)(t2 - t1);
-            Rect r = { x, y, x + cw, y + ch };
-            if (anim.dispose == 3 && cw > 0 && ch > 0) {
-                if (!anim.saved) anim.saved = malloc((size_t)anim.w * anim.h * 2);
-                if (anim.saved)
-                    for (int yy = 0; yy < ch; yy++)
-                        memcpy(anim.saved + (size_t)yy * cw, anim.canvas + (size_t)(y + yy) * anim.w + x, (size_t)cw * 2);
+            if (!dn || j->x >= anim.w || j->y >= anim.h || j->w <= 0 || j->h <= 0) j->w = j->h = 0;
+            // Frames can claim to be larger than the GIF itself
+            size_t need = (size_t)j->w * j->h + 4;
+            if (need > j->idxCap) {
+                u8 *p = realloc(j->idx, need);
+                if (!p) return 0;
+                j->idx = p; j->idxCap = need;
             }
-            // Shrink rows on writebacks
-            AnimSlot *fs = anim.fuse;
-            bool fuse = fs && anim.shrink == 2 && !interlaced && cw > 0 && ch > 0 && fs->dirty.x1 <= fs->dirty.x0;
-            // skip unchanged pixels
-            int tr = anim.transp, row = 0, pass = 0, step = interlaced ? 8 : 1, yy = 0;
-            for (; row < h; row++) {
-                if (yy < ch && row * w < got) {
-                    const u8 *src = anim.idx + (size_t)row * w;
-                    u16 *dst = anim.canvas + (size_t)(y + yy) * anim.w + x;
-                    int lim = got - row * w < cw ? got - row * w : cw;
-                    for (int i = 0; i < lim; i++) {
-                        int c = src[i];
-                        if (c != tr) dst[i] = pal[c];
-                    }
-                }
-                if (fuse && yy < ch && (((y + yy) & 1) || yy == ch - 1)) shrinkPair(fs, (y + yy) >> 1, x, x + cw);
-                yy += step;
-                while (interlaced && yy >= h && pass < 3) {
-                    pass++;
-                    yy = pass == 1 ? 4 : pass == 2 ? 2 : 1;
-                    step = pass == 1 ? 8 : pass == 2 ? 4 : 2;
-                }
-            }
-            anim.drawTicks += (u32)(svcGetSystemTick() - t2);
-            markDirty(r);
-            if (fuse) fs->dirty.x1 = 0;
-            anim.fr = r;
-            anim.frDispose = anim.dispose;
-            anim.frameDelay = anim.delay >= 20 ? anim.delay : 100;   // 10ms
-            if (anim.hfr && anim.delay >= 10) anim.frameDelay = anim.delay;
+            anim.rdTicks += (u32)(svcGetSystemTick() - t0);
+            j->transp = anim.transp; j->dispose = anim.dispose;
+            j->delay = anim.delay >= (anim.ours ? 10 : 20) ? anim.delay : 100;   // 10ms
+            j->end = anim.pos;
             anim.dispose = 0; anim.delay = 0; anim.transp = -1;      
             anim.frames++;
             return 1;
@@ -422,15 +421,164 @@ static int animDecode(void)
             // Loop
             if (anim.pos < anim.fileEnd && !gRead(NULL, (u32)(anim.fileEnd - anim.pos))) return 0;
             anim.pos = anim.dataStart;
-            memset(anim.canvas, 0, (size_t)anim.w * anim.h * 2);
-            markDirty((Rect){ 0, 0, anim.w, anim.h });
-            anim.frDispose = 0;
             anim.frames = 0;
-            anim.looped = true;
+            j->loop = true;
             continue;
         }
         return 0;
     }
+}
+
+// Unpack, any core
+static void unpackFrame(DecJob *j, LzwEnt *tab)
+{
+    u64 t0 = svcGetSystemTick();
+    workersMark(true);
+    j->got = j->w ? lzwDecode(tab, j->data, j->dn, j->minSize, j->idx, j->w * j->h) : 0;
+    workersMark(false);
+    __atomic_fetch_add(&anim.lzwTicks, (u32)(svcGetSystemTick() - t0), __ATOMIC_RELAXED);
+}
+
+// Oldest frame waiting to be unpacked, with jobLock held
+static DecJob *claimJob(void)
+{
+    for (u32 q = anim.jobRd; q != anim.jobWr; q++) {
+        DecJob *j = &anim.job[q % anim.nJobs];
+        if (j->state == J_READY) { j->state = J_BUSY; return j; }
+    }
+    return NULL;
+}
+
+static void setJob(DecJob *j, int state)
+{
+    LightLock_Lock(&anim.jobLock);
+    __atomic_store_n(&j->state, state, __ATOMIC_RELEASE);   // checked without the lock
+    CondVar_Broadcast(&anim.jobCv);
+    LightLock_Unlock(&anim.jobLock);
+}
+
+static void helperFn(void *arg)
+{
+    LightLock_Lock(&anim.jobLock);
+    while (!anim.stop) {
+        // A core busy with new thumbnails would leave the frame half done
+        DecJob *j = osGetTime() - anim.openT < 100 || thumbsBusy() ? NULL : claimJob();
+        if (!j) { CondVar_Wait(&anim.jobCv, &anim.jobLock); continue; }
+        LightLock_Unlock(&anim.jobLock);
+        unpackFrame(j, arg);
+        setJob(j, J_DONE);
+        LightLock_Lock(&anim.jobLock);
+        anim.helped++;
+    }
+    LightLock_Unlock(&anim.jobLock);
+}
+
+// Get one step ahead of drawing, false if there's nothing to do
+static bool decodeAhead(bool unpack)
+{
+    static LzwEnt tab[4097];
+    if (!anim.jobEnd && anim.jobWr - anim.jobRd < (u32)anim.nJobs) {
+        DecJob *j = &anim.job[anim.jobWr % anim.nJobs];
+        j->kind = parseFrame(j);
+        anim.jobEnd = j->kind != 1;
+        LightLock_Lock(&anim.jobLock);
+        j->state = j->kind == 1 ? J_READY : J_DONE;
+        anim.jobWr++;
+        CondVar_Broadcast(&anim.jobCv);
+        LightLock_Unlock(&anim.jobLock);
+        return true;
+    }
+    if (!unpack) return false;
+    LightLock_Lock(&anim.jobLock);
+    DecJob *j = claimJob();
+    LightLock_Unlock(&anim.jobLock);
+    if (!j) return false;
+    unpackFrame(j, tab);
+    setJob(j, J_DONE);
+    return true;
+}
+
+static bool nextDone(void)
+{
+    return anim.jobRd != anim.jobWr && __atomic_load_n(&anim.job[anim.jobRd % anim.nJobs].state, __ATOMIC_ACQUIRE) == J_DONE;
+}
+
+// Draw a frame on the canvas
+static void drawJob(const DecJob *j)
+{
+    if (j->loop) {
+        memset(anim.canvas, 0, (size_t)anim.w * anim.h * 2);
+        markDirty((Rect){ 0, 0, anim.w, anim.h });
+    } else applyDisposal();
+    const int x = j->x, y = j->y, w = j->w, h = j->h, got = j->got;
+    const u16 *pal = j->pal;
+    int cw = x + w > anim.w ? anim.w - x : w, ch = y + h > anim.h ? anim.h - y : h;
+    u64 t2 = svcGetSystemTick();
+    Rect r = { x, y, x + cw, y + ch };
+    if (j->dispose == 3 && cw > 0 && ch > 0) {
+        if (!anim.saved) anim.saved = malloc((size_t)anim.w * anim.h * 2);
+        if (anim.saved)
+            for (int yy = 0; yy < ch; yy++)
+                memcpy(anim.saved + (size_t)yy * cw, anim.canvas + (size_t)(y + yy) * anim.w + x, (size_t)cw * 2);
+    }
+    // Shrink rows on writebacks
+    AnimSlot *fs = anim.fuse;
+    bool fuse = fs && anim.shrink == 2 && !j->interlaced && cw > 0 && ch > 0 && fs->dirty.x1 <= fs->dirty.x0;
+    // skip unchanged pixels
+    int tr = j->transp, row = 0, pass = 0, step = j->interlaced ? 8 : 1, yy = 0;
+    for (; row < h; row++) {
+        if (yy < ch && row * w < got) {
+            const u8 *src = j->idx + (size_t)row * w;
+            u16 *dst = anim.canvas + (size_t)(y + yy) * anim.w + x;
+            int lim = got - row * w < cw ? got - row * w : cw;
+            for (int i = 0; i < lim; i++) {
+                int c = src[i];
+                if (c != tr) dst[i] = pal[c];
+            }
+        }
+        if (fuse && yy < ch && (((y + yy) & 1) || yy == ch - 1)) shrinkPair(fs, (y + yy) >> 1, x, x + cw);
+        yy += step;
+        while (j->interlaced && yy >= h && pass < 3) {
+            pass++;
+            yy = pass == 1 ? 4 : pass == 2 ? 2 : 1;
+            step = pass == 1 ? 8 : pass == 2 ? 4 : 2;
+        }
+    }
+    anim.drawTicks += (u32)(svcGetSystemTick() - t2);
+    markDirty(r);
+    if (fuse) fs->dirty.x1 = 0;
+    anim.fr = r;
+    anim.frDispose = j->dispose;
+    anim.frameDelay = j->delay;
+    anim.drawnPos = j->end;
+}
+
+// Decode the next frame, once = stop when the GIF starts over
+static int animDecode(bool once)
+{
+    DecJob *j;
+    for (;;) {
+        if (anim.stop) return 0;
+        j = &anim.job[anim.jobRd % anim.nJobs];
+        // Already have all of them
+        anim.looped = once && anim.jobRd != anim.jobWr && j->loop;
+        if (anim.looped) return 1;
+        if (nextDone()) break;
+        if (decodeAhead(true)) continue;
+        // With a helper
+        LightLock_Lock(&anim.jobLock);
+        while (!anim.stop && j->state == J_BUSY) CondVar_Wait(&anim.jobCv, &anim.jobLock);
+        LightLock_Unlock(&anim.jobLock);
+    }
+    if (j->kind != 1) return j->kind;
+    workersMark(true);
+    drawJob(j);
+    workersMark(false);
+    LightLock_Lock(&anim.jobLock);
+    j->state = J_FREE;
+    anim.jobRd++;
+    LightLock_Unlock(&anim.jobLock);
+    return 1;
 }
 
 //2x2 avg of canvas rows 2*oy and 2*oy_1. for colums x0...x1-1 into oy
@@ -530,30 +678,38 @@ static bool cacheAdd(int delay)
     return true;
 }
 
+static void cacheFull(void)
+{
+    anim.loadMs = (u32)(osGetTime() - anim.openT);
+    __sync_synchronize();
+    anim.cacheDone = true;
+}
+
 static void animThreadFn(void *arg)
 {
-    (void)arg;
     int k = 0, seq = 1;      
     u64 at = 0, lastShown = 0;
     while (!anim.stop) {
         bool caching = !anim.live;
         AnimSlot *sl = &anim.slot[k];
         // Cache both frames
-        if (!caching && sl->ready) { svcSleepThread(2000000LL); continue; }   
+        if (!caching && sl->ready) { if (!decodeAhead(!nextDone())) svcSleepThread(2000000LL); continue; }   
         u64 t0 = svcGetSystemTick();
         anim.fuse = caching ? &anim.slot[0] : NULL;
-        int r = animDecode();
+        int r = animDecode(caching);
         // One frame
-        if (r < 0 && caching) { anim.cacheDone = true; break; }  
+        if (r < 0 && caching) { cacheFull(); break; }  
         if (r <= 0) break;
         // Stop once gif is done.
-        if (caching && anim.looped) { anim.cacheDone = true; break; }       
+        if (caching && anim.looped) { cacheFull(); break; }       
         int dl = anim.frameDelay;
         anim.decCount++;
         anim.delaySum += (u32)dl;
         if (caching) {
             u64 tc = svcGetSystemTick();
+            workersMark(true);
             copyToSlot(&anim.slot[0]);
+            workersMark(false);
             anim.drawTicks += (u32)(svcGetSystemTick() - tc);
             if (cacheAdd(dl)) {
                 anim.p1Ticks += (u32)(svcGetSystemTick() - t0);
@@ -578,11 +734,13 @@ static void animThreadFn(void *arg)
             u64 now = osGetTime();
             if (at == 0) at = anim.openT + (u64)anim.firstDelay;   
             // After frame0, drop frames that take too long, and force whatever after 200ms
-            if (now >= at + (u64)dl && now - lastShown < 200) { at += (u64)dl; seq++; continue; }
+            if (now >= at + (u64)dl + LATE_MS && now - lastShown < 200) { at += (u64)dl; seq++; continue; }
             if (now > at + 1000) at = now;
             lastShown = now;
             u64 tc = svcGetSystemTick();
+            workersMark(true);
             copyToSlot(sl);
+            workersMark(false);
             anim.drawTicks += (u32)(svcGetSystemTick() - tc);
             // hey there little jackie
         }
@@ -595,11 +753,31 @@ static void animThreadFn(void *arg)
     }
 }
 
+// Main barely uses C0 here on N3DS, so it gets one below it. C1 on both
+static void helpersStart(bool n3ds, s32 prio)
+{
+    int n = 0;
+    for (int core = n3ds ? 0 : 1; core < 2; core++) {
+        if (!(anim.lzwTab[n] = malloc(4097 * sizeof(LzwEnt)))) break;
+        anim.helper[n] = threadCreate(helperFn, anim.lzwTab[n], 8 * 1024, prio, core, false);
+        if (anim.helper[n]) n++;
+        else { free(anim.lzwTab[n]); anim.lzwTab[n] = NULL; }
+    }
+    // One frame each, one waiting and one to read into
+    size_t bytes = (size_t)anim.w * anim.h + 4;
+    LightLock_Lock(&anim.jobLock);
+    while (n && anim.nJobs < n + 3 && heapFreeBytes() > GIF_KEEP_FREE + bytes) {
+        if (!(anim.job[anim.nJobs].idx = malloc(bytes))) break;
+        anim.job[anim.nJobs++].idxCap = bytes;
+    }
+    LightLock_Unlock(&anim.jobLock);
+}
+
 // Open gif and show 1st frame
-static bool animOpen(const char *path, bool stereo, bool hfr, bool play)
+static bool animOpen(const char *path, bool stereo, bool ours, bool play)
 {
     animClose();
-    anim.hfr = hfr;
+    anim.ours = ours;
     snprintf(anim.err, sizeof anim.err, "not a GIF");
     anim.f = fopen(path, "rb");
     if (!anim.f) { snprintf(anim.err, sizeof anim.err, "can't open file"); return false; }
@@ -631,8 +809,7 @@ static bool animOpen(const char *path, bool stereo, bool hfr, bool play)
     snprintf(anim.err, sizeof anim.err, "out of memory");
     anim.ring = malloc(GIF_RING);
     anim.canvas = calloc((size_t)anim.w * anim.h, 2);
-    anim.idx = malloc((size_t)anim.w * anim.h + 4);   
-    if (!anim.ring || !anim.canvas || !anim.idx) return false;
+    if (!anim.ring || !anim.canvas) return false;
     anim.stride = (anim.ow + 7) & ~7;
     size_t bytes = (size_t)anim.stride * anim.oh * 2;
     int eyes = anim.stereo ? 2 : 1;
@@ -656,20 +833,24 @@ static bool animOpen(const char *path, bool stereo, bool hfr, bool play)
 
     // First frame 
     snprintf(anim.err, sizeof anim.err, "corrupt GIF");
-    if (animDecode() != 1) return false;
+    LightLock_Init(&anim.jobLock);
+    CondVar_Init(&anim.jobCv);
+    anim.nJobs = 1;
+    if (animDecode(false) != 1) return false;
     copyToSlot(&anim.slot[0]);
     uploadPics(anim.slot[0].pic, anim.linear);
     anim.openT = anim.statT0 = osGetTime();
     anim.firstDelay = anim.frameDelay;
     anim.nextSeq = 1;
     if (!play) { anim.stop = true; return true; }  
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    helpersStart(n3ds, pr2);
     anim.cache = calloc(4096, sizeof(CachedFrame));
     size_t fm = freeMemory();
     anim.cacheBudget = fm > GIF_KEEP_FREE ? fm - GIF_KEEP_FREE : 0;
     if (!cacheAdd(anim.frameDelay)) { anim.live = true; anim.liveFrom = 1; anim.forceStart = true; }
 
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
     if (n3ds) anim.thread = threadCreate(animThreadFn, NULL, 32 * 1024, pr1, 2, false);
     if (!anim.thread) anim.thread = threadCreate(animThreadFn, NULL, 32 * 1024, pr2, -2, false);
     anim.playing = anim.thread != NULL;
@@ -682,9 +863,9 @@ static bool bufferedEnough(u64 now)
     if (anim.cacheDone || anim.live || anim.forceStart) return true;
     int n = anim.cachedN;
     u32 el = (u32)(now - anim.openT);
-    if (n < 4 || anim.pos <= anim.dataStart) { anim.bufPct = (int)(el * 100 / GIF_BUFFER_MAX); return el >= GIF_BUFFER_MAX; }   // too few frames
-    float bytesPer = (float)(anim.pos - anim.dataStart) / (float)n;
-    float rest = (float)(anim.fileEnd - anim.pos) / bytesPer;                       // frames remaining
+    if (n < 4 || anim.drawnPos <= anim.dataStart) { anim.bufPct = (int)(el * 100 / GIF_BUFFER_MAX); return el >= GIF_BUFFER_MAX; }   // too few frames
+    float bytesPer = (float)(anim.drawnPos - anim.dataStart) / (float)n;
+    float rest = (float)(anim.fileEnd - anim.drawnPos) / bytesPer;                       // frames remaining
     float decMs = (float)anim.p1Ticks / (float)(n - 1) / (float)CPU_TICKS_PER_MSEC;  // frame 0 not timed
     float playMs = (float)anim.cacheDelaySum * (1.0f + rest / (float)n);            
     float waitMs = rest * decMs * 1.25f - playMs;                                    // 25% to spare
@@ -721,7 +902,7 @@ bool galleryTick(void)
                 int nxt = anim.nextSeq + 1;
                 if (!anim.cacheDone && nxt >= end) break;
                 u16 dl = anim.cache[anim.cacheDone ? anim.nextSeq % n : anim.nextSeq].delay;
-                if (now < anim.due + dl) break;
+                if (now < anim.due + dl + LATE_MS) break;
                 anim.due += dl;
                 anim.nextSeq = nxt;
                 anim.skipN++;
@@ -953,7 +1134,7 @@ void galleryInfoText(char *out, size_t n)
             if (galGif) {
                 if (!anim.playing) ADD("GIF (paused while a GIF saves)\n");
                 else if (!anim.started) ADD("GIF buffering %d%%  (%d frames)\n", anim.bufPct > 99 ? 99 : anim.bufPct, anim.cachedN);
-                else if (anim.cacheDone) ADD("GIF %d/%dfps  all %d frames in memory\n", anim.statFps, anim.statTarget, anim.cachedN);
+                else if (anim.cacheDone) ADD("GIF %d/%dfps  %d frames in %.1f s, %lu helped\n", anim.statFps, anim.statTarget, anim.cachedN, anim.loadMs / 1000.0, (unsigned long)anim.helped);
                 else if (anim.statFps) ADD("GIF %d/%dfps rd %d lzw %d drw %d up %d ms\n", anim.statFps, anim.statTarget,
                                            anim.statRd, anim.statLzw, anim.statDraw, anim.statUp);
                 else ADD("GIF\n");
@@ -982,15 +1163,31 @@ static void loadRec(int i, const u16 *L, const u16 *R)
     // Get 2 frames to warp HFR
     if (hfr && recCam(i)) { R = L; L = NULL; }
     // Every time we lie awake
-    if (hfr || (R && su->mode != MODE_3D)) {
+    const bool squashed = isSquashed(su->w, su->h);
+    if (squashed && R && su->mode == MODE_3D) {
+        // Both eyes at their real height
+        for (int e = 1; e >= 0; e--) {
+            int pw, ph;
+            const char *suffix;
+            u8 *pic = photoCompose(0, MODE_SINGLE, false, e ? R : L, NULL, su->w, su->h, &su->xf, 0, su->w, &pw, &ph, &suffix);
+            if (!pic) { snprintf(galErr, sizeof galErr, "Out of memory"); return; }
+            galOrigW = pw * 2; galOrigH = ph;
+            uploadPicture(pic, pw, 0, pw, ph, e);
+            free(pic);
+        }
+        galBytes = (long)su->w * su->h * 4;
+        galStereo = true;
+        return;
+    }
+    if (hfr || squashed || (R && su->mode != MODE_3D)) {
         int pw, ph;
         const char *suffix;
-        int mode = hfr ? MODE_HFR : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+        int mode = hfr ? MODE_HFR : !R ? MODE_SINGLE : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
         // Replicate lined up frames
         u8 *pic = hfr ? hfrComposeRec(i, &pw, &ph) : photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
         if (pic) {
             galOrigW = pw; galOrigH = ph;
-            galBytes = (long)su->w * su->h * (hfr ? 2 : 4);
+            galBytes = (long)su->w * su->h * (hfr || !R ? 2 : 4);
             uploadPicture(pic, pw, 0, pw, ph, 0);
             free(pic);
             return;
@@ -1039,8 +1236,9 @@ static void galleryLoad(int idx)
         galBytes = photoPath(path, sizeof path, galFiles[idx]);
         bool stereo = isStereoName(galFiles[idx]);
         // Saving a GIF needs the free RAM, so only show the first frame meanwhile
-        bool hfr = strstr(galFiles[idx], "_HFR") != NULL;
-        if (!animOpen(path, stereo, hfr, !gifBusy())) {
+        // Ours mean it when they say 10ms, others are played like everywhere else
+        bool ours = strncmp(galFiles[idx], "POL_", 4) == 0;
+        if (!animOpen(path, stereo, ours, !gifBusy())) {
             snprintf(galErr, sizeof galErr, "Can't open: %.26s", anim.err);
             animClose();
             return;

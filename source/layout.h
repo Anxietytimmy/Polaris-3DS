@@ -19,6 +19,7 @@
 // Stores photo data required for computing layouts
 typedef struct {
     float camW, camH;
+    float rowH;              // height of a row in pixels, 2 if every other one is missing
     Affine rightXf;
     float canvasX0, canvasX1;
     float originX, originY, kx, ky;
@@ -27,6 +28,9 @@ typedef struct {
 } View;
 
 extern View view;
+// Camera resolution, unless fast modes are enabled
+extern const SizeOpt *fastSize;
+static inline const SizeOpt *streamSize(const Settings *s) { return fastSize ? fastSize : &SIZES[s->size]; }
 void layoutLoadCalibration(void);
 const CAMU_StereoCameraCalibrationData *layoutCalibration(void);
 

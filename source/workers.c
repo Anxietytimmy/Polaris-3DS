@@ -325,17 +325,33 @@ void workersWait(int core)
 }
 
 
-u32 workersTicks(int core)
+// Threads outside the pool
+static struct { volatile u32 busyTicks, startTick; } marks[WORKERS_MAX + 1];
+
+void workersMark(bool on)
 {
-    Worker *w = findCore(core);
-    if (!w) return 0;
+    int core = (int)svcGetProcessorID();
+    if (core < 1 || core > WORKERS_MAX) return;
+    u32 now = (u32)svcGetSystemTick() | 1u, start = marks[core].startTick;
+    __atomic_store_n(&marks[core].startTick, on ? now : 0u, __ATOMIC_RELEASE);
+    if (!on && start) __atomic_fetch_add(&marks[core].busyTicks, now - start, __ATOMIC_RELEASE);
+}
+
+static u32 readTicks(volatile u32 *busyTicks, volatile u32 *startTick)
+{
     u32 start, busy;
     // Read again if the task ended in between
     do {
-        busy = __atomic_load_n(&w->busyTicks, __ATOMIC_ACQUIRE);
-        start = __atomic_load_n(&w->startTick, __ATOMIC_ACQUIRE);
-    } while (busy != __atomic_load_n(&w->busyTicks, __ATOMIC_ACQUIRE));
+        busy = __atomic_load_n(busyTicks, __ATOMIC_ACQUIRE);
+        start = __atomic_load_n(startTick, __ATOMIC_ACQUIRE);
+    } while (busy != __atomic_load_n(busyTicks, __ATOMIC_ACQUIRE));
     return start ? busy + ((u32)svcGetSystemTick() - start) : busy;
+}
+
+u32 workersTicks(int core)
+{
+    Worker *w = findCore(core);
+    return w ? readTicks(&w->busyTicks, &w->startTick) + readTicks(&marks[core].busyTicks, &marks[core].startTick) : 0;
 }
 
 void workersStatsText(char *out, size_t n, u64 elapsedTicks)

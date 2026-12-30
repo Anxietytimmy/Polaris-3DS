@@ -33,7 +33,8 @@ void layoutLoadCalibration(void)
 // The canvas contains the left camera data while the right gets transformed onto it.
 // The distance is configurable for now although I might just lock it to a given value.
 // Where x^1 = a*x + b*y + tx, y^1 = c*x + d*y + ty
-View view = { .camW = 640.0f, .camH = 480.0f, .rightXf = { 1, 0, 0, 1, 0, 0 },
+const SizeOpt *fastSize;
+View view = { .camW = 640.0f, .camH = 480.0f, .rowH = 1.0f, .rightXf = { 1, 0, 0, 1, 0, 0 },
                .canvasX0 = 0.0f, .canvasX1 = 640.0f };
 
 void applyXf(const Affine *m, float x, float y, float *ox, float *oy)
@@ -48,7 +49,8 @@ float focalPx(void)
     if (calOk && calFocalPx > 0.0f)
         return calFocalPx * view.camW / (float)cal.imageWidth;
     // Fallback to measureing against diagonal image.
-    float diag = sqrtf(view.camW * view.camW + view.camH * view.camH);
+    float full = isFast((int)view.camW, (int)view.camH) ? 480.0f : view.camH;
+    float diag = sqrtf(view.camW * view.camW + full * full);
     return (diag * 0.5f) / tanf(aovDeg * 0.5f * PI_F / 180.0f);
 }
 
@@ -77,7 +79,7 @@ float currentShift(const Settings *s)
 void layoutApplyAlign(Settings *s, const AlignResult *r, float measuredW, bool live)
 {
     if (!r->ok || measuredW <= 0.0f) return;
-    float dx = r->dx * 640.0f / measuredW, dy = r->dy * 640.0f / measuredW;
+    float dx = r->dx * 640.0f / measuredW, dy = r->dy * view.rowH * 640.0f / measuredW;
     if (live && autoOn) {
         // Ease towards the new value so the seam doesn't jitter
         autoDx640 += (dx - autoDx640) * 0.35f;
@@ -121,21 +123,26 @@ static void computeRightTransform(const Settings *s)
 
  
     float cs = sc * cosf(rot), sn = sc * sinf(rot);
-    float cx = view.camW * 0.5f, cy = view.camH * 0.5f;
+    float cx = view.camW * 0.5f, cy = view.camH * view.rowH * 0.5f;
     view.rightXf.a = cs;  view.rightXf.b = -sn;
     view.rightXf.c = sn;  view.rightXf.d = cs;
     // rotate/scale about the image centre, then shift
     view.rightXf.tx = cx - (cs * cx - sn * cy) + tx;
     view.rightXf.ty = cy - (sn * cx + cs * cy) + ty;
+    // Into rows
+    view.rightXf.b *= view.rowH;
+    view.rightXf.c /= view.rowH;
+    view.rightXf.ty /= view.rowH;
 }
 
 // Comp layouts
 // wideScreen: the top screen is in 800px mode (pixels are half as wide)
 void layoutCompute(const Settings *s, bool wideScreen)
 {
-    const SizeOpt *z = &SIZES[s->size];
+    const SizeOpt *z = streamSize(s);
     view.camW = z->w;
     view.camH = z->h;
+    view.rowH = isSquashed(z->w, z->h) ? 2.0f : 1.0f;
     computeRightTransform(s);
  
     view.canvasX0 = 0.0f;
@@ -159,7 +166,9 @@ void layoutCompute(const Settings *s, bool wideScreen)
         if (r < view.camW) view.canvasX1 = floorf(r);
         if (view.canvasX1 - view.canvasX0 < 16.0f) { view.canvasX0 = 0.0f; view.canvasX1 = view.camW; }
     }
-    float cw = view.canvasX1 - view.canvasX0, ch = view.camH;
+    // Halving width in 58fps can cause issues, so keep it even
+    if (view.rowH > 1.0f && (int)(view.canvasX1 - view.canvasX0) & 1) view.canvasX1 -= 1.0f;
+    float cw = view.canvasX1 - view.canvasX0, ch = view.camH * view.rowH;
     view.extPct = (cw - view.camW) / view.camW * 100.0f;
 
     // Allow for displaying in both modes without fuckery
@@ -168,8 +177,8 @@ void layoutCompute(const Settings *s, bool wideScreen)
     if (cw * 240.0f >= ch * 400.0f) { physW = 400.0f; physH = 400.0f * ch / cw; }
     else { physH = 240.0f; physW = 240.0f * cw / ch; }
  
-    view.ky = physH / ch;
-    view.kx = view.ky * px;
+    view.ky = physH / view.camH;
+    view.kx = physH / ch * px;
     view.dispW = physW * px;
     view.dispH = physH;
     view.originX = (400.0f * px - view.dispW) / 2.0f;

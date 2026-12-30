@@ -41,6 +41,10 @@ u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *ri
                  const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix);
 // Next free POL_ number
 int photoTakeNumber(void);
+// Same as photoCompose, but leaves whole view 58fps frames at half height
+// Handle 58 fps frames at half height
+u8 *photoComposeRaw(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,
+                    const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix);
 
 // 3D/Dual in a few rows, reserve L/R until we are done
 typedef struct PicRows PicRows;

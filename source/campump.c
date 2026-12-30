@@ -3,15 +3,19 @@
 #include <string.h>
 #include "campump.h"
 #include "camgate.h"
+#include "camregs.h"
 
 static struct {
     PumpSetup su;
     Thread thread;
     Handle wake, evt;
     LightLock lock;
-    u16 *latest[2];               // finished
-    u16 *old[2];                  // Hold in case GPU is still reading
-    u64 tick[2], period[2];
+    u16 *slot[PUMP_SLOTS][2];     // All areas that can wait for a frame
+    int slots, room;              // and how many can wait
+    struct { u16 *f; u64 tick; } q[2][PUMP_QUEUE + 1];   // finished, oldest first
+    int n[2];
+    u32 gen, takenAt[PUMP_SLOTS][2];   // Hold in case GPU is still reading
+    u64 tick[2], period[2], took;
     int held;                     // times a pair was turned down
     u32 drops;
     u32 overflows, late;          // late buffer
@@ -24,16 +28,30 @@ static struct {
 
 
 // Buffer next frame
-static u16 *freeBuf(int p)
+static void dropOldest(int p)
 {
-    u16 *last = NULL;
-    for (int b = 0; b < PUMP_BUFS; b++) {
-        u16 *f = pump.su.bufs[p][b];
-        if (f == pump.su.ready[p] || f == pump.latest[p]) continue;
-        if (f != pump.old[p]) return f;
-        last = f;
+    pump.n[p]--;
+    memmove(&pump.q[p][0], &pump.q[p][1], (size_t)pump.n[p] * sizeof pump.q[p][0]);
+}
+
+static u16 *freeBuf(int p, const u16 *done)
+{
+    for (;;) {
+        int last = -1;
+        for (int b = 0; b < pump.slots; b++) {
+            u16 *f = pump.slot[b][p];
+            bool used = f == pump.su.ready[p] || f == done;
+            for (int i = 0; i < pump.n[p]; i++) used |= f == pump.q[p][i].f;
+            if (used) continue;
+            // taken, then drawn by the frame afterwards
+            u32 age = pump.gen - pump.takenAt[b][p];
+            if (age >= 2) return f;
+            if (last < 0 || age > pump.gen - pump.takenAt[last][p]) last = b;
+        }
+        // If the GPU is still reading something, drop data
+        if (pump.n[p] > 0 && pump.room > 1) { dropOldest(p); pump.drops++; continue; }
+        return last < 0 ? pump.su.armed[p] : pump.slot[last][p];
     }
-    return last;   
 }
 
 static bool frameDone(int p)
@@ -47,21 +65,20 @@ static bool frameDone(int p)
     LightLock_Lock(&pump.lock);
     if (su->skip[p] > 0) su->skip[p]--;   
     else {
-        if (pump.latest[p]) pump.drops++;
+        if (pump.n[p] >= pump.room) { dropOldest(p); pump.drops++; }
         pump.period[p] = pump.tick[p] ? now - pump.tick[p] : 0;
         pump.tick[p] = now;
         done = su->armed[p];
-        pump.latest[p] = done;
-        su->armed[p] = freeBuf(p);
         // Give main frames after the next buffer is handed over, if not we have to wait for flushing to finish
-        pump.latest[p] = NULL;
+        su->armed[p] = freeBuf(p, done);
     }
     LightLock_Unlock(&pump.lock);
     bool ok = R_SUCCEEDED(CAMU_SetReceiving(&su->recv[p], su->armed[p], p == 0 ? PORT_CAM1 : PORT_CAM2, su->bytes, su->unit));
     camGateArm(p, false);
     if (done) {
         LightLock_Lock(&pump.lock);
-        pump.latest[p] = done;
+        pump.q[p][pump.n[p]].f = done;
+        pump.q[p][pump.n[p]++].tick = now;
         LightLock_Unlock(&pump.lock);
     }
     return ok;
@@ -92,18 +109,23 @@ static void pumpMain(void *arg)
 {
     const PumpSetup *su = &pump.su;
     int bad = -1;
-    (void)arg;
     while (bad < 0) {
         // Frames before errors
-        Handle h[5] = { pump.wake, su->recv[0], su->recv[1], su->err[0], su->err[1] };
+        Handle h[5] = { pump.wake };
+        int id[5] = { 0 }, n = 1;
+        for (int p = 0; p < 2; p++) if (su->ports & 1u << p) { h[n] = su->recv[p]; id[n++] = 1 + p; }
+        for (int p = 0; p < 2; p++) if (su->ports & 1u << p) { h[n] = su->err[p]; id[n++] = 3 + p; }
         s32 which = -1;
-        Result r = svcWaitSynchronizationN(&which, h, 5, false, -1);
+        Result r = svcWaitSynchronizationN(&which, h, n, false, -1);
         if (pump.stop) return;
-        if (R_FAILED(r) || which < 0) bad = 0;
+        if (which >= 0 && which < n) which = id[which];
+        if (R_FAILED(r) || which < 0) bad = su->ports & 1 ? 0 : 1;
         else if (which >= 3) { if (!portReset(which - 3)) bad = which - 3; }
         else if (which >= 1 && !frameDone(which - 1)) bad = which - 1;
         if (bad >= 0) __atomic_store_n(&pump.error, bad, __ATOMIC_RELEASE);
         if (which) svcSignalEvent(pump.evt);
+        // Cameras have their buffers, the best time for anything else they should do
+        if (bad < 0) camRegsService();
     }
 }
 
@@ -123,6 +145,7 @@ bool pumpStart(const PumpSetup *su)
         if (R_FAILED(svcCreateEvent(&pump.evt, RESET_ONESHOT))) { svcCloseHandle(pump.wake); pump.wake = pump.evt = 0; return false; }
     }
     for (int p = 0; p < 2; p++) {
+        if (!(su->ports & 1u << p)) continue;
         if (!su->recv[p]) return false;
         for (int b = 0; b < PUMP_BUFS; b++) if (!su->bufs[p][b]) return false;
     }
@@ -133,7 +156,17 @@ bool pumpStart(const PumpSetup *su)
     pump.error = -1;
     pump.held = 0;
     pump.apartN = 0;
-    for (int p = 0; p < 2; p++) { pump.latest[p] = pump.old[p] = NULL; pump.tick[p] = pump.period[p] = 0; pump.tries[p] = 0; pump.resetAt[p] = 0; }
+    int nb = PUMP_BUFS;
+    if (su->half && (!(su->ports & 1) || su->bufs[0][PUMP_BUFS]) && (!(su->ports & 2) || su->bufs[1][PUMP_BUFS])) nb = PUMP_BUFS_FAST;
+    pump.slots = su->half ? 2 * nb : nb;
+    pump.room = su->half ? 2 * nb - 3 : 1;
+    pump.gen = 2;
+    memset(pump.takenAt, 0, sizeof pump.takenAt);
+    for (int p = 0; p < 2; p++) for (int b = 0; b < pump.slots; b++) {
+        u16 *f = su->bufs[p][b % nb];
+        pump.slot[b][p] = b < nb || !f ? f : f + su->half / 2;
+    }
+    for (int p = 0; p < 2; p++) { pump.n[p] = 0; pump.tick[p] = pump.period[p] = 0; pump.tries[p] = 0; pump.resetAt[p] = 0; }
     // Prioritized above main to avoid camera hanging, light enough for it to not matter
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -176,13 +209,36 @@ static void cacheOp(const void *p, u32 bytes, Result (*op)(const void *, u32))
 void camFlush(const void *p, u32 bytes) { cacheOp(p, bytes, GSPGPU_FlushDataCache); }
 void camInvalidate(const void *p, u32 bytes) { cacheOp(p, bytes, GSPGPU_InvalidateDataCache); }
 
+static void take(int p)
+{
+    pump.su.ready[p] = pump.q[p][0].f;
+    for (int b = 0; b < pump.slots; b++) if (pump.slot[b][p] == pump.su.ready[p]) pump.takenAt[b][p] = pump.gen;
+    dropOldest(p);
+}
+
+bool pumpMore(void)
+{
+    if (!pump.thread) return false;
+    LightLock_Lock(&pump.lock);
+    bool more = true;
+    for (int p = 0; p < 2; p++) if (pump.su.ports & 1u << p) more &= pump.n[p] > 0;
+    LightLock_Unlock(&pump.lock);
+    return more;
+}
+
 bool pumpTake(void)
 {
     bool ok = false;
     LightLock_Lock(&pump.lock);
-    if (pump.latest[0] && pump.latest[1]) {
+    if (pump.su.ports != 3) {
+        const int p = pump.su.ports >> 1;
+        if ((ok = pump.n[p] > 0)) {
+            pump.took = pump.q[p][0].tick;
+            take(p);
+        }
+    } else while (!ok && pump.n[0] && pump.n[1]) {
         // If main was slow, cameras can be desynced, so we even them out in the next frame
-        u64 gap = pump.tick[0] > pump.tick[1] ? pump.tick[0] - pump.tick[1] : pump.tick[1] - pump.tick[0];
+        const u64 a = pump.q[0][0].tick, b = pump.q[1][0].tick, gap = a > b ? a - b : b - a;
         u64 per = pump.period[0] && pump.period[0] < pump.period[1] ? pump.period[0] : pump.period[1];
         ok = !per || gap * 10 <= per * 6 || pump.held >= 2;
         if (per) {
@@ -194,18 +250,21 @@ bool pumpTake(void)
             pump.apartUs = us;
         }
         if (ok) {
-            for (int p = 0; p < 2; p++) {
-                pump.old[p] = pump.su.ready[p];
-                pump.su.ready[p] = pump.latest[p];
-                pump.latest[p] = NULL;
-            }
+            for (int p = 0; p < 2; p++) take(p);
+            pump.took = a;
             pump.held = 0;
-        } else pump.held++;
+        } else {
+            pump.held++;
+            if (pump.room == 1) break;
+            dropOldest(a > b);   // the other half of it is gone
+        }
     }
     LightLock_Unlock(&pump.lock);
+    if (ok && pumpMore()) svcSignalEvent(pump.evt);   // only set once for all of them
     return ok;
 }
 
+u64 pumpTick(void) { return pump.took; }
 int pumpApart(void) { return pump.thread && pump.apartN >= 8 ? pump.apartUs : -1; }
 void pumpApartReset(void) { pump.apartN = 0; }
 
@@ -213,6 +272,6 @@ void pumpRelease(void)
 {
     if (!pump.thread) return;
     LightLock_Lock(&pump.lock);
-    pump.old[0] = pump.old[1] = NULL;
+    pump.gen++;
     LightLock_Unlock(&pump.lock);
 }

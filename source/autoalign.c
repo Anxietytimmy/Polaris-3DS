@@ -51,7 +51,6 @@ static void downsampleLumaRows(const u16 *src, int w, int ds, int sw, int y0, in
 typedef struct { const u16 *src; int w, ds, sw; u8 *dst; } ShrinkJob;
 static void shrinkRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const ShrinkJob *j = (const ShrinkJob *)arg;
     downsampleLumaRows(j->src, j->w, j->ds, j->sw, y0, y1, j->dst);
 }
@@ -277,7 +276,6 @@ static u32 shiftCost(const u8 *ref, const u8 *img, int sw, int x0, int x1, int y
 typedef struct { const u8 *ref, *img; int sw, x0, x1, y0, y1, step, r, cx, cy, lim; u32 *out; } ShiftJob;
 static void shiftRows(int k0, int k1, int slot, void *arg)
 {
-    (void)slot;
     const ShiftJob *j = (const ShiftJob *)arg;
     int side = 2 * j->r + 1;
     for (int k = k0; k < k1; k++) {
@@ -292,8 +290,7 @@ static void shiftRows(int k0, int k1, int slot, void *arg)
 
 void alignSetReference(const u16 *ref, int w, int h)
 {
-    int ds = w / 160; if (ds < 1) ds = 1;
-    while (w / ds > AA_MAX_W || h / ds > AA_MAX_H) ds++;
+    int ds = alignDownsampleFactor(w, h);
     refW = w; refH = h; refDs = ds;
     refSw = w / ds; refSh = h / ds;
     GSPGPU_InvalidateDataCache(ref, (u32)w * h * 2);   

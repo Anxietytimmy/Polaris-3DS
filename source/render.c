@@ -208,7 +208,6 @@ static volatile u32 vbTick[2];
 static u64 endTick = 0;
 static void vbMain(void *arg)
 {
-    (void)arg;
     while (!vbQuit) {
         gspWaitForEvent(GSPGPU_EVENT_VBlank0, true);
         vbTick[0] = (u32)svcGetSystemTick();
@@ -295,8 +294,7 @@ void renderExit(void)
     if (stBuf) { C2D_TextBufDelete(stBuf); stBuf = NULL;}
     if (monState > 0) { C3D_TexDelete(&monTex); monState = 0; }
     if (icState > 0) { C3D_TexDelete(&icTex); icState = 0; }
-    for (int i = 0; i < NUM_FX; i++)
-        if (fxTarget[i]) { C3D_RenderTargetDelete(fxTarget[i]); C3D_TexDelete(&fxTex[i]); fxTarget[i] = NULL; }
+    fxFree();
     for (int i = 0; i < 2; i++) if (thrOk[i]) { C3D_TexDelete(&thrTex[i]); thrOk[i] = false; }
     if (staging) { linearFree(staging); staging = NULL; }
     if (camStaging) { vramFree(camStaging); camStaging = NULL; }
@@ -519,6 +517,16 @@ static void useTexture(bool textured)
 
 }
 
+// Texture as is, alpha included
+static void bindPlain(C3D_Tex *t)
+{
+    C3D_TexBind(0, t);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+}
+
 // Whole camera frame into a display rectangle 
 static void texRect(int eye, float x, float y, float w, float h)
 {
@@ -732,11 +740,7 @@ static void iconPart(float x, float w, float h, int u)
 static void drawIcons(float px, bool battery)
 {
     if (icState <= 0) return;
-    C3D_TexBind(0, &icTex);
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    bindPlain(&icTex);
     iconPart(6 * px, (2 * IND_STEP + IND_SIZE) * px, IC_ROWS, IC_IND_X);
     if (battery && icBattW) iconPart(icBattX, icBattW, IC_ROWS, 0);
     useTexture(false);
@@ -790,11 +794,7 @@ static void monitorDraw(void)
 static bool drawMonitor(float px)
 {
     if (!monText[0] || monState <= 0) return false;
-    C3D_TexBind(0, &monTex);
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    bindPlain(&monTex);
     rect((396.0f - monW) * px, 2.0f, monW * px, monH, (float)monW / MON_TW, (float)monH / MON_TH, 0xFFFFFF, 1.0f);
     useTexture(false);
     return true;
@@ -1162,11 +1162,7 @@ static void statusDraw(void)
 static void drawStatus(void)
 {
     if (!stShown || !stTarget) return;
-    C3D_TexBind(0, &stTex);
-    C3D_TexEnv *env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    bindPlain(&stTex);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
     float r[4] = { 0.0f, (float)(TOP_H - ST_H), screenW, (float)ST_H };
     TcMap m = { 0.0f, 0.0f, 1.0f / ST_TW, 1.0f / ST_TH };

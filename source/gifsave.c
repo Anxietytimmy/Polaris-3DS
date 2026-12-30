@@ -48,6 +48,7 @@ int gifLiveDuty(void) { return gifLiveJob && gifState == GIF_BUSY ? liveDuty : 1
 static volatile int gifFrame = 0, gifFrames = 0, gifPart = 1, gifParts = 1, gifSeq = 0;
 static int gifNum;
 static bool gifHalf, gifFbSide;
+static bool gifThin;   // whole view at 58fps, only the width gets halved
 static PostOpts gifPost;
 static u32 gifBytes, gifMs;
 // Save stats
@@ -227,7 +228,6 @@ static u32 encStallMs;
 
 static void writerFn(void *arg)
 {
-    (void)arg;
     LightLock_Lock(&wr.lock);
     for (;;) {
         while (!wr.qn && !wr.quit) CondVar_Wait(&wr.cv, &wr.lock);
@@ -548,9 +548,10 @@ static u8 T5[288];
 // Average 2x2
 static void halve(u8 *rgb, int w, int h)
 {
-    int hw = w / 2, hh = h / 2;
+    const int step = gifThin ? 1 : 2;
+    int hw = w / 2, hh = h / step;
     for (int y = 0; y < hh; y++) {
-        const u8 *a = rgb + (size_t)(2 * y) * w * 3, *b = a + (size_t)w * 3;
+        const u8 *a = rgb + (size_t)(step * y) * w * 3, *b = a + (size_t)(step - 1) * w * 3;
         u8 *o = rgb + (size_t)y * hw * 3;
         for (int x = 0; x < hw; x++, a += 6, b += 6, o += 3) {
             // 2 pixels are 6 bytes, the second load starts at 2 so it never goes past them
@@ -566,13 +567,12 @@ static void halve(u8 *rgb, int w, int h)
 typedef struct { const u16 *src; int stride, hw; u8 *out; } HalfJob;
 static void halfRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const HalfJob *j = (const HalfJob *)arg;
-    const int hw = j->hw, st = j->stride;
+    const int hw = j->hw, st = gifThin ? 0 : j->stride;
     u32 k8 = BLEND_K8, k4 = BLEND_K4;
     __asm__("" : "+r"(k8), "+r"(k4));
     for (int y = y0; y < y1; y++) {
-        const u16 *a = j->src + (size_t)(2 * y) * st;
+        const u16 *a = j->src + (size_t)(gifThin ? y : 2 * y) * j->stride;
         u8 *o = j->out + (size_t)y * hw * 3;
         for (int x = 0; x < hw; x++, a += 2, o += 3) {
             if (GIF_PLD && !(x & 7)) { __builtin_prefetch(a + 48); __builtin_prefetch(a + st + 48); }
@@ -847,7 +847,7 @@ static const u16 *plainSrc(int part, const u16 *L, const u16 *R)
 // Source frame for tonemapping GIF
 static const u16 *directSrc(int part, const u16 *L, const u16 *R)
 {
-    return gifHalf || postActive(&gifPost) ? NULL : plainSrc(part, L, R);
+    return gifHalf || gifThin || postActive(&gifPost) ? NULL : plainSrc(part, L, R);
 }
 static const char *plainSuffix(int part, const u16 *R)
 {
@@ -874,7 +874,7 @@ static u8 *halfFrame(int part, int i, int *w, int *h, const char **suffix)
     const u16 *src = plainSrc(part, L, R);
     const char *name = plainSuffix(part, R);
     if (L && hfrCam1(i)) { src = L + su->outX0; sw = su->outW - su->outX0; name = "_HFR"; }
-    int hw = sw / 2, hh = su->h / 2;
+    int hw = sw / 2, hh = gifThin ? su->h : su->h / 2;
     if (src && hw && hh && (out = picAlloc((size_t)hw * hh * 3))) {
         HalfJob j = { src, su->w, hw, out };
         parallelFor(hh, 8, halfRows, &j);
@@ -888,7 +888,7 @@ static u8 *halfFrame(int part, int i, int *w, int *h, const char **suffix)
 static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
 {
     const RecSetup *su = recSetup();
-    u8 *rgb = gifHalf ? halfFrame(part, i, w, h, suffix) : NULL;
+    u8 *rgb = gifHalf || gifThin ? halfFrame(part, i, w, h, suffix) : NULL;
     const bool halved = rgb != NULL;
     if (!halved && su->mode == MODE_HFR) {
         // Align cam2 frames with cam1 when HFR is enabled
@@ -898,14 +898,14 @@ static u8 *buildFrame(int part, int i, int *w, int *h, const char **suffix)
         RecView v;
         const u16 *L = NULL, *R = NULL;
         if (recView(i, &v)) viewLR(&v, &L, &R);
-        rgb = photoCompose(part, su->mode, gifFbSide, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
+        rgb = photoComposeRaw(part, su->mode, gifFbSide, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, w, h, suffix);
         if (v.px) recViewEnd(&v);
     }
     if (!rgb) { gifFail("no RAM for frame", i); return NULL; }
-    if (gifHalf && !halved) {
+    if ((gifHalf || gifThin) && !halved) {
         halve(rgb, *w, *h);
         *w /= 2;
-        *h /= 2;
+        if (gifHalf) *h /= 2;
     }
     if (postActive(&gifPost) && !postProcess(rgb, *w, *h, &gifPost, NULL)) {
         picFree(rgb);
@@ -957,23 +957,32 @@ static bool frameSrc(int part, int i, FrameSrc *fs, int *w, int *h, const char *
     return fs->rgb != NULL;
 }
 
-// Frame end delay in cs
+static int gifSpeed;   // GIF60_, full for anything slower
+
+// Frame end delay in cs, 0 to leave the frame out
 static int nextDelay(u32 endUs, u32 *shownCs, int minCs)
 {
+    if (gifSpeed == GIF60_SLOW) endUs *= 2;
     // Round initially
     int dl = (int)((endUs + 5000) / 10000) - (int)*shownCs;
+    if (gifSpeed == GIF60_50) {
+        // Every frame starts on a 1/50s step
+        dl = (int)((endUs + 10000) / 20000) * 2 - (int)*shownCs;
+        if (dl <= 0 && *shownCs) return 0;
+    }
     if (dl < minCs) dl = minCs;
     if (dl > 65535) dl = 65535;
     *shownCs += (u32)dl;
     return dl;
 }
 
+static int minDelay(void) { const RecSetup *su = recSetup(); return (su->mode == MODE_HFR || isFast(su->w, su->h)) && gifSpeed != GIF60_50 ? 1 : 2; }
+
 // Frame delays
 static void makeDelays(u16 *d, int n)
 {
     // correect for real time 60, any dropped frames are just held
-    bool hfr = recSetup()->mode == MODE_HFR;
-    int minCs = hfr ? 1 : 2;
+    int minCs = minDelay();
     u32 avg = n > 1 ? recTimeUs(n - 1) / (u32)(n - 1) : 100000;
     if (avg < (u32)minCs * 10000) avg = (u32)minCs * 10000;
     u32 shownCs = 0;
@@ -1164,6 +1173,7 @@ static bool writeGif(int part, Pal *pal, const u16 *delays, int n)
     for (int i = 0; i < n && good && !g.o.err; i++) {
         if (gifStop) { good = false; break; }
         gifFrame = i + 1;
+        if (!delays[i]) continue;
         FrameSrc fs = { rgb, NULL, 0, 0, NULL };
         rgb = NULL;
         if (i > 0 && !timedSrc(part, i, &fs, SRC_SAVED)) { good = false; break; }
@@ -1206,7 +1216,6 @@ static bool histFrames(u32 *hist, int part, int n, int fStep, int step, bool liv
 
 static void gifWorker(void *arg)
 {
-    (void)arg;
     u64 t0 = svcGetSystemTick();
     int n = recCount();
     gifFrames = n;
@@ -1276,11 +1285,10 @@ static u8 *liveBuild(int part, int i, int *w, int *h, const char **suffix)
 
 static void liveWorker(void *arg)
 {
-    (void)arg;
     u64 t0 = svcGetSystemTick();
     const RecSetup *su = recSetup();
     bool hfr = su->mode == MODE_HFR, done = false;
-    int look = hfr ? 4 : 1, minCs = hfr ? 1 : 2, parts = gifParts;
+    int look = hfr ? 4 : 1, minCs = minDelay(), parts = gifParts;
     Pal *pals = malloc(sizeof(Pal) * (size_t)parts);
     GifFile *gf = calloc((size_t)parts, sizeof *gf);
     u32 *hist = malloc(32768 * sizeof(u32));
@@ -1379,7 +1387,7 @@ static void liveWorker(void *arg)
             endUs = estOk && i + 1 < estN ? est[i + 1] : recArrivalUs(i + 1);
         }
         int dl = nextDelay(endUs, &shownCs, minCs);
-        for (int part = 0; ok && part < parts; part++) {
+        for (int part = 0; ok && dl && part < parts; part++) {
             FrameSrc fs = { rgb0[part], NULL, 0, 0, NULL };
             rgb0[part] = NULL;
             if (!fs.rgb && i == 0 && parts > 1 && !timedSrc(part, 0, &fs, SRC_LIVE_RGB)) { ok = false; gifFail("no RAM for frame", 0); break; }
@@ -1456,9 +1464,11 @@ static bool startJob(const Settings *s, ThreadFunc fn)
 {
     gifWait();
     const RecSetup *su = recSetup();
-    gifHalf = s->gifHalf;
+    gifThin = isSquashed(su->w, su->h);
+    gifHalf = s->gifHalf && !gifThin;
     gifFbSide = s->fbSide;
     gifPost = s->post;
+    gifSpeed = su->mode == MODE_HFR || isFast(su->w, su->h) ? s->gif60 : GIF60_FULL;
     gifParts = photoComposeParts(su->mode, s->fbSide, su->both);
     gifNum = photoTakeNumber();
     gifStop = false;

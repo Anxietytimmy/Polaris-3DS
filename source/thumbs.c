@@ -273,10 +273,12 @@ static void thumbRec(const RecSetup *su, int i, const u16 *L, const u16 *R, u16 
     if (hfr) { thumbHfr(su, L, R, out); return; }
     // Share the same layout as the gallery for modes which use 2 cameras
     // Every feeling that I get
-    if (R && su->mode != MODE_3D) {
+    const bool squashed = isSquashed(su->w, su->h);
+    if (squashed && su->mode == MODE_3D) R = NULL;
+    if (squashed || (R && su->mode != MODE_3D)) {
         int pw, ph;
         const char *suffix;
-        int mode = su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
+        int mode = !R ? MODE_SINGLE : su->mode == MODE_DUAL ? MODE_DUAL : MODE_FB;
         u8 *pic = photoCompose(0, mode, true, L, R, su->w, su->h, &su->xf, su->outX0, su->outW, &pw, &ph, &suffix);
         if (pic) {
             shrink888(pic, pw, pw, ph, out);
@@ -323,7 +325,6 @@ static bool makeThumb(const char *key, u16 *out)
 
 static void workerFn(void *arg)
 {
-    (void)arg;
     while (!quit) {
         // if a gif is being saved then give it extra time and memory
         if (gifBusy()) {
@@ -420,6 +421,13 @@ static Ent *findEnt(const char *key)
     for (int i = 0; i < KEEP; i++)
         if (ent[i].state != T_EMPTY && !strcmp(ent[i].key, key)) return &ent[i];
     return NULL;
+}
+
+// Still making some
+bool thumbsBusy(void)
+{
+    for (int i = 0; i < KEEP; i++) if (ent[i].state == T_QUEUED || ent[i].state == T_WORKING) return worker != NULL;
+    return false;
 }
 
 // Free entry or oldest shown not on page/being made

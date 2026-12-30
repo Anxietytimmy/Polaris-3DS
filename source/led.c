@@ -22,7 +22,6 @@ static volatile bool senderQuit;
 
 static void senderFn(void *arg)
 {
-    (void)arg;
     while (!senderQuit) {
         LightEvent_Wait(&sendWake);
         LightLock_Lock(&mcuLock);

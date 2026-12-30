@@ -92,7 +92,6 @@ static LightLock spareLock;
 
 static void spareFillFn(void *arg)
 {
-    (void)arg;
     struct stat st;
     bool ok = stat(SPARE_PATH, &st) == 0 && (u64)st.st_size >= SPARE_BYTES;   
     if (!ok) {
@@ -177,7 +176,6 @@ static Thread scanThread = NULL;
 
 static void scanThreadFn(void *arg)
 {
-    (void)arg;
     scanPhotoNumbers();
 }
 
@@ -271,7 +269,6 @@ static u8 *runRows(ResampleJob *rj, int ow, int h, int chunk, RangeFn fn)
 
 static void to888Rows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const ResampleJob *rj = (const ResampleJob *)arg;
     int w = rj->ew;
     row565(rj->rgb + (size_t)y0 * w * 3, rj->j->left + (size_t)y0 * w, (y1 - y0) * w);
@@ -288,7 +285,6 @@ static u8 *to888(const u16 *src, int w, int h)
 
 static void stitchRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const ResampleJob *rj = (const ResampleJob *)arg;
     const PhotoJob *j = rj->j;
     int w = j->w, h = j->h, ow = j->outW, fadeX = rj->fadeX;
@@ -361,7 +357,6 @@ static int fbGap(int w )
 
 static void sideBySideFBRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const ResampleJob *rj = (const ResampleJob *)arg;
     const PhotoJob *j = rj->j;
     int w = j->w, gap = rj->ew - 2 * w;
@@ -397,7 +392,6 @@ static u8 *sideBySideFB(const PhotoJob *j, int *outW)
 
 static void sideBySideRows(int y0, int y1, int slot, void *arg)
 {
-    (void)slot;
     const ResampleJob *rj = (const ResampleJob *)arg;
     const PhotoJob *j = rj->j;
     int w = j->w, h = j->h, x0 = j->outX0, ew = rj->ew;
@@ -572,21 +566,16 @@ static bool writeImage(PhotoJob *j, const char *path, int w, int h, u8 *rgb)
 // photo thread
 static void photoWorker(void *arg)
 {
-    (void)arg;
     PhotoJob *j = &job;
-    const char *ext = j->png ? "png" : "jpg";
+    const char *ext = j->png ? "png" : "jpg", *suffix;
     char path[64];
-    bool ok;
-    u8 *rgb;
+    bool ok = true;
     // SD card: full path. RAM: just a name, RAM_0001.jpg
     const char *pre = j->ram ? "RAM_" : PHOTO_DIR "/POL_";
     u64 t0 = svcGetSystemTick();
     j->rawSaved = false;
     j->savedBytes = 0;
     memset((void *)saveT, 0, sizeof saveT);
-    progPart = 1;
-    progParts = (!j->rgb && (j->mode == MODE_ALIGN || (j->mode == MODE_FB && !j->fbSide))) ? 2 : 1;
-    progPhase = PROG_PREP; progPct = 0; progBytes = 0;
 
 
     // I came out of a bender holy FUCK AM I FUCKIN JOHN ELSE IF 
@@ -598,42 +587,12 @@ static void photoWorker(void *arg)
         j->rgb = NULL;
         free(j->raw12);
         j->raw12 = NULL;
-    } else if (j->mode == MODE_3D) {
-        rgb = sideBySide(j);
-        snprintf(path, sizeof path, "%s%04d_3D.%s", pre, j->num, ext);
-        ok = writeImage(j, path, 2 * (j->outW - j->outX0), j->h, rgb);
-        free(rgb);
-    } else if (j->mode == MODE_DUAL) {
-        rgb = stitch(j);
-        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
-        ok = writeImage(j, path, j->outW, j->h, rgb);
-        free(rgb);
-    } else if (j->mode == MODE_FB && j->fbSide && j->right) {
-        int ow = 0;
-        rgb = sideBySideFB(j, &ow);
-        snprintf(path, sizeof path, "%s%04d_FB.%s", pre, j->num, ext);
-        ok = writeImage(j, path, ow, j->h, rgb);
-        free(rgb);
-    } else if (j->mode == MODE_HFR) {
-        rgb = hfrPhoto(j);
-        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
-        ok = writeImage(j, path, j->outW - j->outX0, j->h, rgb);
-        free(rgb);
-    } else if (j->mode == MODE_ALIGN || j->mode == MODE_FB) {
-        bool fb = j->mode == MODE_FB;
-        rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, "%s%04d%s.%s", pre, j->num, fb ? "_B" : "_L", ext);
-        ok = writeImage(j, path, j->w, j->h, rgb);
-        free(rgb);
-        progPart = 2; progPhase = PROG_PREP; progPct = 0;
-        rgb = to888(j->right, j->w, j->h);
-        snprintf(path, sizeof path, "%s%04d%s.%s", pre, j->num, fb ? "_F" : "_R", ext);
-        ok = writeImage(j, path, j->w, j->h, rgb) && ok;
-        free(rgb);
-    } else {
-        rgb = to888(j->left, j->w, j->h);
-        snprintf(path, sizeof path, "%s%04d.%s", pre, j->num, ext);
-        ok = writeImage(j, path, j->w, j->h, rgb);
+    } else for (int part = 0; part < progParts; part++) {
+        int w, h;
+        progPart = part + 1; progPhase = PROG_PREP; progPct = 0;
+        u8 *rgb = photoCompose(part, j->mode, j->fbSide, j->left, j->right, j->w, j->h, &j->xf, j->outX0, j->outW, &w, &h, &suffix);
+        snprintf(path, sizeof path, "%s%04d%s.%s", pre, j->num, suffix, ext);
+        ok = writeImage(j, path, w, h, rgb) && ok;
         free(rgb);
     }
     free(j->left);
@@ -674,11 +633,7 @@ static void jobSettings(const Settings *s)
 // Number file, then restart
 static void jobGo(int parts, int phase)
 {
-    if (job.ram) {
-        job.num = nextRamNum++;
-    } else {
-        job.num = takePhotoNumber();
-    }
+    job.num = job.ram ? nextRamNum++ : takePhotoNumber();
     progPart = 1; progParts = parts;
     progPhase = phase; progPct = 0; progBytes = 0;
     saveSeq++;
@@ -760,8 +715,7 @@ const char *photoStatusText(void)
     if (key == photoShown) return msg;
     photoShown = key;
     msg[0] = '\0';
-    if (st == 1) snprintf(msg, sizeof msg, "Photo: saving...");
-    else if (st == 2) snprintf(msg, sizeof msg, "Photo: %s_%04d  %lu KB%s  %lu ms", job.ram ? "RAM" : "saved POL",
+    if (st == 2) snprintf(msg, sizeof msg, "Photo: %s_%04d  %lu KB%s  %lu ms", job.ram ? "RAM" : "saved POL",
     job.num, (unsigned long)(job.savedBytes + 1023) / 1024, job.rawSaved ? " +DNG" : "", (unsigned long)job.ms);
     else if (st == 3) snprintf(msg, sizeof msg, "Photo: save failed");
     return msg;
@@ -820,7 +774,18 @@ int photoComposeParts(int mode, bool fbSide, bool hasRight)
 }
 
 // 3D and dual pictures in runs of rows, without ever having all of it in RAM
-struct PicRows { PhotoJob j; ResampleJob rj; RangeFn fn; int picW; };
+struct PicRows { PhotoJob j; ResampleJob rj; RangeFn fn; int picW; bool thin; };
+
+// Half the columns, used for half rows
+static void halveCols(const u8 *in, u8 *o, int w)
+{
+    for (int x = 0; x < w; x++, in += 6, o += 3) {
+        // 2 pxiels = 6B, the 2nd load starts at 2 to ensure it never goes past them
+        u32 a = load32(in), b = load32(in + 2) >> 8;
+        a = (a | b) - ((a ^ b) >> 1 & 0x7F7F7F7Fu);
+        o[0] = (u8)a; o[1] = (u8)(a >> 8); o[2] = (u8)(a >> 16);
+    }
+}
 
 PicRows *picRowsBegin(int mode, const u16 *left, const u16 *right, int w, int h, const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix)
 {
@@ -840,13 +805,24 @@ PicRows *picRowsBegin(int mode, const u16 *left, const u16 *right, int w, int h,
         r->fn = stitchRows;
         r->picW = outW;
     }
-    *picW = r->picW; *picH = h; *suffix = mode == MODE_3D ? "_3D" : "";
+    r->thin = isSquashed(w, h);
+    if (r->thin && r->picW > 2 * MAX_CAM_W) { picRowsEnd(r); return NULL; }
+    *picW = r->thin ? r->picW / 2 : r->picW; *picH = h; *suffix = mode == MODE_3D ? "_3D" : "";
     return r;
 }
 
 void picRowsDraw(const PicRows *r, int y0, int y1, u8 *out)
 {
     ResampleJob rj = r->rj;
+    if (r->thin) {
+        u8 row[2 * MAX_CAM_W * 3];
+        for (int y = y0; y < y1; y++, out += r->picW / 2 * 3) {
+            rj.rgb = row - (size_t)y * r->picW * 3;
+            r->fn(y, y + 1, 0, &rj);
+            halveCols(row, out, r->picW / 2);
+        }
+        return;
+    }
     rj.rgb = out - (size_t)y0 * r->picW * 3;   // row y0 goes to out
     r->fn(y0, y1, 0, &rj);
 }
@@ -861,11 +837,26 @@ void picRowsEnd(PicRows *r)
 u8 *photoCompose(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,
                  const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix)
 {
-    PhotoJob j;
-    memset(&j, 0, sizeof j);
-    j.mode = mode; j.w = w; j.h = h; j.fbSide = fbSide;
-    j.left = (u16 *)left; j.right = (u16 *)right;
-    j.xf = *xf; j.outX0 = outX0; j.outW = outW; j.feather = 24.0f * w / 640.0f;
+    u8 *rgb = photoComposeRaw(part, mode, fbSide, left, right, w, h, xf, outX0, outW, picW, picH, suffix);
+    if (!rgb || !isSquashed(w, h)) return rgb;
+    // Fill in the missing rows from the ones around them
+    const size_t row = (size_t)*picW * 3;
+    u8 *full = realloc(rgb, row * h * 2);
+    if (!full) { free(rgb); return NULL; }
+    for (int y = h - 1; y >= 0; y--) {
+        const u8 *a = full + y * row, *b = y < h - 1 ? full + (2 * y + 2) * row : a;
+        u8 *o = full + (2 * y + 1) * row;
+        for (size_t x = 0; x < row; x++) o[x] = (u8)((a[x] + b[x] + 1) >> 1);
+        if (y) memcpy(full + 2 * y * row, a, row);
+    }
+    *picH = 2 * h;
+    return full;
+}
+
+u8 *photoComposeRaw(int part, int mode, bool fbSide, const u16 *left, const u16 *right, int w, int h,
+                    const Affine *xf, int outX0, int outW, int *picW, int *picH, const char **suffix)
+{
+    PhotoJob j = { .mode = mode, .w = w, .h = h, .left = (u16 *)left, .right = (u16 *)right, .xf = *xf, .outX0 = outX0, .outW = outW, .feather = 24.0f * w / 640.0f };
     *picW = w; *picH = h; *suffix = "";
     if (mode == MODE_HFR) {
         *picW = outW - outX0;
