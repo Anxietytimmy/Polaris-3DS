@@ -7,6 +7,7 @@
 #include "autoalign.h"
 #include "settings.h"
 #include "workers.h"
+#include "camgate.h"
 
 #define AA_MAX_W 256
 #define AA_MAX_H 192
@@ -130,6 +131,7 @@ static void costRows(int y0, int y1, int slot, void *arg)
     const int sw = j->sw, x0 = j->x0, nx = j->nx, minDx = j->minDx, maxDx = j->maxDx, dyR = j->dyR;
     u32 (*cost)[MAX_NDX] = j->cost[slot];
     for (int y = y0 + j->yOff; y < y1 + j->yOff; y++) {
+        camGate();  
         const u8 *lr = j->L + y * sw + x0;
         for (int dy = -dyR; dy <= dyR; dy++) {
             const u8 *rr = j->R + (y - dy) * sw + x0;    

@@ -17,6 +17,7 @@
 #include "thumbs.h"
 #include "hfralign.h"
 #include "workers.h"
+#include "reccodec.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -74,6 +75,12 @@ static int cmpName(const void *a, const void *b)
 #define LATE_MS         8                   // Half a refresh, or 60fps skips frames it still has time for
 #define GIF_BUFFER_MAX  5000                // max dec time
 
+// If a GIF runs out of memory, then pack its frames so we can store more without falling back into realtime decoding
+// Decompress shortly before they're shown
+typedef u32 __attribute__((may_alias, aligned(1))) u32a;
+#define PLAY_SLOTS 3
+#define PLAY_AHEAD 64                       // frames to look for the next packed one
+
 #define DEC_HELPERS 2
 #define DEC_JOBS (DEC_HELPERS + 3)          // frames read ahead of the one drawn
 
@@ -81,7 +88,10 @@ static int cmpName(const void *a, const void *b)
 typedef struct { int x0, y0, x1, y1; } Rect;   
 
 typedef struct { u16 *pic[2]; u64 at; int seq; Rect dirty; volatile bool ready; } AnimSlot;  
-typedef struct { u16 *pic[2]; u16 delay; bool linear; } CachedFrame;
+// Raw, palette indices, or like recordings
+enum { F_RAW, F_INDEX, F_PACKED };
+typedef struct { u16 *pic[2]; u16 delay; bool linear; u8 kind; } CachedFrame;
+typedef struct { u16 *pic[2]; int seq; volatile bool ready; } PlaySlot;
 
 // 8 Byte code entries, mainly to accomodate O3DS. Header holds 4 bytes to keep noisy gifs full.
 // link = prefix code, where last byte << 12 and length << 20
@@ -148,6 +158,16 @@ static struct {
     volatile int liveFrom;
     volatile u32 cacheDelaySum;     // ms of GIF in memory
     volatile u32 p1Ticks;           // Dec time, for buffer time
+    // Packed frames
+    PlaySlot play[PLAY_SLOTS];
+    Thread unpacker;
+    s32 playPrio;
+    bool noPack, noIndex;
+    u8 *packTmp, *colIdx;           // rcEncode scratch, 565 -> palette index
+    int packedN;
+    size_t packedBytes;
+    float packAcc;
+    volatile u32 unpackMs;
     // Live playback
     AnimSlot slot[2];
     int show;                       // slot shown next
@@ -157,7 +177,7 @@ static struct {
     volatile bool stop;
     bool playing, started;
     volatile bool forceStart;
-    int nextSeq;                    // next frame
+    volatile int nextSeq;           // next frame
     u64 due, openT;
     int bufPct;
     char err[32];
@@ -199,6 +219,7 @@ static void animClose(void)
     threadEnd(&anim.thread);
     for (int i = 0; i < DEC_HELPERS; i++) { threadEnd(&anim.helper[i]); free(anim.lzwTab[i]); }
     threadEnd(&anim.reader);
+    threadEnd(&anim.unpacker);
     if (anim.f) fclose(anim.f);
     free(anim.ring);
     free(anim.canvas); free(anim.saved);
@@ -208,6 +229,8 @@ static void animClose(void)
     for (int i = 0; i < anim.cachedN; i++)
         for (int e = 0; e < 2; e++) freePic(anim.cache[i].pic[e], anim.cache[i].linear);
     free(anim.cache);
+    for (int i = 0; i < PLAY_SLOTS; i++) for (int e = 0; e < 2; e++) linearFree(anim.play[i].pic[e]);
+    free(anim.packTmp); free(anim.colIdx);
     memset(&anim, 0, sizeof anim);
 }
 
@@ -653,6 +676,153 @@ static void uploadPics(u16 *const pic[2], bool linear)
 
 static size_t freeMemory(void) { return heapFreeBytes() + linearSpaceFree(); }
 
+static CachedFrame *cachedAt(int seq) { return &anim.cache[anim.cacheDone ? seq % anim.cachedN : seq]; }
+
+// n pixels <-> palette indices
+static __attribute__((noinline)) u32 toIndex(const u16 *px, u8 *o, int n, const u8 *idx, const u16 *pal)
+{
+    u32 bad = 0;
+    for (; n >= 4; n -= 4, px += 4, o += 4) {
+        __builtin_prefetch(px + 48);
+        u32 ab = *(const u32a *)px, cd = *(const u32a *)(px + 2);
+        u32 a = idx[ab & 0xFFFF], b = idx[ab >> 16], c = idx[cd & 0xFFFF], d = idx[cd >> 16];
+        *(u32a *)o = a | b << 8 | c << 16 | d << 24;
+        bad |= ((u32)pal[a] | (u32)pal[b] << 16) ^ ab;
+        bad |= ((u32)pal[c] | (u32)pal[d] << 16) ^ cd;
+    }
+    for (; n > 0; n--) { u8 c = idx[*px]; bad |= pal[c] ^ *px++; *o++ = c; }
+    return bad;
+}
+
+static __attribute__((noinline)) void fromIndex(const u8 *in, u16 *o, int n, const u16 *pal)
+{
+    for (; n >= 4; n -= 4, in += 4, o += 4) {
+        __builtin_prefetch(in + 64);
+        u32 v = *(const u32a *)in;
+        u32 a = pal[v & 255], b = pal[v >> 8 & 255], c = pal[v >> 16 & 255], d = pal[v >> 24];
+        *(u32a *)o = a | b << 16;
+        *(u32a *)(o + 2) = c | d << 16;
+    }
+    for (; n > 0; n--) *o++ = pal[*in++];
+}
+
+// Picture -> frame
+static u16 *const *playPic(int seq, bool *linear)
+{
+    CachedFrame *cf = cachedAt(seq);
+    *linear = cf->kind || cf->linear;
+    if (!cf->kind) return cf->pic;
+    for (int i = 0; i < PLAY_SLOTS; i++) if (anim.play[i].ready && anim.play[i].seq == seq) { __sync_synchronize(); return anim.play[i].pic; }
+    return NULL;
+}
+
+// Next packed frame, only if it can be decompressed in time
+static int unpackNext(int after)
+{
+    int s = anim.nextSeq, last = s + PLAY_AHEAD;
+    if (!anim.cacheDone) { int end = anim.live ? anim.liveFrom : anim.cachedN; if (last > end) last = end; }
+    u64 now = osGetTime(), d = anim.due;
+    if (anim.started && now > d && now - d <= 100)
+        while (s < last && now + anim.unpackMs > d + cachedAt(s)->delay) d += cachedAt(s++)->delay;
+    if (s <= after) s = after + 1;
+    while (s < last && !cachedAt(s)->kind) s++;
+    return s < last ? s : -1;
+}
+
+static void unpackerFn(void *arg)
+{
+    int last = -1;
+    while (!anim.stop && !(anim.live && anim.nextSeq >= anim.liveFrom)) {
+        PlaySlot *ps = NULL;
+        for (int i = 0; i < PLAY_SLOTS && !ps; i++) if (!anim.play[i].ready || anim.play[i].seq < anim.nextSeq) ps = &anim.play[i];
+        int s = ps ? unpackNext(last) : -1;
+        if (s < 0) { svcSleepThread(2000000LL); continue; }
+        ps->ready = false;
+        __sync_synchronize();
+        const CachedFrame *cf = cachedAt(s);
+        u64 t0 = svcGetSystemTick();
+        // C1 will always be busy until frames are fully decoded
+        workersAllow(anim.cacheDone ? 0xFFFFFFFFu : 0xCu);
+        for (int e = 0; e < (anim.stereo ? 2 : 1); e++) {
+            const u8 *in = (const u8 *)cf->pic[e];
+            if (cf->kind == F_PACKED) { rcDecodeSplit(in, in, rcStrips(anim.oh), anim.stride, anim.oh, ps->pic[e]); continue; }
+            for (int y = 0; y < anim.oh; y++) fromIndex(in + (size_t)y * anim.ow, ps->pic[e] + (size_t)y * anim.stride, anim.ow, anim.gpal);
+        }
+        u32 ms = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_MSEC) + 1;
+        anim.unpackMs = anim.unpackMs ? (anim.unpackMs * 3 + ms + 3) / 4 : ms;
+        ps->seq = last = s;
+        __sync_synchronize();
+        ps->ready = true;
+    }
+}
+
+// Setup for decompressing
+static bool packStart(void)
+{
+    if (anim.noPack || anim.unpacker) return !anim.noPack;
+    size_t bytes = (size_t)anim.stride * anim.oh * 2, tmp = rcBound(anim.stride, anim.oh);
+    anim.noPack = true;
+    for (int i = 0; i < PLAY_SLOTS; i++)
+        for (int e = 0; e < (anim.stereo ? 2 : 1); e++) {
+            if (!(anim.play[i].pic[e] = linearAlloc(bytes))) return false;
+            anim.cacheUsed += bytes;
+        }
+    if (!(anim.packTmp = malloc(tmp))) return false;
+    anim.cacheUsed += tmp;
+    // Only uncompressed frames have pallette colors
+    anim.noIndex = anim.shrink != 1 || !anim.hasGpal || !(anim.colIdx = calloc(1, 65536));
+    if (!anim.noIndex) for (int i = 0; i < 256; i++) anim.colIdx[anim.gpal[i]] = (u8)i;
+    if (!(anim.unpacker = threadCreate(unpackerFn, NULL, 8 * 1024, anim.playPrio, 0, false))) return false;
+    anim.noPack = false;
+    return true;
+}
+
+// Saves about half the memory
+static bool packFrame(CachedFrame *cf, const AnimSlot *sl)
+{
+    const size_t raw = (size_t)anim.stride * anim.oh * 2, all = (size_t)anim.ow * anim.oh;
+    size_t used = 0;
+    for (int e = 0; e < (anim.stereo ? 2 : 1); e++) {
+        size_t n = all;
+        if (anim.noIndex) {
+            workersAllow(0xCu);
+            n = rcEncode(sl->pic[e], anim.stride, anim.oh, anim.packTmp) + 4;
+            if (n > raw / 8 * 7) goto fail;
+        }
+        // Use linear for GPU data
+        cf->linear = e ? cf->linear : heapFreeBytes() < 2 * raw + 4u * 1024 * 1024;
+        if (anim.cacheUsed + used + n > anim.cacheBudget || !(cf->pic[e] = cf->linear ? linearAlloc(n) : malloc(n))) goto fail;
+        used += n;
+        if (anim.noIndex) { rcCopyOut(anim.packTmp, anim.stride, anim.oh, 0, rcStrips(anim.oh), (u8 *)cf->pic[e]); continue; }
+        u32 bad = 0;
+        for (int y = 0; y < anim.oh; y++) bad |= toIndex(sl->pic[e] + (size_t)y * anim.stride, (u8 *)cf->pic[e] + (size_t)y * anim.ow, anim.ow, anim.colIdx, anim.gpal);
+        // Used if frame has color data of its own
+        if (bad) { anim.noIndex = true; goto fail; }
+    }
+    cf->kind = anim.noIndex ? F_PACKED : F_INDEX;
+    anim.cacheUsed += used;
+    anim.packedBytes += used;
+    anim.packedN++;
+    return true;
+fail:
+    for (int e = 0; e < 2; e++) { if (cf->pic[e]) freePic(cf->pic[e], cf->linear); cf->pic[e] = NULL; }
+    return false;
+}
+
+// Pack as few frames as possible and spread them out to reduce the latency penalty 
+static bool wantPacked(size_t raw)
+{
+    if (anim.cachedN < 1 || anim.drawnPos <= anim.dataStart) return false;
+    float left = 1.1f * (float)(anim.fileEnd - anim.drawnPos) / (float)(anim.drawnPos - anim.dataStart) * (float)(anim.cachedN + 1) + 1.0f;
+    float room = anim.cacheBudget > anim.cacheUsed ? (float)(anim.cacheBudget - anim.cacheUsed) / left : 0.0f;
+    if (room >= (float)raw) return false;
+    float packed = anim.packedN ? (float)anim.packedBytes / (float)anim.packedN : raw * 0.55f;
+    anim.packAcc += room <= packed ? 1.0f : ((float)raw - room) / ((float)raw - packed);
+    if (anim.packAcc < 1.0f) return false;
+    anim.packAcc -= 1.0f;
+    return true;
+}
+
 // Keep frame0 unless memory is full
 static bool cacheAdd(int delay)
 {
@@ -660,9 +830,12 @@ static bool cacheAdd(int delay)
     if (i >= 4096 || !anim.cache) return false;
     size_t bytes = (size_t)anim.stride * anim.oh * 2;
     int eyes = anim.stereo ? 2 : 1;
-    if (anim.cacheUsed + bytes * eyes > anim.cacheBudget) return false;
     CachedFrame *cf = &anim.cache[i];
     memset(cf, 0, sizeof *cf);
+    // Frame0 is always shown
+    bool pack = i && (wantPacked(bytes * eyes) || anim.cacheUsed + bytes * eyes > anim.cacheBudget);
+    if (pack && packStart() && (packFrame(cf, &anim.slot[0]) || (anim.noIndex && packFrame(cf, &anim.slot[0])))) goto added;
+    if (anim.cacheUsed + bytes * eyes > anim.cacheBudget) return false;
     // Run into linear, then heap until full
     cf->linear = linearSpaceFree() > bytes * eyes + 4u * 1024 * 1024;
     for (int e = 0; e < eyes; e++) {
@@ -670,8 +843,9 @@ static bool cacheAdd(int delay)
         if (!cf->pic[e]) { for (int k = 0; k < e; k++) freePic(cf->pic[k], cf->linear); return false; }
         memcpy(cf->pic[e], anim.slot[0].pic[e], bytes);
     }
-    cf->delay = (u16)delay;
     anim.cacheUsed += bytes * eyes;
+added:
+    cf->delay = (u16)delay;
     anim.cacheDelaySum += (u32)delay;
     __sync_synchronize();   
     anim.cachedN = i + 1;
@@ -842,6 +1016,7 @@ static bool animOpen(const char *path, bool stereo, bool ours, bool play)
     anim.openT = anim.statT0 = osGetTime();
     anim.firstDelay = anim.frameDelay;
     anim.nextSeq = 1;
+    anim.playPrio = pr1;
     if (!play) { anim.stop = true; return true; }  
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
@@ -896,26 +1071,33 @@ bool galleryTick(void)
     if (fromCache && n > 0) {
         if (now >= anim.due) {
             __sync_synchronize();
-            // If a frame's time passed skip
-            int end = anim.live ? anim.liveFrom : n;
-            while (now - anim.due <= 100) {
-                int nxt = anim.nextSeq + 1;
-                if (!anim.cacheDone && nxt >= end) break;
-                u16 dl = anim.cache[anim.cacheDone ? anim.nextSeq % n : anim.nextSeq].delay;
-                if (now < anim.due + dl + LATE_MS) break;
-                anim.due += dl;
-                anim.nextSeq = nxt;
-                anim.skipN++;
-                anim.shownDelay += dl;
+            // Set if frametime passed skip, and if its still packed
+            const int end = anim.live ? anim.liveFrom : n;
+            const bool late = now - anim.due > 100;
+            u16 *const *pic = NULL;
+            bool linear = false;
+            int show = 0;
+            u64 at = anim.due, d = at;
+            for (int s = anim.nextSeq; s < anim.nextSeq + PLAY_AHEAD; s++) {
+                bool lin;
+                u16 *const *p = playPic(s, &lin);
+                if (p) { pic = p; linear = lin; show = s; at = d; }
+                u16 dl = cachedAt(s)->delay;
+                if ((!anim.cacheDone && s + 1 >= end) || (late ? p != NULL : now < d + dl + (p ? LATE_MS : 0))) break;
+                d += dl;
             }
-            CachedFrame *cf = &anim.cache[anim.cacheDone ? anim.nextSeq % n : anim.nextSeq];
-            u64 t0 = svcGetSystemTick();
-            uploadPics(cf->pic, cf->linear);
-            anim.upTicks += (u32)(svcGetSystemTick() - t0);
-            anim.due = (now - anim.due > 100 ? now : anim.due) + cf->delay;
-            anim.nextSeq++;
-            anim.shownN++;
-            anim.shownDelay += cf->delay;
+            if (pic) {
+                u16 dl = cachedAt(show)->delay;
+                u64 t0 = svcGetSystemTick();
+                uploadPics(pic, linear);
+                anim.upTicks += (u32)(svcGetSystemTick() - t0);
+                anim.skipN += (u32)(show - anim.nextSeq);
+                anim.shownDelay += (u32)(at - anim.due) + dl;
+                anim.due = (late ? now : at) + dl;
+                __sync_synchronize();
+                anim.nextSeq = show + 1;
+                anim.shownN++;
+            }
         }
     } else if (anim.live) {
         AnimSlot *sl = &anim.slot[anim.show];
@@ -1134,7 +1316,7 @@ void galleryInfoText(char *out, size_t n)
             if (galGif) {
                 if (!anim.playing) ADD("GIF (paused while a GIF saves)\n");
                 else if (!anim.started) ADD("GIF buffering %d%%  (%d frames)\n", anim.bufPct > 99 ? 99 : anim.bufPct, anim.cachedN);
-                else if (anim.cacheDone) ADD("GIF %d/%dfps  %d frames in %.1f s, %lu helped\n", anim.statFps, anim.statTarget, anim.cachedN, anim.loadMs / 1000.0, (unsigned long)anim.helped);
+                else if (anim.cacheDone) ADD("GIF %d/%dfps  %d frames in %.1f s, %d packed\n", anim.statFps, anim.statTarget, anim.cachedN, anim.loadMs / 1000.0, anim.packedN);
                 else if (anim.statFps) ADD("GIF %d/%dfps rd %d lzw %d drw %d up %d ms\n", anim.statFps, anim.statTarget,
                                            anim.statRd, anim.statLzw, anim.statDraw, anim.statUp);
                 else ADD("GIF\n");

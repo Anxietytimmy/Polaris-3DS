@@ -55,6 +55,8 @@ void camFlush(const void *p, u32 bytes);
 void camInvalidate(const void *p, u32 bytes);
 // How far apart both cameras finish
 int  pumpApart(void);
+// Amount of pairts the 2nd camera was waiting on, capped to 16
+int  pumpCrowded(void);
 void pumpApartReset(void);
 // Frames dropped
 u32  pumpDrops(void);

@@ -69,6 +69,7 @@
 //THrough a mirror, inverted is made right
 
 static bool canWide = true;
+static bool monNew = false;   // N3DS, 4 cores
 static bool can3D = true;
 
 
@@ -106,6 +107,8 @@ static u64 hfrAeLockAt = 0;
 #define MAN_CHECK_MS 1000
 #define MAN_SOON_MS 300     // first check after a change
 #define LIGHT_MS 100        // look at the brightness in fast modes
+#define LIGHT_UP 1.25f      // most to change at once
+#define LIGHT_DOWN 0.6f
 #define LIGHT_LOOKS 5       // Handle random sharp changes in brightness
 static bool manLocked;
 static u64 manAt;    
@@ -117,11 +120,14 @@ static bool fastOn;
 static int fastTries;
 #define FAST_TRIES 3
 #define FAST_LIGHT_MIN 7.5f
+#define FAST_LIGHT_MAX 15.0f   // Default auto exposure bias
 static u32 fastLines(const Settings *s) { return fastOn ? fast->frame[isDual(s)] - 14 : 0; }
 
 static bool canFast(const Settings *s) { return (s->mode == MODE_SINGLE || s->mode == MODE_DUAL || s->mode == MODE_3D) && camRegsReady(); }
 static const FastOpt *fastPick(const Settings *s) { return s->rate >= RATE_FAST && canFast(s) ? &FASTS[s->rate - RATE_FAST] : NULL; }
-static bool manualOn(const Settings *s) { return !s->autoExp && canFast(s) && (s->speed || s->iso); }
+// Disable auto brightness if 58fps is used
+static bool handSet(const Settings *s) { return !s->autoExp || (fastPick(s) && !s->fastLight); }
+static bool manualOn(const Settings *s) { return handSet(s) && canFast(s) && (s->speed || s->iso); }
 static void manualSet(const Settings *s)
 {
     bool man = manualOn(s);
@@ -137,7 +143,9 @@ static bool frameColour(const Settings *s, float m[2][3])
     camInvalidate(L, (u32)w * h * 2);
     if (R) camInvalidate(R, (u32)w * h * 2);
     u32 sum[2][3] = { { 0 } }, n = 0;
-    for (int y = h / 64; y < h; y += h / 32)
+    // Handle 640x240, because we only meter half
+    const int cut = fast && !fastOn && fast->top ? h / 4 : 0;
+    for (int y = cut + h / 64; y < h - cut; y += h / 32)
         for (int x = w / 96; x < w; x += w / 48) {
             float fx = x, fy = y;
             if (R) applyXf(&view.rightXf, x, y, &fx, &fy);
@@ -358,6 +366,25 @@ static void syncCheck(const Settings *s)
     pumpApartReset();
 }
 
+// To avoid even more overflows, stagger Outer2 recieves since we have to wait for the first buffer
+#define STAGGER_LINES 8
+#define STAGGER_STEPS 6
+#define STAGGER_CROWD 1     // of 16
+#define STAGGER_FAR_US 3000
+#define STAGGER_AGAIN_MS 2000   // settings and auto exposure can move them together again
+static int staggerTries;
+static void staggerCheck(const Settings *s)
+{
+    static u64 last;
+    u64 now = osGetTime();
+    if (now - last > STAGGER_AGAIN_MS) staggerTries = 0;
+    if (!isDual(s) || SLOW_CLOCK(s->rate) || (fast ? !fastOn : monNew) || staggerTries >= STAGGER_STEPS || now - last < 200 || camRegsBusy() || camRegsNudging()) return;
+    if (pumpCrowded() <= STAGGER_CROWD || pumpApart() >= STAGGER_FAR_US || !camRegsNudge(STAGGER_LINES)) return;
+    last = now;
+    staggerTries++;
+    pumpApartReset();
+}
+
 static void computeLayout(const Settings *s);
 static void startStream(const Settings *s);
 
@@ -381,6 +408,7 @@ static void restartStream(const Settings *s)
     CAMU_Activate(SELECT_NONE);
     STEP("restart: cameras stopped", 0, 0);
     workersForCams(true);
+    camGatePause(isDual(s) && s->mode != MODE_HFR);
 
     CAMU_SetSize(sel, z->size, CONTEXT_A);
     CAMU_SetOutputFormat(sel, OUTPUT_RGB_565, CONTEXT_A);
@@ -409,6 +437,8 @@ static void startStream(const Settings *s)
     // Last, in case the settings above move the timing again
     syncCams(s);
     syncTries = 0;
+    staggerTries = 0;
+    pumpApartReset();
     startPorts(ports);
 
     fresh[0] = fresh[1] = false;
@@ -526,6 +556,9 @@ static char msgOwned[sizeof alignMsg];
 #define MSG_HOLD_FAIL_MS 10000
 static char msgHeld[sizeof alignMsg];
 static u64 msgHeldAt;
+// Stagger live align status updates to only 4 times a second
+#define LIVE_MSG_MS 250
+static u64 liveMsgMs = 0;
 static void claimMsg(int owner) { msgOwner = owner; memcpy(msgOwned, alignMsg, sizeof alignMsg); msgHeld[0] = '\0'; }
 // get time since last msg
 static bool statusFree(bool busy)
@@ -556,6 +589,14 @@ static void doAutoAlign(Settings *s, const u16 *left, const u16 *right)
     layoutAutoAlign(s, left, right, alignMsg, sizeof alignMsg);
 }
 
+// Reseting can loose camera settings, but we have to wait as doing it right away stalls frames
+static void checkSoon(void)
+{
+    u64 t = osGetTime() + 100;
+    if (manCheckAt > t) manCheckAt = t;
+    if (manAt > t) manAt = t;
+}
+
 // Once exposure is locked, take over.
 static bool manualTick(Settings *s)
 {
@@ -563,12 +604,12 @@ static bool manualTick(Settings *s)
     u32 sel = activeSelect(s);
     const bool two = isDual(s);
     float m[2][3];
-    const bool light = manLocked && fastOn && s->autoExp;
+    const bool light = manLocked && fastOn && !handSet(s);
     manAt = osGetTime() + (light ? LIGHT_MS : pumpOn() ? MAN_CHECK_MS / 4 : MAN_CHECK_MS);
     if (manLocked) {
         if (camRegsBusy()) return false;
-        if (osGetTime() >= manCheckAt) {
-            manCheckAt = osGetTime() + MAN_CHECK_MS / 4;
+        if (osGetTime() >= manCheckAt || camRegsWrong()) {
+            manCheckAt = osGetTime() + (two && fastOn ? MAN_CHECK_MS : MAN_CHECK_MS / 4);
             int found = camRegsCheck();
             if (found == CAM_LOST && fastOn) {
                 // Camera resets also loose fast modes, lovely.
@@ -593,18 +634,21 @@ static bool manualTick(Settings *s)
         // Don't wait for all of them if it's far off
         if (lightLooks < (off > 1.6f || off < 0.6f ? 2 : LIGHT_LOOKS)) return false;
         lightSum = lightLooks = 0;
-        if (off > 1.15f || off < 0.87f) camRegsLight(fminf(fmaxf(powf(off, 1.5f), 0.45f), 2.2f), fastLines(s));
+        // Small steps to reduce jitter
+        if ((off > 1.15f || off < 0.87f) && camRegsLight(fminf(fmaxf(powf(off, 1.5f), LIGHT_DOWN), LIGHT_UP), fastLines(s))) manAt += LIGHT_MS;
         return false;
     }
     if (!camRegsMeter(sel, two ? (firstPort(s) ? SELECT_OUT2 : SELECT_OUT1) : sel)) return false;
-    // What it aimed for, it may not have got there in the dark
-    lightGoal = fmaxf(frameColour(s, m) ? m[0][1] : 0.0f, FAST_LIGHT_MIN);
+    // Light goals, bright lamps or pure dark can cause issues, so jump in steps
+    lightGoal = fminf(fmaxf(frameColour(s, m) ? m[0][1] : 0.0f, FAST_LIGHT_MIN), FAST_LIGHT_MAX * exp2f(s->exposure / 8.0f));
     CAMU_SetAutoExposure(sel, false);
     CAMU_SetAutoWhiteBalance(sel, false);
     manLocked = true;
     lightSum = lightLooks = 0;
     manCheckAt = osGetTime() + MAN_SOON_MS;
     matchLeft = two ? MATCH_TRIES : 0;
+    // Use what the cameras picked for adjustments
+    if (two && fast && handSet(s)) { matchLeft = 0; camRegsTrimMetered(); }
     if (fast) {
         liveAlignCancel();
         finishReceives();
@@ -775,18 +819,19 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     {
     case M_MODE: snprintf(out, n, "%s%s", MODE_NAMES[s->mode], s->mode == MODE_3D && !can3D ? " (2DS)" : ""); break;
     case M_CAM: snprintf(out, n, "%s", s->mode == MODE_FB ? "Inner + Outer 2" : isDual(s) ? "Outer 1 + Outer 2" : CAMS[s->cam].name); break;
-    case M_SIZE: snprintf(out, n, "%s", streamSize(s)->name); break;
+    case M_SIZE: snprintf(out, n, "%s", fastPick(s) ? fastPick(s)->size.name : SIZES[s->size].name); break;
     case M_WIDE: snprintf(out, n, "%s", s->mode == MODE_3D ? "400px (3D)" : s->wide ? "800px (wide)" : "400px");
 
     if (!canWide) snprintf(out, n, "400px (Unavailable on 2DS)");
     break;
 
+    case M_FASTLIGHT: snprintf(out, n, "%s", s->fastLight ? "On" : "Off (manual)"); break;
     case M_AE: snprintf(out, n, "%s", s->mode == MODE_HFR ? (s->autoExp ? "Lock after 1s" : "Off (manual)") : ON_OFF(s->autoExp)); break;
     case M_EXP:
     if (s->mode == MODE_HFR && s->autoExp) snprintf(out, n, "%+d (HFR)", HFR_EXPOSURE); else snprintf(out, n, "%+d", s->exposure);  break;
     case M_WB: snprintf(out, n, "%s", WBS[s->wb].name); break;
     case M_RATE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "30FPS (HFR)" : RATES[s->rate >= RATE_FAST && !fastPick(s) ? 0 : s->rate].name);
-    if (fastPick(s) && isDual(s)) out[1] = '6';   // 56FPS with two cameras
+    if (fastPick(s) && isDual(s)) out[1] = '5';   // 55FPS with two cameras
     break;
     case M_NOISE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : ON_OFF(s->noise)); break;
     case M_DIST: snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
@@ -898,6 +943,13 @@ static void refreshInfo(const Settings *s)
 
 
 //After the song, time for applause
+static void fitSpeed(Settings *s)
+{
+    // 58Fps doesn't have the same budgets as 30
+    if (fastPick(s) && handSet(s) && s->speed > SPEED_FAST) s->speed = SPEED_FAST;
+    if (fastPick(s) && handSet(s)) matchLeft = 0;
+}
+
 // True if streams need a restart
 static bool changeSetting(Settings *s, int item, int dir)
 {
@@ -912,10 +964,20 @@ static bool changeSetting(Settings *s, int item, int dir)
     renderSetStereo(false, s->wide);
     computeLayout(s);
     return true;
-    case M_SIZE:  s->size = wrap(s->size + dir, NUM_SIZES);
+    case M_SIZE:
+    // 58FPS modes get different settings
+    if (fastPick(s)) {
+        s->rate = RATE_FAST + wrap(s->rate - RATE_FAST + dir, NUM_RATES - RATE_FAST);
+        fastTries = 0;
+        return true;
+    }
+    s->size = wrap(s->size + dir, NUM_SIZES);
     computeLayout(s);
     return true;
-    case M_RATE:  s->rate = wrap(s->rate + dir, canFast(s) ? NUM_RATES : RATE_FAST);
+    case M_RATE:
+    // Resolution toggle only shows the two avalible ones in 58fps
+    s->rate = wrap((s->rate < RATE_FAST ? s->rate : canFast(s) ? RATE_FAST : 0) + dir, canFast(s) ? RATE_FAST + 1 : RATE_FAST);
+    if (s->rate == RATE_FAST) s->rate = fastRateFor(s->size);
     fastTries = 0;
     return true;
     case M_WIDE:
@@ -979,11 +1041,12 @@ static bool changeSetting(Settings *s, int item, int dir)
 
 
     case M_AE: s->autoExp = !s->autoExp; break;
+    case M_FASTLIGHT: s->fastLight = !s->fastLight; break;
     case M_EXP: s->exposure = clampi(s->exposure + dir, -5, 5); break;
     case M_WB: s->wb = wrap(s->wb + dir, NUM_WBS); break;
     case M_NOISE: s->noise = !s->noise; break;
     case M_NIGHT: s->night = !s->night; break;
-    case M_SPEED: s->speed = (u8)wrap(s->speed + dir, NUM_SPEEDS); break;
+    case M_SPEED: s->speed = (u8)wrap(s->speed + dir, fastPick(s) ? SPEED_FAST + 1 : NUM_SPEEDS); break;
     case M_ISO: s->iso = (u8)wrap(s->iso + dir, NUM_ISOS); break;
     }
     // These need the camera to meter again, which it can only do at 30fps
@@ -1043,7 +1106,6 @@ static struct {
     u32 core[WORKERS_MAX + 1];
 } mon;
 static int monBattery = -1;   // 1s refresh, MCU is goofy
-static bool monNew = false;   // N3DS, 4 cores
 
 // Once per drawn frame
 static void monitorFrame(bool on, u64 now, u64 idle, u64 work, double gpuMs)
@@ -1122,7 +1184,7 @@ int main(void)
                 .dist = 2, .fineX = 0, .calMode = 1,
                 .wide = canWide, .autoExp = true, .noise = true, .swapLR = true, .png = false,
                 .shutter = false, .alignOnShot = true, .stack = 0, .hfrAlign = true, .liveAlign = true,
-                .jpgQuality = JPG_Q_DEFAULT };
+                .jpgQuality = JPG_Q_DEFAULT, .fastLight = true };
     // Load configs from a file, took me long enough
     bool remembered = configLoad(&s, canWide);
     if (s.mode == MODE_3D && !can3D) s.mode = MODE_SINGLE;
@@ -1171,6 +1233,7 @@ int main(void)
 
     camRegsInit();
     computeLayout(&s);
+    fitSpeed(&s);
     restartStream(&s);
  
     bool alignPending = false;
@@ -1411,6 +1474,7 @@ int main(void)
             if (ua.kind == UI_CHANGE) restart |= changeSetting(&s, ua.item, ua.dir);
             if (kDown & KEY_Y) restart |= changeSetting(&s, M_CAM, +1);
             if (kDown & KEY_X) restart |= changeSetting(&s, M_WIDE, +1);
+            fitSpeed(&s);
             if ((kDown & KEY_A) || ua.kind == UI_ALIGN) {
                 if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
                 else snprintf(alignMsg, sizeof alignMsg, " Auto align requires Dual mode");
@@ -1432,7 +1496,7 @@ int main(void)
         }
 
         if (restart) restartStream(&s);
-        if (pumpOn() && !recActive() && !recPending) syncCheck(&s);
+        if (pumpOn() && !recActive() && !recPending) { syncCheck(&s); staggerCheck(&s); }
         if (s.mode == MODE_HFR && !restart && hfrPhaseStep(!recActive() && !recPending) && !recActive()) applyImageSettings(&s);
         hfrAeUpdate(&s);
         uiSetRecording(recActive() || recPending);
@@ -1505,7 +1569,7 @@ int main(void)
  
         // previously handled overflows
         static u32 pumpSeen = 0;
-        for (u32 n = pumpOverflows(); pumpSeen != n; pumpSeen++) { gifCamTrouble(); camOverflows++; if (manLocked) manAt = manCheckAt = 1; }
+        for (u32 n = pumpOverflows(); pumpSeen != n; pumpSeen++) { gifCamTrouble(); camOverflows++; if (manLocked) checkSoon(); }
         if (pumpOn() && pumpError() >= 0) { kind[which] = 0; port[which] = pumpError(); }
 
         // buffer errors force a restart/recalibration
@@ -1601,7 +1665,8 @@ int main(void)
             const u16 *R = liveOn ? ready[l ^ 1] : NULL;
             char live[sizeof alignMsg] = "";
             if (liveAlignUpdate(&s, L, R, liveOn, live, sizeof live)) computeLayout(&s);
-            if (liveOn && statusFree(recActive() || recPending || stacking || (recLive() && gifBusy())) && live[0]) {
+            if (liveOn && statusFree(recActive() || recPending || stacking || (recLive() && gifBusy())) && live[0] && osGetTime() - liveMsgMs >= LIVE_MSG_MS) {
+                liveMsgMs = osGetTime();
                 memcpy(alignMsg, live, sizeof alignMsg);
                 claimMsg(MSG_LIVE);
             }

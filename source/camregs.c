@@ -7,6 +7,7 @@
 #include "campump.h"
 
 #define R_SHUTTER 0x3012     // in lines
+#define R_FRAME 0x300A       // length in lines
 #define R_FINE 0x3014        // rest of a line
 #define R_GREEN1 0x3056      // R+B+G2
 #define V_GAMMA 0xAB37       // 3 follows light, 1 locks to one curve
@@ -21,6 +22,8 @@ static Handle regH;
 static struct {
     u16 meter[4], want[4];
     float trim[4];
+    u16 lines;               // metered shutter
+    u16 sent[5];             // current shutter
     u16 mode[NMODE], fine, fast;
     bool saved;              // still in a fast mode
 } cam[3];
@@ -39,6 +42,7 @@ static RegCall queue[12];
 static int queued, queueAt;
 static LightLock queueLock;
 static u32 slowest;              // longest call yet
+static bool failed;              // Failed write
 enum { CHECK_IDLE = -2, CHECK_ASKED = -1 };
 static volatile int check = CHECK_IDLE;   // or the result
 
@@ -97,7 +101,8 @@ bool camRegsMeter(u32 sel, u32 first)
     meterMul = 1.0f;
     bool ok = true;
     EACH(c, sel) {
-        if (first & 1u << c) { lead = c; ok &= rd(c, R_SHUTTER, &meterLines) && meterLines > 0; }
+        ok = ok && rd(c, R_SHUTTER, &cam[c].lines) && cam[c].lines > 0;
+        if (first & 1u << c) { lead = c; meterLines = cam[c].lines; }
         for (int i = 0; i < 4 && ok; i++) {
             ok = rd(c, (u16)(R_GREEN1 + 2 * i), &cam[c].meter[i]) && gainOf(cam[c].meter[i]) > 0;
             cam[c].trim[i] = 1.0f;
@@ -106,19 +111,25 @@ bool camRegsMeter(u32 sel, u32 first)
     return ok;
 }
 
-// Once everything is in use, set gamma 0 
+// Once everything is in use, set gamma 0, only send changes
 static void writeCams(u16 gamma)
 {
     LightLock_Lock(&queueLock);
     queued = queueAt = 0;
+    check = CHECK_IDLE;   
     EACH(c, used) {
         const u16 sel = (u16)(1u << c);
         if (gamma) queue[queued++] = (RegCall){ 0x2E00C0, sel, V_GAMMA, gamma };
-        queue[queued++] = (RegCall){ 0x2D00C0, sel, R_SHUTTER, wantLines };
-        for (int i = 0; i < 4; i++) queue[queued++] = (RegCall){ 0x2D00C0, sel, (u16)(R_GREEN1 + 2 * i), cam[c].want[i] };
+        for (int k = 0; k < 5; k++) {
+            const int i = (k + 4) % 5;
+            const u16 v = i == 4 ? wantLines : cam[c].want[i];
+            if (!gamma && v == cam[c].sent[i]) continue;
+            queue[queued++] = (RegCall){ 0x2D00C0, sel, i == 4 ? R_SHUTTER : (u16)(R_GREEN1 + 2 * i), v };
+            cam[c].sent[i] = v;
+        }
     }
     if (!pumpOn()) {
-        for (; queueAt < queued; queueAt++) { camGateWait(QUIET_US); sendCall(&queue[queueAt], NULL); }
+        for (; queueAt < queued; queueAt++) { camGateWait(QUIET_US); failed |= !sendCall(&queue[queueAt], NULL); }
         queued = queueAt = 0;
     }
     LightLock_Unlock(&queueLock);
@@ -145,6 +156,14 @@ void camRegsSet(u32 us, u32 iso, bool slowClock, u32 maxLines)
     wantLines = (u16)(lines < 1 ? 1 : lines);
     gainMul = iso ? iso * 0.32f / gainOf(cam[lead].meter[0]) : us ? meterMul : meterMul * meterLines / wantLines;
     writeAll(1);
+}
+
+void camRegsTrimMetered(void)
+{
+    EACH(c, used) for (int i = 0; i < 4; i++) {
+        float t = (float)gainOf(cam[c].meter[i]) * cam[c].lines / ((float)gainOf(cam[lead].meter[i]) * meterLines);
+        cam[c].trim[i] = t < 0.6f ? 0.6f : t > 1.6f ? 1.6f : t;
+    }
 }
 
 void camRegsTrim(u32 sel, const float *mul)
@@ -175,40 +194,77 @@ bool camRegsLight(float mul, u32 maxLines)
     return true;
 }
 
-// CHECK_ASKED if there was no time to finish
+// One register lookup per frame. Checking all is too much for 16,6ms
+static int lookAt, lookReg, lookFound;
+static void lookStart(void) { lookAt = lookReg = 0; lookFound = failed ? CAM_REWRITTEN : CAM_FINE; }
 static int look(bool wait)
 {
-    int found = CAM_FINE;
-    EACH(c, used) {
+    bool asked = false;
+    for (; lookAt < 3; lookAt++) {
+        const int c = lookAt;
+        if (!(used & 1u << c)) continue;
         const u16 sel = (u16)(1u << c);
         const RegCall q[4] = { { 0x2F0080, sel, R_SHUTTER, 0 }, { 0x2F0080, sel, R_GREEN1, 0 }, { 0x300080, sel, V_GAMMA, 0 }, { 0x300080, sel, MODE_VARS[7], 0 } };
         const u16 want[4] = { wantLines, cam[c].want[0], 1, cam[c].fast };
-        for (int i = 0; i < (cam[c].saved ? 4 : 3); i++) {
+        while (lookReg < (cam[c].saved ? 4 : 3)) {
             u16 now;
             if (wait) camGateWait(QUIET_US);
-            else if (!camGateQuiet(QUIET_US + slowest)) return CHECK_ASKED;
+            else if (asked || !camGateQuiet(QUIET_US + slowest)) return CHECK_ASKED;
+            asked = true;
+            const int i = lookReg++;
             if (!sendCall(&q[i], &now) || now == want[i]) continue;
             if (i == 3) return CAM_LOST;
-            found = CAM_REWRITTEN;
+            lookFound = CAM_REWRITTEN;
         }
+        lookReg = 0;
     }
-    return found;
+    failed = false;
+    return lookFound;
 }
+
+bool camRegsWrong(void) { return check > CAM_FINE; }
 
 int camRegsCheck(void)
 {
+    if (!pumpOn()) lookStart();
     int found = pumpOn() ? check : look(true);
     if (found == CHECK_ASKED || camRegsBusy()) return CAM_FINE;
     if (found == CAM_REWRITTEN) writeCams(1);
+    lookStart();
     check = pumpOn() ? CHECK_ASKED : CHECK_IDLE;
     return found < 0 ? CAM_FINE : found;
 }
 
-void camRegsService(void)
+// One longer frame offsets the next
+static volatile int nudge = 0;   
+static u16 nudgeFrame, longer;
+static int nudgePort;
+bool camRegsNudge(int lines) { if (!regH || nudge) return false; nudge = lines; return true; }
+bool camRegsNudging(void) { return nudge != 0; }
+
+void camRegsService(int port)
 {
+    if (nudge && port >= 0) {
+        // Set at least one frame after the next 
+        if ((nudge < 0 && port != nudgePort) || !camGateQuiet(QUIET_US + slowest)) return;
+        nudgePort = port;
+        RegCall q = { 0x2F0080, SELECT_OUT2, R_FRAME, 0 };
+        u16 now;
+        if (!sendCall(&q, &now)) { if (nudge > 0) nudge = 0; return; }
+        q.header = 0x2D00C0;
+        if (nudge > 0) {
+            nudgeFrame = now;
+            q.data = longer = (u16)(now + nudge);
+            nudge = sendCall(&q, NULL) ? -1 : 0;
+        } else {
+            q.data = nudgeFrame;
+            if (now != longer || sendCall(&q, NULL)) nudge = 0;
+        }
+        return;
+    }
     if (!queued && check != CHECK_ASKED) return;
     LightLock_Lock(&queueLock);
-    while (queueAt < queued && camGateQuiet(QUIET_US + slowest)) sendCall(&queue[queueAt++], NULL);
+    while (queueAt < queued && camGateQuiet(QUIET_US + slowest)) failed |= !sendCall(&queue[queueAt++], NULL);
     if (queueAt >= queued) {
         __atomic_store_n(&queued, 0, __ATOMIC_RELEASE);
         queueAt = 0;
@@ -267,6 +323,7 @@ bool camRegsMode(u32 sel, const FastOpt *f, int frame)
 void camRegsModeBack(void)
 {
     queued = queueAt = 0;   
+    nudge = 0;
     check = CHECK_IDLE;
     EACH(c, 7) {
         if (!cam[c].saved) continue;

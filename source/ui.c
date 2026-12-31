@@ -48,10 +48,10 @@
 // Settings tab, because some things are just clutter
 enum { SUB_SAVING = NUM_TABS, SUB_GIF, SUB_DISPLAY, SUB_DUAL, NUM_PAGES };
 static const char *const TAB_NAMES[NUM_PAGES] = { "Camera", "Photo", "Post", "Info", "Saving", "GIF", "Display", "Dual/3D" };
-#define TAB_MAX (MAX_ROWS + 2)   // some are never shown together
+#define TAB_MAX (MAX_ROWS + 3)   // some are never shown together
 static const int TAB_ITEMS[NUM_PAGES][TAB_MAX] = {
     { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, M_DIST, M_FINEX, -1 },
-    { M_AE, M_EXP, M_SPEED, M_ISO, M_WB, M_NOISE, M_NIGHT, M_STACK, M_CLEARRAM },
+    { M_AE, M_FASTLIGHT, M_EXP, M_SPEED, M_ISO, M_WB, M_NOISE, M_NIGHT, M_STACK, M_CLEARRAM },
     { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
     { -1, -1, -1, -1, -1, -1, -1 },
     { M_SAVERAM, M_FMT, M_JPGQ, M_RAW, M_SHUTTER, M_REMEMBER, -1 },
@@ -115,7 +115,7 @@ static int barCells(int nv) { return inSub(tab) ? nv + 1 : nv; }
 
 // Replace exposure bias and night mode with shutter/iso
 static bool camModes(const Settings *s) { return (s->mode == MODE_SINGLE || s->mode == MODE_DUAL || s->mode == MODE_3D) && camRegsReady(); }
-static bool canManual(const Settings *s) { return !s->autoExp && camModes(s); }
+static bool canManual(const Settings *s) { return (!s->autoExp || (s->rate >= RATE_FAST && !s->fastLight)) && camModes(s); }
 
 // Leave out rows which don't work on other models
 // Only show DUAL settings if we are actually in DUAL, insane concept
@@ -125,7 +125,8 @@ static bool rowShown(const Settings *s, int item)
     if (item == M_WIDE) return renderCanWide();
     if (item == M_JPGQ) return !s->png;
     if (item == M_SPEED || item == M_ISO) return canManual(s);
-    if (item == M_SIZE || item == M_STACK) return s->rate < RATE_FAST || !camModes(s);   // 58fps has its own size
+    if (item == M_FASTLIGHT) return s->autoExp && s->rate >= RATE_FAST && camModes(s);
+    if (item == M_STACK) return s->rate < RATE_FAST || !camModes(s);
     if (item == M_EXP || item == M_NIGHT) return !canManual(s);
     if (item == M_DIST || item == M_FINEX) return isStereo(s) || s->mode == MODE_HFR;
     return true;

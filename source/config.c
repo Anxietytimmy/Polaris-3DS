@@ -50,6 +50,7 @@ static const Field FIELDS[] = {
     F("recpack",     T_BOOL, recPack, 0, 1),
     F("monitor",     T_BOOL, monitor, 0, 1),
     F("night",       T_BOOL, night, 0, 1),
+    F("autobright",  T_BOOL, fastLight, 0, 1),
     F("shutterspeed", T_U8,  speed, 0, NUM_SPEEDS - 1),
     F("iso",         T_U8,   iso, 0, NUM_ISOS - 1),
 };

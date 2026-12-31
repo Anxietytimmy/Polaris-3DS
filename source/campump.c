@@ -21,11 +21,37 @@ static struct {
     u32 overflows, late;          // late buffer
     int tries[2];                 // resets in quick succession
     u64 resetAt[2];
-    int apartUs, apartN;          // gap of last pair
+    int apartUs, crowded;         // last window, -1 if there is none
+    int gapMin, gaps, waits;      // running frame
+    u64 arrived[2];
     volatile bool stop;
     volatile int error;
 } pump = { .error = -1 };
 
+// Gaps between shown frames, helps with BW issues
+#define PAIRS 16
+#define WAITED_US 100
+#define WAITS_ENOUGH 4      // no need to see the rest
+static void pairCount(bool waited)
+{
+    pump.waits += waited;
+    if (++pump.gaps < PAIRS && pump.waits < WAITS_ENOUGH) return;
+    pump.apartUs = pump.gapMin;
+    __atomic_store_n(&pump.crowded, pump.waits, __ATOMIC_RELEASE);
+    pump.gaps = pump.waits = pump.gapMin = 0;
+}
+
+static void pairSeen(int p, u64 now, u32 idleUs)
+{
+    const u64 other = pump.arrived[p ^ 1];
+    pump.arrived[p] = now;
+    u32 per = camGatePeriod(p), per2 = camGatePeriod(p ^ 1);
+    if (per2 && per2 < per) per = per2;
+    if (pump.su.ports != 3 || !other || !per || now - other > per / 2) return;   
+    int us = (int)((now - other) / CPU_TICKS_PER_USEC);
+    if (!pump.gapMin || us < pump.gapMin) pump.gapMin = us;
+    pairCount(idleUs < WAITED_US);
+}
 
 // Buffer next frame
 static void dropOldest(int p)
@@ -54,11 +80,12 @@ static u16 *freeBuf(int p, const u16 *done)
     }
 }
 
-static bool frameDone(int p)
+static bool frameDone(int p, u32 idleUs)
 {
     const PumpSetup *su = &pump.su;
     camGateArm(p, true);
     u64 now = svcGetSystemTick();
+    pairSeen(p, now, idleUs);
     svcCloseHandle(su->recv[p]);
     su->recv[p] = 0;
     u16 *done = NULL;
@@ -90,17 +117,19 @@ static bool portReset(int p)
     const PumpSetup *su = &pump.su;
     u32 port = p == 0 ? PORT_CAM1 : PORT_CAM2;
     u64 since = svcGetSystemTick() - pump.tick[p];
-    if (since < 4 * (u64)CPU_TICKS_PER_MSEC) pump.late++;
+    if (since < 4 * (u64)CPU_TICKS_PER_MSEC) { pump.late++; if (su->ports == 3) pairCount(true); }
     // If two cameras reset sufficiently close together, then restart
     u64 now = svcGetSystemTick();
     if (now - pump.resetAt[p] > PUMP_RETRY_MS * (u64)CPU_TICKS_PER_MSEC) pump.tries[p] = 0;
     pump.resetAt[p] = now;
     if (CAM_RESET_BOTH || ++pump.tries[p] > PUMP_RETRIES) return false;
+    camGateHold(true);
     if (su->recv[p]) { svcCloseHandle(su->recv[p]); su->recv[p] = 0; }
     CAMU_ClearBuffer(port);
     svcClearEvent(su->err[p]);
-    if (R_FAILED(CAMU_SetReceiving(&su->recv[p], su->armed[p], port, su->bytes, su->unit))) return false;
-    if (R_FAILED(CAMU_StartCapture(port))) return false;
+    bool ok = R_SUCCEEDED(CAMU_SetReceiving(&su->recv[p], su->armed[p], port, su->bytes, su->unit)) && R_SUCCEEDED(CAMU_StartCapture(port));
+    camGateHold(false);
+    if (!ok) return false;
     pump.overflows++; 
     return true;
 }
@@ -116,16 +145,18 @@ static void pumpMain(void *arg)
         for (int p = 0; p < 2; p++) if (su->ports & 1u << p) { h[n] = su->recv[p]; id[n++] = 1 + p; }
         for (int p = 0; p < 2; p++) if (su->ports & 1u << p) { h[n] = su->err[p]; id[n++] = 3 + p; }
         s32 which = -1;
+        u64 t0 = svcGetSystemTick();
         Result r = svcWaitSynchronizationN(&which, h, n, false, -1);
         if (pump.stop) return;
+        u32 idle = (u32)((svcGetSystemTick() - t0) / CPU_TICKS_PER_USEC);
         if (which >= 0 && which < n) which = id[which];
         if (R_FAILED(r) || which < 0) bad = su->ports & 1 ? 0 : 1;
         else if (which >= 3) { if (!portReset(which - 3)) bad = which - 3; }
-        else if (which >= 1 && !frameDone(which - 1)) bad = which - 1;
+        else if (which >= 1 && !frameDone(which - 1, idle)) bad = which - 1;
         if (bad >= 0) __atomic_store_n(&pump.error, bad, __ATOMIC_RELEASE);
         if (which) svcSignalEvent(pump.evt);
         // Cameras have their buffers, the best time for anything else they should do
-        if (bad < 0) camRegsService();
+        if (bad < 0) camRegsService(which == 1 || which == 2 ? which - 1 : -1);
     }
 }
 
@@ -155,7 +186,7 @@ bool pumpStart(const PumpSetup *su)
     pump.stop = false;
     pump.error = -1;
     pump.held = 0;
-    pump.apartN = 0;
+    pump.arrived[0] = pump.arrived[1] = 0;
     int nb = PUMP_BUFS;
     if (su->half && (!(su->ports & 1) || su->bufs[0][PUMP_BUFS]) && (!(su->ports & 2) || su->bufs[1][PUMP_BUFS])) nb = PUMP_BUFS_FAST;
     pump.slots = su->half ? 2 * nb : nb;
@@ -191,17 +222,21 @@ void pumpStop(void)
 // (in reality its because flushing is long)
 
 #define CACHE_PIECE (64u * 1024)
+// Cleared data per us
+#define CACHE_US_BYTES 200    
 static void cacheOp(const void *p, u32 bytes, Result (*op)(const void *, u32))
 {
     const u8 *at = p;
     static int isNew = -1;
     if (isNew < 0) { bool n = false; APT_CheckNew3DS(&n); isNew = n; }
-    // Whole if there are no cameras to look out for
-    const bool careful = isNew && pump.thread;
-    const u32 piece = careful ? CACHE_PIECE : bytes;
+    // Whole if there are no cameras to look out for.
+    // On O3DS we just wait.
+    const bool careful = camGateOn && pump.thread;
+    const u32 piece = careful && isNew ? CACHE_PIECE : bytes;
     while (bytes) {
         u32 n = bytes < piece ? bytes : piece;
-        if (careful) camGateWait(500);
+        // On O3DS all of it has to be done before the next frame, the cameras are served by the same core
+        if (careful) camGateWait(500 + (isNew ? 0 : n / CACHE_US_BYTES));
         op(at, n);
         at += n; bytes -= n;
     }
@@ -241,14 +276,6 @@ bool pumpTake(void)
         const u64 a = pump.q[0][0].tick, b = pump.q[1][0].tick, gap = a > b ? a - b : b - a;
         u64 per = pump.period[0] && pump.period[0] < pump.period[1] ? pump.period[0] : pump.period[1];
         ok = !per || gap * 10 <= per * 6 || pump.held >= 2;
-        if (per) {
-            // Either one can be first
-            u64 g = gap % per;
-            if (g > per / 2) g = per - g;
-            int us = (int)(g * 1000 / (u64)CPU_TICKS_PER_MSEC), d = us - pump.apartUs;
-            pump.apartN = d > -1000 && d < 1000 ? pump.apartN + 1 : 0;
-            pump.apartUs = us;
-        }
         if (ok) {
             for (int p = 0; p < 2; p++) take(p);
             pump.took = a;
@@ -265,8 +292,9 @@ bool pumpTake(void)
 }
 
 u64 pumpTick(void) { return pump.took; }
-int pumpApart(void) { return pump.thread && pump.apartN >= 8 ? pump.apartUs : -1; }
-void pumpApartReset(void) { pump.apartN = 0; }
+int pumpApart(void) { return pumpCrowded() < 0 ? -1 : pump.apartUs; }
+int pumpCrowded(void) { return pump.thread ? __atomic_load_n(&pump.crowded, __ATOMIC_ACQUIRE) : -1; }
+void pumpApartReset(void) { pump.gaps = pump.waits = pump.gapMin = 0; pump.crowded = -1; }
 
 void pumpRelease(void)
 {

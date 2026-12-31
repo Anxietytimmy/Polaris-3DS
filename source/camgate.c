@@ -2,10 +2,12 @@
 #include "camgate.h"
 
 volatile bool camGateOn = false;
-static bool isNew = false;
+static bool isNew = false, pausing = false;
 static u64 lastTick[2];
 static volatile int arming = 0;      // Currently building buffers
 static volatile u32 due[2];          // time limit
+static u32 usual[2];                 // time between frames. Resets don't count
+static int odd[2];
 #define GATE_BEFORE_US 300
 #define GATE_AFTER (3 * CPU_TICKS_PER_MSEC)
 #define GATE_STEP_NS 50000
@@ -13,11 +15,16 @@ static volatile u32 due[2];          // time limit
 
 void camGateInit(void) { APT_CheckNew3DS(&isNew); }
 
+void camGatePause(bool on) { pausing = on; }
+
 void camGateReset(void)
 {
     camGateOn = false;
-    for (int p = 0; p < 2; p++) { lastTick[p] = 0; due[p] = 0; }
+    for (int p = 0; p < 2; p++) { lastTick[p] = 0; due[p] = 0; usual[p] = 0; odd[p] = 0; }
 }
+
+void camGateHold(bool on) { __atomic_add_fetch(&arming, on ? 1 : -1, __ATOMIC_ACQ_REL); }
+u32 camGatePeriod(int p) { return usual[p]; }
 
 void camGateArm(int p, bool start)
 {
@@ -27,8 +34,10 @@ void camGateArm(int p, bool start)
     // Skip gaps from restarts
     bool good = lastTick[p] && per < (u64)(250 * CPU_TICKS_PER_MSEC);
     lastTick[p] = now;
-    due[p] = good ? (u32)(now + per) | 1u : 0;
-    if (isNew) camGateOn = true;   // workers only stop on N3DS
+    if (!good) usual[p] = 0;
+    else if (!usual[p] || (per * 4 < (u64)usual[p] * 5 && per * 4 > (u64)usual[p] * 3) || ++odd[p] > 3) { usual[p] = (u32)per; odd[p] = 0; }
+    due[p] = usual[p] ? (u32)(now + usual[p]) | 1u : 0;
+    if (isNew || pausing) camGateOn = true;
 }
 
 static bool shut(u32 before)
@@ -48,9 +57,17 @@ void camGateWait(u32 beforeUs)
     for (int k = 0; k < GATE_STEPS && shut(before); k++) svcSleepThread(GATE_STEP_NS);
 }
 
-bool camGateQuiet(u32 us) { return !shut((u32)(us * CPU_TICKS_PER_USEC)); }
+bool camGateQuiet(u32 us)
+{
+    // Frames that should have been here are kinda unpredictable 
+    u64 now = svcGetSystemTick();
+    for (int p = 0; p < 2; p++)
+        if (due[p] && (s32)((u32)now - due[p]) > 0 && now - lastTick[p] < (u64)(250 * CPU_TICKS_PER_MSEC)) return false;
+    return !shut((u32)(us * CPU_TICKS_PER_USEC));
+}
 
 void camGateSlow(void)
 {
-    if (threadGetCurrent()) camGateWait(GATE_BEFORE_US);   // NULL = main
+    // If we are running slow, continue on C0
+    if (threadGetCurrent() && (isNew || svcGetProcessorID() == 1)) camGateWait(GATE_BEFORE_US);
 }

@@ -9,6 +9,7 @@
 #include "render.h"
 #include "livealign.h"
 #include "campump.h"
+#include "camgate.h"
 
 #define LUMA_MAX (256 * 192)
 #define GPU_TMP_BYTES (640 * 480 * 2)
@@ -152,6 +153,7 @@ static bool gpuBuffers(void)
 static void rgbToLuma(const u16 *src, int ow, int oh, bool flip, bool bgr, u8 *dst)
 {
     for (int y = 0; y < oh; y++) {
+        if (!(y & 7)) camGate();
         const u16 *row = src + (size_t)(flip ? oh - 1 - y : y) * ow;
         u8 *out = dst + (size_t)y * ow;
         for (int x = 0; x < ow; x++) {

@@ -27,15 +27,21 @@ bool camRegsMeter(u32 sel, u32 first);
 // us0 or iso0 keeps automatic, slowClock for fixed rates below 30, maxLines0 unlocks limit
 void camRegsSet(u32 us, u32 iso, bool slowClock, u32 maxLines);
 // Colours of one camera on top of that, r g b
+// Match cameras by exposure
+void camRegsTrimMetered(void);
 void camRegsTrim(u32 sel, const float *mul);
 // More or less light overall, false if there's nothing left to change
 bool camRegsLight(float mul, u32 maxLines);
 // Rewrite registers if something changed
 enum { CAM_FINE, CAM_REWRITTEN, CAM_LOST };
 int  camRegsCheck(void);
+bool camRegsWrong(void);    
 // cached writes
 bool camRegsBusy(void);
-void camRegsService(void);
+void camRegsService(int port);
+// Offset outer2 data by given lines of 64us
+bool camRegsNudge(int lines);
+bool camRegsNudging(void);
 void camRegsRelease(void);  // back to what was metered
 
 // Stop captures on fast mode
