@@ -22,6 +22,8 @@
 - Save images as JPG, PNG or RAW (.DNG).
 - Save GIFs from frames dumped into memory.
 - (EXPERIMENTAL) Save 60FPS Gifs.
+- Unlock various manual configuration options such as shutter and gain
+- Record content at 58FPS.
 - Apply various effects to images, simple ones like color filters to denoising and dithering effects
 - Cache images into memory, or save a sequence of images into it.
 - Choice between Extended memory (80MB/178MB) or normal memory allocation (64/124) in downloads.
@@ -98,13 +100,13 @@
 - This results in less noise or more light in a scene.
 
 ## 58FPS
-- 58FPS is avalible Single,Dual and 3D modes. In Dual/3D its closer to 56FPS
-- This mode requires a shutter speed at or below 1/60, being darker and noiser by nececity
+- 58FPS is avalible Single,Dual and 3D modes. In Dual/3D its closer to 55FPS
+- This mode forces a shutter speed at or below 1/60, being darker and noiser by nececity
 - 58FPS is done by only reading half of the avalible rows, with two variants to choose from
 - Whole view keeps the aspect ratio, however it drops resolution to 320x232, post processed back to 640x464, GIFs are saved at the orinal resolution
 - Middle is instead 640x240, cutting the vertical FOV in half
 - When switching into this mode, the camera will meter at 33ms before switching over to 58fps.
-- Brightness will be adjusted with the scene unelss we are recording
+- Brightness adjustments are controlled via the same method as normal pictures
 - Low light staking is disabled
 
 ### IR LED
@@ -127,7 +129,7 @@
 
 ### Shutter speed/ISO
 - Shown when disabling auto exposure
-- Functional in all modes, shutter goes from 0.5ms->1000ms.
+- Functional in all modes except for Front+back/HFR , shutter goes from 0.5ms->1000ms.
 - ISO goes from 100->1600
 - Hold uses auto exposure for that given target
 - Independent of settings, the camera will still meter for white balance
@@ -143,6 +145,7 @@
 ### Night mode
 - Uses Nintendo's official night mode, which raises gain to 4x on O3DS or 6x on N3DS
 - Adds pretty heaviy noise
+- Not used when manual exposure/gain control is enabled
 
 ### Clear RAM
 - Shows how much memory is in use by photos in memory or frames
