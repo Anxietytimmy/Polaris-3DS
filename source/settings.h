@@ -255,7 +255,7 @@ static inline void halve8(const u8 *src, int sw, int sh, u8 *dst)
 }
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || s->mode == MODE_ALIGN || s->mode == MODE_3D;}
-// Modes that can record videos, the others stay with GIFs
+// Modes which can record videos
 static inline bool videoMode(const Settings *s) { return s->video && (s->mode == MODE_SINGLE || s->mode == MODE_DUAL || s->mode == MODE_3D); }
 // File names with _3D hold a stereo pair
 static inline bool isStereoName(const char *n) { return strstr(n, "_3D") || strstr(n, "_3d"); }

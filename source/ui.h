@@ -27,7 +27,6 @@ typedef enum {
     UI_PROMPT,
     // Handle submenu
     UI_MENU_BACK,
-    // B in the alignment test
     UI_TEST_END,
 } UiKind;
 
