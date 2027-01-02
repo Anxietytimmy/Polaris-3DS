@@ -11,6 +11,7 @@
 #define R_FINE 0x3014        // rest of a line
 #define R_GREEN1 0x3056      // R+B+G2
 #define V_GAMMA 0xAB37       // 3 follows light, 1 locks to one curve
+#define V_SEQ 0xA102         // Automatic camera adjustments, can cause issues when manual control is used
 #define V_CMD 0xA103         // 6 and 5 load a new sensor mode, 0 once done
 
 // Picture size, Window on sensor, Rows to skip, frame/line length, crop
@@ -26,6 +27,7 @@ static struct {
     u16 sent[5];             // current shutter
     u16 mode[NMODE], fine, fast;
     bool saved;              // still in a fast mode
+    bool quiet;              // V_SEQ, controlled manually
 } cam[3];
 static u32 used;             // cameras in use
 static int lead;             // whose light counts
@@ -38,11 +40,13 @@ static float meterMul, gainMul;
 #define QUIET_US 1500
 #define SLOWEST_US 6000
 typedef struct { u32 header; u16 sel, addr, data; } RegCall;
-static RegCall queue[12];
+static RegCall queue[24];
 static int queued, queueAt;
 static LightLock queueLock;
 static u32 slowest;              // longest call yet
 static bool failed;              // Failed write
+static bool still;               // black level is off as well
+static u32 resets;
 enum { CHECK_IDLE = -2, CHECK_ASKED = -1 };
 static volatile int check = CHECK_IDLE;   // or the result
 
@@ -111,6 +115,14 @@ bool camRegsMeter(u32 sel, u32 first)
     return ok;
 }
 
+// Send register configuration now, used to remove random snaps to automatic values
+static void sendNow(void)
+{
+    if (pumpOn()) return;
+    for (; queueAt < queued; queueAt++) { camGateWait(QUIET_US); failed |= !sendCall(&queue[queueAt], NULL); }
+    queued = queueAt = 0;
+}
+
 // Once everything is in use, set gamma 0, only send changes
 static void writeCams(u16 gamma)
 {
@@ -119,6 +131,12 @@ static void writeCams(u16 gamma)
     check = CHECK_IDLE;   
     EACH(c, used) {
         const u16 sel = (u16)(1u << c);
+        // Random flickers can cause frames to drop at higher rates
+        if (gamma) {
+            queue[queued++] = (RegCall){ 0x2E00C0, sel, V_SEQ, gamma == 1 ? 8 : 10 };
+            cam[c].quiet = true;
+            still = false;
+        }
         if (gamma) queue[queued++] = (RegCall){ 0x2E00C0, sel, V_GAMMA, gamma };
         for (int k = 0; k < 5; k++) {
             const int i = (k + 4) % 5;
@@ -128,14 +146,23 @@ static void writeCams(u16 gamma)
             cam[c].sent[i] = v;
         }
     }
-    if (!pumpOn()) {
-        for (; queueAt < queued; queueAt++) { camGateWait(QUIET_US); failed |= !sendCall(&queue[queueAt], NULL); }
-        queued = queueAt = 0;
-    }
+    sendNow();
+    LightLock_Unlock(&queueLock);
+}
+
+// Hold black level configs throughout using high frame rate modes, same for gamma but only once
+static void holdStill(void)
+{
+    still = true;
+    LightLock_Lock(&queueLock);
+    queued = queueAt = 0;
+    EACH(c, used) if (cam[c].saved) queue[queued++] = (RegCall){ 0x2E00C0, (u16)(1u << c), V_SEQ, 0 };
+    sendNow();
     LightLock_Unlock(&queueLock);
 }
 
 bool camRegsBusy(void) { return __atomic_load_n(&queued, __ATOMIC_ACQUIRE) != 0; }
+
 
 static void writeAll(u16 gamma)
 {
@@ -149,7 +176,8 @@ static void writeAll(u16 gamma)
 void camRegsSet(u32 us, u32 iso, bool slowClock, u32 maxLines)
 {
     // 842 clocks a line at 13.08MHz, 843 at 8.9MHz
-    u32 lines = us ? (us * 100 + 3217) / (slowClock ? 9475 : 6435) : meterLines;
+    const u32 line = slowClock ? 9475 : 6435;
+    u32 lines = us ? (us * 100 + line / 2) / line : meterLines;
     // frame over 30 drops to 29.8
     if (!slowClock && lines > 510 && lines < 525) lines = 510;
     if (maxLines && lines > maxLines) lines = maxLines;
@@ -213,7 +241,8 @@ static int look(bool wait)
             asked = true;
             const int i = lookReg++;
             if (!sendCall(&q[i], &now) || now == want[i]) continue;
-            if (i == 3) return CAM_LOST;
+            if (i == 3) { resets++; return CAM_LOST; }
+            if (lookFound == CAM_FINE) resets++;
             lookFound = CAM_REWRITTEN;
         }
         lookReg = 0;
@@ -222,6 +251,7 @@ static int look(bool wait)
     return lookFound;
 }
 
+u32 camRegsResets(void) { return resets; }
 bool camRegsWrong(void) { return check > CAM_FINE; }
 
 int camRegsCheck(void)
@@ -230,6 +260,7 @@ int camRegsCheck(void)
     int found = pumpOn() ? check : look(true);
     if (found == CHECK_ASKED || camRegsBusy()) return CAM_FINE;
     if (found == CAM_REWRITTEN) writeCams(1);
+    else if (found == CAM_FINE && !still) holdStill();
     lookStart();
     check = pumpOn() ? CHECK_ASKED : CHECK_IDLE;
     return found < 0 ? CAM_FINE : found;
@@ -326,8 +357,9 @@ void camRegsModeBack(void)
     nudge = 0;
     check = CHECK_IDLE;
     EACH(c, 7) {
-        if (!cam[c].saved) continue;
         u16 now[2];
+        if (cam[c].quiet && rdVar(c, V_SEQ, &now[0]) && wrVar(c, V_SEQ, now[0] | 10) && wrVar(c, V_GAMMA, 3)) cam[c].quiet = false;
+        if (!cam[c].saved) continue;
         bool there = rdVar(c, MODE_VARS[7], &now[0]) && rdVar(c, MODE_VARS[1], &now[1]) && now[0] == cam[c].mode[7] && now[1] == cam[c].mode[1];
         if (there || (writeMode(c, cam[c].mode) && wr(c, R_FINE, cam[c].fine))) cam[c].saved = false;
     }

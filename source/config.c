@@ -51,8 +51,9 @@ static const Field FIELDS[] = {
     F("monitor",     T_BOOL, monitor, 0, 1),
     F("night",       T_BOOL, night, 0, 1),
     F("autobright",  T_BOOL, fastLight, 0, 1),
-    F("shutterspeed", T_U8,  speed, 0, NUM_SPEEDS - 1),
+    F("speed",       T_U8,   speed, 0, NUM_SPEEDS - 1),
     F("iso",         T_U8,   iso, 0, NUM_ISOS - 1),
+    F("video",       T_BOOL, video, 0, 1),
 };
 #undef F
 #define NUM_FIELDS (int)(sizeof FIELDS / sizeof FIELDS[0])
@@ -118,6 +119,8 @@ bool configLoad(Settings *s, bool canWide)
         int n;
         if (!parseInt(v, &n)) continue;
         if (!strcmp(k, "remember")) { remember = n != 0; continue; }
+        // Before 1/4000 and 1/8000
+        if (!strcmp(k, "shutterspeed")) { k = "speed"; if (n > 0) n += 2; }
         for (int i = 0; i < NUM_FIELDS; i++)
             if (!strcmp(k, FIELDS[i].key)) {
                 if (n >= FIELDS[i].min && n <= FIELDS[i].max) setField(&t, &FIELDS[i], n);
@@ -128,6 +131,8 @@ bool configLoad(Settings *s, bool canWide)
     if (!remember) return false;
     // Handle  2DS
     t.fineX &= ~1;
+    // Changed to a test mode instead
+    if (t.mode == MODE_ALIGN) t.mode = MODE_DUAL;   
     if (!canWide) t.wide = false;
     t.remember = true;
     *s = t;

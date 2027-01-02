@@ -12,7 +12,7 @@ static struct {
     LightLock lock;
     u16 *slot[PUMP_SLOTS][2];     // All areas that can wait for a frame
     int slots, room;              // and how many can wait
-    struct { u16 *f; u64 tick; } q[2][PUMP_QUEUE + 1];   // finished, oldest first
+    struct { u16 *f; u64 tick; } q[2][PUMP_QUEUE_EXTRA + 1];   // finished, oldest first
     int n[2];
     u32 gen, takenAt[PUMP_SLOTS][2];   // Hold in case GPU is still reading
     u64 tick[2], period[2], took;
@@ -27,6 +27,47 @@ static struct {
     volatile bool stop;
     volatile int error;
 } pump = { .error = -1 };
+
+// Video buffers
+static struct {
+    u16 *mem[2];
+    u32 bytes;
+    int n, next[2];
+    bool on;
+    volatile int held[2][PUMP_EXTRA];
+    u32 takenAt[2][PUMP_EXTRA], offAt;
+    int off;
+} extra;
+
+static int extraPort(const u16 *f)
+{
+    for (int p = 0; p < 2; p++)
+        if (extra.mem[p] && f >= extra.mem[p] && (const u8 *)f < (const u8 *)extra.mem[p] + (size_t)extra.n * extra.bytes) return p;
+    return -1;
+}
+static int extraAt(int p, const u16 *f) { return (int)((size_t)((const u8 *)f - (const u8 *)extra.mem[p]) / extra.bytes); }
+static bool extraUsed(int p) { return extra.on && extra.mem[p] && pump.su.bytes <= extra.bytes; }
+bool pumpExtraHas(const u16 *f) { return f && extraPort(f) >= 0; }
+void pumpHold(const u16 *f) { const int p = extraPort(f); if (p >= 0) __atomic_add_fetch(&extra.held[p][extraAt(p, f)], 1, __ATOMIC_ACQ_REL); }
+void pumpDrop(const u16 *f) { const int p = extraPort(f); if (p >= 0) __atomic_sub_fetch(&extra.held[p][extraAt(p, f)], 1, __ATOMIC_ACQ_REL); }
+
+// Free following video buffer, oldest ones first
+static u16 *freeExtra(int p)
+{
+    for (int k = 0; k < extra.n; k++) {
+        int i = extra.next[p] + k;
+        if (i >= extra.n) i -= extra.n;
+        u16 *f = (u16 *)((u8 *)extra.mem[p] + (size_t)i * extra.bytes);
+        if (__atomic_load_n(&extra.held[p][i], __ATOMIC_ACQUIRE) || f == pump.su.armed[p] || f == pump.su.ready[p] || pump.gen - extra.takenAt[p][i] < 2) continue;
+        bool used = false;
+        for (int q = 0; q < pump.n[p]; q++) used |= f == pump.q[p][q].f;
+        if (used) continue;
+        extra.next[p] = i + 1 < extra.n ? i + 1 : 0;
+        return f;
+    }
+    // NULL if the buffer is too far behind recording
+    return NULL;
+}
 
 // Gaps between shown frames, helps with BW issues
 #define PAIRS 16
@@ -92,12 +133,15 @@ static bool frameDone(int p, u32 idleUs)
     LightLock_Lock(&pump.lock);
     if (su->skip[p] > 0) su->skip[p]--;   
     else {
-        if (pump.n[p] >= pump.room) { dropOldest(p); pump.drops++; }
+        const bool many = extraUsed(p);
+        if (pump.n[p] >= (many ? PUMP_QUEUE_EXTRA : pump.room)) { dropOldest(p); pump.drops++; }
         pump.period[p] = pump.tick[p] ? now - pump.tick[p] : 0;
         pump.tick[p] = now;
-        done = su->armed[p];
+        u16 *next = many ? freeExtra(p) : freeBuf(p, su->armed[p]);
+        if (next) done = su->armed[p];
+        else { next = su->armed[p]; pump.drops++; }   
         // Give main frames after the next buffer is handed over, if not we have to wait for flushing to finish
-        su->armed[p] = freeBuf(p, done);
+        su->armed[p] = next;
     }
     LightLock_Unlock(&pump.lock);
     bool ok = R_SUCCEEDED(CAMU_SetReceiving(&su->recv[p], su->armed[p], p == 0 ? PORT_CAM1 : PORT_CAM2, su->bytes, su->unit));
@@ -247,8 +291,58 @@ void camInvalidate(const void *p, u32 bytes) { cacheOp(p, bytes, GSPGPU_Invalida
 static void take(int p)
 {
     pump.su.ready[p] = pump.q[p][0].f;
+    if (extraPort(pump.su.ready[p]) == p) extra.takenAt[p][extraAt(p, pump.su.ready[p])] = pump.gen;
     for (int b = 0; b < pump.slots; b++) if (pump.slot[b][p] == pump.su.ready[p]) pump.takenAt[b][p] = pump.gen;
     dropOldest(p);
+}
+
+// Create extra buffers for video
+void pumpExtra(u16 *const mem[2], u32 bytes, int n)
+{
+    if (pump.wake) LightLock_Lock(&pump.lock);
+    extra.on = mem != NULL;
+    extra.off = 0;
+    extra.offAt = pump.gen;
+    if (mem) {
+        memcpy(extra.mem, mem, sizeof extra.mem);
+        extra.bytes = bytes;
+        extra.n = n;
+        memset((void *)extra.held, 0, sizeof extra.held);
+        memset(extra.takenAt, 0, sizeof extra.takenAt);
+        for (int p = 0; p < 2; p++) { extra.next[p] = 0; for (int i = 0; i < n; i++) extra.takenAt[p][i] = pump.gen - 2; }
+    }
+    if (pump.wake) LightLock_Unlock(&pump.lock);
+}
+
+bool pumpExtraIdle(void)
+{
+    if (extra.on) return false;
+    if (!extra.mem[0] && !extra.mem[1]) return true;
+    bool idle = true;
+    if (pump.wake) LightLock_Lock(&pump.lock);
+    for (int p = 0; p < 2; p++) for (int i = 0; extra.mem[p] && i < extra.n; i++) idle &= !extra.held[p][i];
+    if (pump.thread) {
+        // Draw two frames, wait for GPU
+        idle &= pump.gen - extra.offAt >= 3;
+        for (int p = 0; p < 2; p++) {
+            if (!(pump.su.ports & 1u << p)) continue;
+            idle &= extraPort(pump.su.armed[p]) < 0 && extraPort(pump.su.ready[p]) < 0;
+            for (int i = 0; i < pump.n[p]; i++) idle &= extraPort(pump.q[p][i].f) < 0;
+        }
+        for (int p = 0; p < 2; p++) for (int i = 0; extra.mem[p] && i < extra.n; i++) idle &= pump.gen - extra.takenAt[p][i] >= 2;
+    }
+    // Don't count frames without thread
+    else idle &= ++extra.off > 3;
+    if (idle) {
+        // Disabled cameras point to the last active one anyway
+        for (int p = 0; p < 2 && pump.su.ready; p++) {
+            if (extraPort(pump.su.ready[p]) >= 0) pump.su.ready[p] = NULL;
+            if (extraPort(pump.su.armed[p]) >= 0) pump.su.armed[p] = NULL;
+        }
+        extra.mem[0] = extra.mem[1] = NULL;
+    }
+    if (pump.wake) LightLock_Unlock(&pump.lock);
+    return idle;
 }
 
 bool pumpMore(void)
@@ -282,7 +376,7 @@ bool pumpTake(void)
             pump.held = 0;
         } else {
             pump.held++;
-            if (pump.room == 1) break;
+            if (pump.room == 1 && !extraUsed(0)) break;
             dropOldest(a > b);   // the other half of it is gone
         }
     }

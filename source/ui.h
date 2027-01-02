@@ -27,6 +27,8 @@ typedef enum {
     UI_PROMPT,
     // Handle submenu
     UI_MENU_BACK,
+    // B in the alignment test
+    UI_TEST_END,
 } UiKind;
 
 typedef struct { UiKind kind; int item, dir; } UiAction;
@@ -43,6 +45,8 @@ UiAction uiGalleryInput(u32 kDown);
 
 // 0 = stats, 1 = calibration
 int  uiInfoPage(void);         
+// True in the tabs behind Info -> Settings
+bool uiInSettings(void);
 // Select     
 void uiToggleCalibration(void);
 

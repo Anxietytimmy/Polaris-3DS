@@ -47,17 +47,18 @@
 
 // Settings tab, because some things are just clutter
 enum { SUB_SAVING = NUM_TABS, SUB_GIF, SUB_DISPLAY, SUB_DUAL, NUM_PAGES };
-static const char *const TAB_NAMES[NUM_PAGES] = { "Camera", "Photo", "Post", "Info", "Saving", "GIF", "Display", "Dual/3D" };
+static const char *const TAB_NAMES[NUM_PAGES] = { "Camera", "Photo", "Post", "Info", "Saving", "Record", "Display", "Dual/3D" };
 #define TAB_MAX (MAX_ROWS + 3)   // some are never shown together
 static const int TAB_ITEMS[NUM_PAGES][TAB_MAX] = {
-    { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, M_DIST, M_FINEX, -1 },
+    { M_MODE, M_CAM, M_SIZE, M_RATE, M_IRLED, -1 },
     { M_AE, M_FASTLIGHT, M_EXP, M_SPEED, M_ISO, M_WB, M_NOISE, M_NIGHT, M_STACK, M_CLEARRAM },
     { M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, -1 },
     { -1, -1, -1, -1, -1, -1, -1 },
     { M_SAVERAM, M_FMT, M_JPGQ, M_RAW, M_SHUTTER, M_REMEMBER, -1 },
-    { M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIF60, M_GIFCLEAR, M_HFRALIGN, -1 },
+    { M_RECORD, M_LIVEGIF, M_RECPACK, M_GIFSIZE, M_GIF60, M_GIFCLEAR, M_HFRALIGN, -1 },
     { M_WIDE, M_FBVIEW, M_MONITOR, -1, -1, -1, -1 },
-    { M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, -1, -1, -1 },
+    // Distance and Fine X last, the test can make them appear
+    { M_CAL, M_SWAP, M_SHOTALIGN, M_LIVEALIGN, M_ALIGNTEST, M_DIST, M_FINEX, -1 },
 };
 static bool inSub(int t) { return t >= NUM_TABS; }
 
@@ -235,6 +236,7 @@ void uiExit(void)
 }
 
 int  uiInfoPage(void) { return infoPage; }
+bool uiInSettings(void) { return inSub(tab); }
 void uiInvalidate(void) { dirty = true; }
 bool uiNeedsDraw(void) { return dirty; }
 
@@ -347,6 +349,7 @@ UiAction uiCameraInput(const Settings *s, u32 kDown)
     int vis[NUM_PAGES], nv = visibleTabs(vis);
     int rows = rowCount(s, tab);
 
+    if ((kDown & KEY_B) && inSub(tab) && s->mode == MODE_ALIGN) { a.kind = UI_TEST_END; return a; }
     if ((kDown & KEY_B) && inSub(tab)) { openSub(false); a.kind = UI_MENU_BACK; return a; }
 
     // All of this just for touch lmfao
@@ -565,7 +568,7 @@ void uiDrawCamera(const Settings *s)
         if (tab == TAB_INFO && r == INFO_ROW_SETTINGS) {
             // Opens the sub menu: just an arrow to go in
             text("Settings", 14, ty, 0.5f, COL_DIM, 0, 150);
-            text("Saving, GIF, Display, 3D", 290, ty, 0.42f, COL_DIM, 2, 150);
+            text("Saving, Record, Display, 3D", 290, ty, 0.42f, COL_DIM, 2, 150);
             arrow(304, y + rh * 0.5f, +1, COL_DIM);
             continue;
         }
@@ -616,7 +619,7 @@ void uiDrawCamera(const Settings *s)
     // Buttons
     button(BTN_X[0], BTN_W[0], "Gallery", COL_GALLERY, COL_TEXT);
     button(BTN_X[1], BTN_W[1], "Take photo", COL_PRIMARY, COL_TEXT);
-    button(BTN_X[2], BTN_W[2], recording ? "Stop GIF" : "GIF", COL_GIF, COL_TEXT);
+    button(BTN_X[2], BTN_W[2], videoMode(s) ? (recording ? "Stop video" : "Video") : recording ? "Stop GIF" : "GIF", COL_GIF, COL_TEXT);
 }
 
 // Get appropriate badge for thumbnail

@@ -91,11 +91,11 @@ static inline int fastRateFor(int size)
 // Manual shutter/ISO. 100 is about the lowest gain equivalent, and above 1000ms the camera restarts
 typedef struct { const char *name; u32 us; } SpeedOpt;
 static const SpeedOpt SPEEDS[] = {
-    { "Hold", 0 }, { "1/2000", 500 }, { "1/1000", 1000 }, { "1/500", 2000 }, { "1/250", 4000 }, { "1/125", 8000 },
+    { "Hold", 0 }, { "1/8000", 125 }, { "1/4000", 250 }, { "1/2000", 500 }, { "1/1000", 1000 }, { "1/500", 2000 }, { "1/250", 4000 }, { "1/125", 8000 },
     { "1/100", 10000 }, { "1/60", 16667 }, { "1/50", 20000 }, { "1/30", 33333 }, { "1/15", 66667 }, { "1/8", 125000 },
     { "1/4", 250000 }, { "1/2", 500000 }, { "1s", 1000000 },
 };
-#define SPEED_FAST 7         // 1/60, the longest one that fits 58fps
+#define SPEED_FAST 9         // 1/60, the longest one that fits 58fps
 #define NUM_SPEEDS (int)(sizeof(SPEEDS) / sizeof(SPEEDS[0]))
 static const u16 ISOS[] = { 0, 100, 150, 200, 300, 400, 600, 800, 1200, 1600 };   // 0 = Hold
 #define NUM_ISOS (int)(sizeof(ISOS) / sizeof(ISOS[0]))
@@ -202,20 +202,21 @@ typedef struct {
     bool night;      // Official night mode, sets gain to 4x
     u8 speed, iso;   // Speed/iso
     bool fastLight;  // Follow the light at 58fps
+    bool video;      // AVI or GIF
 } Settings;
 
 // Menu items
 enum { M_MODE, M_CAM, M_SIZE, M_WIDE, M_AE, M_EXP, M_WB, M_RATE, M_NOISE, M_DIST, M_FINEX, 
     M_CAL, M_SWAP, M_FMT, M_SHUTTER, M_SHOTALIGN, M_STACK, M_LIVEALIGN, M_SAVERAM, M_CLEARRAM,
     M_PCOLOR, M_PDENOISE, M_PSHARP, M_PCONTRAST, M_PSAT, M_PDITHER, M_RAW, M_FBVIEW, M_GIFSIZE, M_GIFCLEAR,
-    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_JPGQ, M_MONITOR, M_NIGHT, M_SPEED, M_ISO, M_GIF60, M_FASTLIGHT, M_COUNT };
+    M_IRLED, M_HFRALIGN, M_LIVEGIF, M_REMEMBER, M_RECPACK, M_JPGQ, M_MONITOR, M_NIGHT, M_SPEED, M_ISO, M_GIF60, M_FASTLIGHT, M_RECORD, M_ALIGNTEST, M_COUNT };
 static const char  *const MENU_LABELS[M_COUNT] = {
     "Mode", "Camera", "Resolution", "Top screen", "Auto exposure",
     "Exposure", "White balance", "Frame rate", "Noise filter",
     "Distance", "Fine X", "Calibration", "Left Camera", "Photo Format",
     "Shutter Sound", "Align on shot", "Low Light","Live align", "Save to", "Clear RAM",
     "Color", "Denoise", "Sharpen", "Contrast", "Saturation", "Dither", "Save RAW (DNG)", "Front + Back view", "GIF size",
-    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames", "JPG quality", "Status monitor", "Night mode", "Shutter speed", "ISO", "60FPS GIFs", "Auto brightness"
+    "Clear after save", "IR LED", "HFR align", "Live GIF", "Remember settings", "Compress frames", "JPG quality", "Status monitor", "Night mode", "Shutter speed", "ISO", "60FPS GIFs", "Auto brightness", "Record as", "Alignment test"
 };
 
 // Small helper functions
@@ -254,6 +255,8 @@ static inline void halve8(const u8 *src, int sw, int sh, u8 *dst)
 }
 static inline bool isDual(const Settings *s) { return s->mode != MODE_SINGLE; }
 static inline bool isStereo(const Settings *s) { return s->mode == MODE_DUAL || s->mode == MODE_ALIGN || s->mode == MODE_3D;}
+// Modes that can record videos, the others stay with GIFs
+static inline bool videoMode(const Settings *s) { return s->video && (s->mode == MODE_SINGLE || s->mode == MODE_DUAL || s->mode == MODE_3D); }
 // File names with _3D hold a stereo pair
 static inline bool isStereoName(const char *n) { return strstr(n, "_3D") || strstr(n, "_3d"); }
 

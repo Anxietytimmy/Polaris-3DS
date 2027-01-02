@@ -12,6 +12,9 @@
 // Smaller frames go two to a buffer, enough for a queue
 #define PUMP_SLOTS (2 * PUMP_BUFS_FAST)
 #define PUMP_QUEUE 5
+// Create extra buffers for video recording, like a shitload more
+#define PUMP_EXTRA 96
+#define PUMP_QUEUE_EXTRA 12
 // overflows within limits, bullshit with cam
 #define PUMP_RETRIES 4
 #define PUMP_RETRY_MS 150
@@ -53,6 +56,14 @@ void pumpRelease(void);
 // Same as the GSPGPU ones, but in pieces the cameras can get in between
 void camFlush(const void *p, u32 bytes);
 void camInvalidate(const void *p, u32 bytes);
+// Used after init for video, n for any port that needs buffers
+void pumpExtra(u16 *const mem[2], u32 bytes, int n);
+bool pumpExtraHas(const u16 *f);
+// keep space between camera buffers
+void pumpHold(const u16 *f);
+void pumpDrop(const u16 *f);
+// Once recording stops, wait a bit before freeing buffers
+bool pumpExtraIdle(void);
 // How far apart both cameras finish
 int  pumpApart(void);
 // Amount of pairts the 2nd camera was waiting on, capped to 16

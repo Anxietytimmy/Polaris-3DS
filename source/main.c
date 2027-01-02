@@ -34,6 +34,7 @@
 #include "campump.h"
 #include "camgate.h"
 #include "camregs.h"
+#include "video.h"
 
 #define UI_WAIT_NS 16666667ULL
 #define CAM_STALL_MS 1500
@@ -68,6 +69,7 @@
 
 //THrough a mirror, inverted is made right
 
+// 800px, N3DS Config, and 3D capability
 static bool canWide = true;
 static bool monNew = false;   // N3DS, 4 cores
 static bool can3D = true;
@@ -307,7 +309,8 @@ static void startPorts(u32 ports)
 }
 
 // Used in modes where 2 cameras -> one frame
-static bool pumpMode(const Settings *s) { return (isDual(s) && s->mode != MODE_HFR) || fastOn; }
+static bool vidPump;   // Single at 30fps only needs the camera thread for videos
+static bool pumpMode(const Settings *s) { return (isDual(s) && s->mode != MODE_HFR) || fastOn || (vidPump && s->mode == MODE_SINGLE); }
 static u32 pumpPorts(const Settings *s) { return isDual(s) ? 3 : 1u << singlePort(s); }
 
 // Third buffer, given back in the other modes. Cameras have to be off
@@ -388,11 +391,23 @@ static void staggerCheck(const Settings *s)
 static void computeLayout(const Settings *s);
 static void startStream(const Settings *s);
 
+// smaller size for video recording
+static const SizeOpt *vidSize;  
+static u64 vidReadyAt;
+// Setup cameras before recording video
+static bool vidSettled(const Settings *s)
+{
+    u64 now = osGetTime();
+    if (!vidSize || now > vidReadyAt + 1500) return true;
+    if (now < vidReadyAt || (manualOn(s) && !manLocked)) return false;
+    return !camRegsReady() || (pumpCrowded() >= 0 && pumpCrowded() <= STAGGER_CROWD) || pumpApart() >= STAGGER_FAR_US;
+}
+
 static void restartStream(const Settings *s)
 {
     fast = fastPick(s);
     fastOn = false;
-    fastSize = fast ? &SIZES[0] : NULL;
+    fastSize = fast ? &SIZES[0] : vidSize;
     computeLayout(s);
     const SizeOpt *z = streamSize(s);
     u32 sel = activeSelect(s), ports = activePorts(s);
@@ -548,7 +563,7 @@ static void hfrService(const Settings *s, int skip)
 
 static char alignMsg[48] = "";
 // Track what wrote in status last, remove once they no longer apply to the current context
-enum { MSG_OTHER, MSG_HFR, MSG_LIVE };
+enum { MSG_OTHER, MSG_HFR, MSG_LIVE, MSG_TEST };
 static int msgOwner = MSG_OTHER;
 static char msgOwned[sizeof alignMsg];
 // Hold messages above live align and HFR lines
@@ -564,7 +579,7 @@ static void claimMsg(int owner) { msgOwner = owner; memcpy(msgOwned, alignMsg, s
 static bool statusFree(bool busy)
 {
     if (busy) { msgHeld[0] = '\0'; return false; }
-    if (!alignMsg[0] || (msgOwner != MSG_OTHER && !strcmp(alignMsg, msgOwned))) return true;
+    if (!alignMsg[0] || (msgOwner != MSG_OTHER && msgOwner != MSG_TEST && !strcmp(alignMsg, msgOwned))) return true;
     u64 now = osGetTime();
     if (strcmp(alignMsg, msgHeld)) { memcpy(msgHeld, alignMsg, sizeof alignMsg); msgHeldAt = now; }
     return now - msgHeldAt >= (strstr(alignMsg, "failed") ? MSG_HOLD_FAIL_MS : MSG_HOLD_MS);
@@ -572,7 +587,7 @@ static bool statusFree(bool busy)
 static void dropStaleMsg(const Settings *s, bool liveOn)
 {
     if (msgOwner != MSG_OTHER && strcmp(alignMsg, msgOwned)) msgOwner = MSG_OTHER;
-    if ((msgOwner == MSG_HFR && s->mode != MODE_HFR) || (msgOwner == MSG_LIVE && !liveOn)) {
+    if ((msgOwner == MSG_HFR && s->mode != MODE_HFR) || (msgOwner == MSG_LIVE && !liveOn) || (msgOwner == MSG_TEST && s->mode != MODE_ALIGN)) {
         alignMsg[0] = '\0';
         msgOwner = MSG_OTHER;
     }
@@ -620,7 +635,9 @@ static bool manualTick(Settings *s)
             if (found != CAM_FINE) { lightSum = lightLooks = 0; return false; }
             if (fastOn) fastTries = 0;
         }
-        if (recActive() || (!matchLeft && !light) || !frameColour(s, m)) return false;
+        // When recording video, lock brightness
+        if (recActive() || videoOn()) { lightSum = lightLooks = 0; return false; }
+        if ((!matchLeft && !light) || !frameColour(s, m)) return false;
         if (matchLeft > 0) {
             matchCameras(s, m);
             lightSum = lightLooks = 0;
@@ -695,12 +712,16 @@ static void refreshGalleryText(void)
     else if (recSaveMsg[0]) len += snprintf(info + len, sizeof info - len, "%s\n", recSaveMsg);
     char gifMsg[64];
     gifStatusText(gifMsg, sizeof gifMsg);
-    if (gifMsg[0]  && len < sizeof info) snprintf(info + len, sizeof info - len, "%s\n", gifMsg);
+    if (gifMsg[0]  && len < sizeof info) len += snprintf(info + len, sizeof info - len, "%s\n", gifMsg);
+    char vidMsg[64] = "";
+    if (videoBusy()) videoStatusText(vidMsg, sizeof vidMsg);
+    if (vidMsg[0] && len < sizeof info) snprintf(info + len, sizeof info - len, "%s\n", vidMsg + 1);
     uiSetGallery(info);
     // Saving progress
     char st[64];
     if (recSaveNext >= 0) snprintf(st, sizeof st, "Saving to SD %d / %d...", recSaveNext, recCount());
     else if (gifBusy()) snprintf(st, sizeof st, "%s", gifMsg);
+    else if (vidMsg[0]) snprintf(st, sizeof st, "%s", vidMsg + 1);
     else galleryStatusLine(st, sizeof st);
     uiSetGalleryStatus(st);
 }
@@ -836,6 +857,7 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_NOISE: snprintf(out, n, "%s", s->mode == MODE_HFR ? "Off (HFR)" : ON_OFF(s->noise)); break;
     case M_DIST: snprintf(out, n, "%s", layoutAutoOn() ? "Auto (A)" : DISTS[s->dist].name); break;
     case M_FINEX: snprintf(out, n, "%+d px", s->fineX); break;
+    case M_ALIGNTEST: snprintf(out, n, "%s", ON_OFF(s->mode == MODE_ALIGN)); break;
     case M_CAL: snprintf(out, n, "%s", layoutCalibration() ? CAL_NAMES[s->calMode] : "No data"); break;
     case M_SWAP: snprintf(out, n, "%s", s->swapLR ? "Outer 2" : "Outer 1"); break;
     case M_FMT: snprintf(out, n, "%s", s->png ? "PNG (slow)" : "JPG"); break;
@@ -873,6 +895,10 @@ static void valueText(const Settings *s, int item, char *out, size_t n)
     case M_LIVEGIF: snprintf(out, n, "%s", s->liveGif ? "On (to SD)" : "Off"); break;
     case M_RECPACK: snprintf(out, n, "%s", ON_OFF(s->recPack)); break;
     case M_MONITOR: snprintf(out, n, "%s", ON_OFF(s->monitor)); break;
+    case M_RECORD:
+        if (videoMode(s)) { snprintf(out, n, "AVI "); videoSizeText(s, out + 4, n - 4); }
+        else snprintf(out, n, "%s", s->video ? "GIF (this mode)" : "GIF");
+        break;
     case M_NIGHT: snprintf(out, n, "%s", ON_OFF(s->night)); break;
     case M_SPEED: snprintf(out, n, "%s", SPEEDS[s->speed].name); break;
     case M_ISO: if (s->iso) snprintf(out, n, "%d", ISOS[s->iso]); else snprintf(out, n, "Hold"); break;
@@ -950,12 +976,28 @@ static void fitSpeed(Settings *s)
     if (fastPick(s) && handSet(s)) matchLeft = 0;
 }
 
+// Mode to go back to after the alignment test
+static int testFrom = MODE_DUAL;
+static bool testOver = false;   // waits for a recording to end
+
 // True if streams need a restart
 static bool changeSetting(Settings *s, int item, int dir)
 {
     switch (item) {
     case M_MODE:  s->mode = wrap(s->mode + dir, NUM_MODES);
+    if (s->mode == MODE_ALIGN) s->mode = wrap(s->mode + dir, NUM_MODES);   // in the Dual/3D settings
     if (s->mode == MODE_3D && !can3D) s->mode = wrap(s->mode + dir, NUM_MODES);
+    renderSetStereo(s->mode == MODE_3D, s->wide);
+    computeLayout(s);
+    return true;
+    case M_ALIGNTEST:
+    if (s->mode == MODE_ALIGN) s->mode = testFrom;
+    else {
+        testFrom = s->mode;
+        s->mode = MODE_ALIGN;
+        snprintf(alignMsg, sizeof alignMsg, " Alignment test, B to leave");
+        claimMsg(MSG_TEST);
+    }
     renderSetStereo(s->mode == MODE_3D, s->wide);
     computeLayout(s);
     return true;
@@ -1029,6 +1071,7 @@ static bool changeSetting(Settings *s, int item, int dir)
     case M_LIVEGIF: s->liveGif = !s->liveGif; return false;
     case M_RECPACK: s->recPack = !s->recPack; return false;
     case M_MONITOR: s->monitor = !s->monitor; return false;
+    case M_RECORD: s->video = !s->video; return false;
     case M_REMEMBER: s->remember = !s->remember; return false;
     case M_IRLED:
         if (!irledSupported()) return false;
@@ -1088,11 +1131,11 @@ static void printStats(int fps, double cpuBusy, double cpuMs, double gpuBusy, do
              "VRAM %4lu / 6144 KB used\n"
              "Heap %5lu / %5lu KB used\n"
              "Linear %5lu / %5lu KB used\n"
-             "Overflows %lu (%lu late)  skipped %lu\n",
+             "Overflows %lu (%lu late)  skipped %lu  reset %lu\n",
              fps, cpuMs, cpuBusy < 0 ? 0 : cpuBusy, cores, gpuBusy, gpuMs, cmdBuf * 100.0f,
              (6144UL * 1024 - vramFree) / 1024,
              (unsigned long)mi.uordblks / 1024, (unsigned long)__ctru_heap_size / 1024,
-             linUsed / 1024, linSize / 1024, (unsigned long)camOverflows, (unsigned long)pumpLate(), (unsigned long)pumpDrops());
+             linUsed / 1024, linSize / 1024, (unsigned long)camOverflows, (unsigned long)pumpLate(), (unsigned long)pumpDrops(), (unsigned long)camRegsResets());
 
 }
 
@@ -1107,7 +1150,7 @@ static struct {
 } mon;
 static int monBattery = -1;   // 1s refresh, MCU is goofy
 
-// Once per drawn frame
+// Once per drawn frame, status monitor
 static void monitorFrame(bool on, u64 now, u64 idle, u64 work, double gpuMs)
 {
     if (!on) { mon.start = 0; renderSetMonitor(NULL); return; }
@@ -1148,6 +1191,24 @@ static void monitorFrame(bool on, u64 now, u64 idle, u64 work, double gpuMs)
     mon.idle = mon.work = 0;
     mon.gpuMs = 0.0;
     mon.frames = 0;
+}
+
+// If HOME or Sleep are used, finish recording
+static void videoHook(APT_HookType type, void *arg)
+{
+    if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONSLEEP || type == APTHOOK_ONEXIT) videoFinish();
+}
+
+// Sync registers, then lock
+static void videoPump(const Settings *s, bool on)
+{
+    if (vidPump == on) return;
+    vidPump = on;
+    if (s->mode != MODE_SINGLE || fastOn) return;  
+    finishReceives();
+    CAMU_StopCapture(PORT_BOTH);
+    waitCaptureIdle();
+    startStream(s);
 }
 
 // Last exits, avoids uncessarry calls
@@ -1241,6 +1302,8 @@ int main(void)
     bool recPending = false;
     bool gallery = false;
     bool stacking = false;
+    static aptHookCookie vidCookie;
+    aptHook(&vidCookie, videoHook, NULL);
     refreshInfo(&s);
 
     // What I say
@@ -1249,7 +1312,7 @@ int main(void)
     int frames = 0;
     u64 lastFrameMs = osGetTime();
     bool wasSaving = false;
-    bool wasGif = false;
+    bool wasGif = false, wasVid = false;
     u64 lastFps = osGetTime();
     u64 lastTick = svcGetSystemTick();
     u64 idleTicks = 0, workTicks = 0;
@@ -1269,16 +1332,19 @@ int main(void)
 
 
         UiAction ua = gallery ? uiGalleryInput(kDown) : uiCameraInput(&s, kDown);
+        // The alignment test ends with B or once its settings are closed
+        if (s.mode == MODE_ALIGN && (ua.kind == UI_TEST_END || !uiInSettings())) testOver = true;
 
         // Notification LED
         // When this world is no more
         // The moon is all we'll see
         {
-            bool saving = photoBusy() || recSaveNext >= 0 || gifBusy();
-            if (wasSaving && !saving) ledEvent((wasGif ? gifLastFailed() : photoLastFailed()) ? LEDEV_FAILED : LEDEV_SAVED);
+            bool saving = photoBusy() || recSaveNext >= 0 || gifBusy() || videoBusy();
+            if (wasSaving && !saving) ledEvent((wasVid ? videoLastFailed() : wasGif ? gifLastFailed() : photoLastFailed()) ? LEDEV_FAILED : LEDEV_SAVED);
             wasSaving = saving;
             wasGif = gifBusy();
-            ledSetState(recActive() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
+            wasVid = videoBusy();
+            ledSetState(recActive() || videoOn() ? LEDST_RECORDING : stacking ? LEDST_STACKING : saving ? LEDST_SAVING : LEDST_IDLE);
         }
         // Once recording is done, drop and report results
         if (gifLiveFinished()) {
@@ -1290,13 +1356,28 @@ int main(void)
             if (gallery) galleryRescan(gifLastNumber());
             refreshGalleryText();
         }
-        if (((kDown & KEY_B) && !uiPromptId() && ua.kind != UI_MENU_BACK) || ua.kind == UI_GALLERY || toggleGallery) {
+        // Really only happens if we run out of storage or the file became too long
+        const char *vidWhy = videoStopReason();
+        if (vidWhy) {
+            videoStop(vidWhy);
+            if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+        }
+        if (videoDone()) {
+            videoStatusText(alignMsg, sizeof alignMsg);
+            if (gallery) vidPump = false;   // cameras are off
+            else videoPump(&s, false);
+            lastFrameMs = osGetTime();
+            refreshGalleryText();
+        }
+        if (((kDown & KEY_B) && !uiPromptId() && ua.kind != UI_MENU_BACK && ua.kind != UI_TEST_END) || ua.kind == UI_GALLERY || toggleGallery) {
             toggleGallery = false;
             if (recActive()) {
                 recStop("gallery");
                 recStatusText(alignMsg, sizeof alignMsg);
                 if (recCount() > 0 && !recLive()) recPrompt = true;
             }
+            videoStop(NULL);
+            vidSize = NULL;
             recPending = false;
             if (stacking) {
                 stackAbort();
@@ -1317,6 +1398,7 @@ int main(void)
                 galleryClose();
                 // Restart cameras
                 galPending = 0;
+                if (testOver) { testOver = false; if (s.mode == MODE_ALIGN) changeSetting(&s, M_ALIGNTEST, +1); }
                 renderSetStereo(s.mode == MODE_3D, s.wide);
                 computeLayout(&s);
                 restartStream(&s);   
@@ -1381,6 +1463,7 @@ int main(void)
 
             // Update the GIF progress line when it changes
             if (gifProgressKey() != gifKeyShown) { gifKeyShown = gifProgressKey(); refreshGalleryText(); }  
+            if (videoBusy() && osGetTime() - recMsgMs >= REC_MSG_MS) { recMsgMs = osGetTime(); refreshGalleryText(); }
             if (recSaveNext >= 0 && !photoBusy()) {
                 if (recSaveNext > 0 && photoLastFailed()) recSaveFailed++;
                 if (recSaveNext < recCount()) {
@@ -1462,7 +1545,13 @@ int main(void)
         bool restart = false;
         if (kDown & KEY_SELECT) uiToggleCalibration();
         // Settings are locked while a low light shot is running
-        if (recActive()) {
+        if (videoOn()) {
+            if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO || ua.kind == UI_GIF) {
+                videoStop(NULL);
+                if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE_END);
+                recMsgMs = 0;
+            }
+        } else if (recActive()) {
             // L/R again stops recording
             if ((kDown & (KEY_L | KEY_R)) || ua.kind == UI_PHOTO || ua.kind == UI_GIF) {
                 recStop("stopped");
@@ -1474,6 +1563,7 @@ int main(void)
             if (ua.kind == UI_CHANGE) restart |= changeSetting(&s, ua.item, ua.dir);
             if (kDown & KEY_Y) restart |= changeSetting(&s, M_CAM, +1);
             if (kDown & KEY_X) restart |= changeSetting(&s, M_WIDE, +1);
+            if (testOver) { testOver = false; if (s.mode == MODE_ALIGN) restart |= changeSetting(&s, M_ALIGNTEST, +1); }
             fitSpeed(&s);
             if ((kDown & KEY_A) || ua.kind == UI_ALIGN) {
                 if (isStereo(&s)) { alignPending = true; snprintf(alignMsg, sizeof alignMsg, " Auto align: measuring..."); }
@@ -1482,6 +1572,7 @@ int main(void)
             if (((kDown & KEY_L) || ua.kind == UI_GIF) && gifBusy()) {
                 // If a gif is still saving, prevent a new one
                 snprintf(alignMsg, sizeof alignMsg, " GIF still saving, try again after");
+            } else if (((kDown & KEY_L) || ua.kind == UI_GIF) && videoBusy()) {
             } else if ((kDown & KEY_L) || ua.kind == UI_GIF) {
                 recPending = true;
                 // HFR: set the cameras up again first, recording starts once exposure is locked
@@ -1491,15 +1582,21 @@ int main(void)
                     claimMsg(MSG_HFR);
                 } else if (fast && !fastOn) snprintf(alignMsg, sizeof alignMsg, " 58FPS: setting up cameras...");
             } else if ((kDown & KEY_R) || ua.kind == UI_PHOTO) {
-                photoPending = true;
+                if (!vidSize) photoPending = true;   // would come out small
             }
         }
 
-        if (restart) restartStream(&s);
-        if (pumpOn() && !recActive() && !recPending) { syncCheck(&s); staggerCheck(&s); }
+        const SizeOpt *source = videoMode(&s) && (videoOn() || (recPending && !photoPending)) ? videoSource(&s) : NULL;
+        if (source != vidSize) {
+            vidSize = source;
+            restart = true;
+            if (source) snprintf(alignMsg, sizeof alignMsg, " Video: setting up cameras...");
+        }
+        if (restart) { restartStream(&s); vidReadyAt = osGetTime() + 1000; }
+        if (pumpOn() && !recActive() && (!recPending || vidSize) && !videoOn()) { syncCheck(&s); staggerCheck(&s); }
         if (s.mode == MODE_HFR && !restart && hfrPhaseStep(!recActive() && !recPending) && !recActive()) applyImageSettings(&s);
         hfrAeUpdate(&s);
-        uiSetRecording(recActive() || recPending);
+        uiSetRecording(recActive() || recPending || videoOn());
         if (kDown) { uiInvalidate(); refreshInfo(&s); }
 
 
@@ -1622,6 +1719,7 @@ int main(void)
             // Back at 30fps, the rest wouldn't fit the recording
             // If recording wont fit, go back to 30.
             if (recActive() && !fast) { recStop("camera reset"); afterRecording(); }
+            if (!fast) videoStop("camera reset");
             continue;
         }
         fresh[p] = true;
@@ -1655,7 +1753,10 @@ int main(void)
         }
 
         // BY the time this is shown the next frame is waiting, so to handle that this frame gets only recorded instead
-        const bool behind = !stacking && !photoPending && pumpMore();
+        // on O3DS, skip frames on previews if we need to
+        static bool skip = false;
+        skip = !monNew && !skip && videoBehind();
+        const bool behind = !stacking && !photoPending && (skip || pumpMore());
 
         // Align in real time on a seperate app core
         if (!behind) {
@@ -1665,7 +1766,7 @@ int main(void)
             const u16 *R = liveOn ? ready[l ^ 1] : NULL;
             char live[sizeof alignMsg] = "";
             if (liveAlignUpdate(&s, L, R, liveOn, live, sizeof live)) computeLayout(&s);
-            if (liveOn && statusFree(recActive() || recPending || stacking || (recLive() && gifBusy())) && live[0] && osGetTime() - liveMsgMs >= LIVE_MSG_MS) {
+            if (liveOn && statusFree(recActive() || recPending || videoBusy() || stacking || (recLive() && gifBusy())) && live[0] && osGetTime() - liveMsgMs >= LIVE_MSG_MS) {
                 liveMsgMs = osGetTime();
                 memcpy(alignMsg, live, sizeof alignMsg);
                 claimMsg(MSG_LIVE);
@@ -1675,7 +1776,29 @@ int main(void)
         STEP("live update done", 0, 0);
 
         // Frame recording test (Video rec/playback later)
-        if (recPending && !(s.mode == MODE_HFR && hfrAeLockAt) && !(fast && !fastOn)) {
+        if (recPending && videoMode(&s) && !(fast && !fastOn) && vidSize == videoSource(&s) && vidSettled(&s)) {
+            // Frames go through the camera thread, get it going first
+            static int settle = 0;
+            if (!pumpOn()) {
+                videoPump(&s, true);
+                settle = 3;   // to know how far apart frames are
+                if (!pumpOn()) {
+                    videoPump(&s, false);
+                    recPending = false;
+                    snprintf(alignMsg, sizeof alignMsg, " Video: not enough memory, clear RAM");
+                }
+                lastFrameMs = osGetTime();
+                continue;
+            }
+            if (settle > 0) { settle--; continue; }
+            recPending = false;
+            if (videoStart(&s, alignMsg, sizeof alignMsg)) { if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE); }
+            else if (!videoBusy()) videoPump(&s, false);
+            lastFrameMs = osGetTime();
+            recMsgMs = 0;
+            continue;
+        }
+        if (recPending && !videoMode(&s) && !(s.mode == MODE_HFR && hfrAeLockAt) && !(fast && !fastOn)) {
             recPending = false;
             // HFR keeps one camera per frame
             RecSetup su = { (int)view.camW, (int)view.camH, isDual(&s) && s.mode != MODE_HFR, s.mode, view.rightXf, (int)view.canvasX0, (int)view.canvasX1, s.liveGif, s.recPack };
@@ -1689,6 +1812,11 @@ int main(void)
             if (s.shutter) CAMU_PlayShutterSound(SHUTTER_SOUND_TYPE_MOVIE);
             hfrService(&s, p);
 
+        }
+        if (videoOn()) videoAdd(ready[isDual(&s) ? firstPort(&s) : p], isDual(&s) ? ready[firstPort(&s) ^ 1] : NULL, pumpTick());
+        if (videoBusy() && osGetTime() - recMsgMs >= REC_MSG_MS) {
+            recMsgMs = osGetTime();
+            videoStatusText(alignMsg, sizeof alignMsg);
         }
         // Not while a fast mode is starting over, its frames have another size until then
         if (recActive() && !(fast && !fastOn)) {
@@ -1821,7 +1949,11 @@ int main(void)
         // Then everythings alright
         u64 f0 = svcGetSystemTick();
         STEP("frame begin", 0, 0);
-        renderCamTextures(&s);
+        // Videos don't get the post settings, so don't show them either
+        static Settings plain;
+        const Settings *shown = &s;
+        if (videoOn()) { plain = s; memset(&plain.post, 0, sizeof plain.post); shown = &plain; }
+        renderCamTextures(shown);
         if (hp >= 0) renderBeginFrameNow();
         else if (pumpOn()) renderBeginFrameReady();
         else renderBeginFrame();
@@ -1850,7 +1982,7 @@ int main(void)
         }
         STEP("uploaded", 0, 0);
         STEP("live frame done", 0, 0);
-        renderFrame(&s);
+        renderFrame(shown);
         STEP("drawn", 0, 0);
         hfrService(&s, hp);
         if (uiNeedsDraw()) { renderBeginUi(); uiDrawCamera(&s); hfrService(&s, hp); }
@@ -1899,7 +2031,9 @@ int main(void)
         }
     }
 
+    videoFinish();
     // Save configs, then close everything
+    if (s.mode == MODE_ALIGN) s.mode = testFrom;
     configSave(&s);
     stackAbort();
     waitPhotoThread();
@@ -1914,6 +2048,7 @@ int main(void)
     cancelReceive();
     CAMU_StopCapture(PORT_BOTH);
     waitCaptureIdle();
+    for (int k = 0; k < 8 && videoBusy(); k++) videoDone();
     camRegsModeBack();
     CAMU_Activate(SELECT_NONE);
     camRegsExit();

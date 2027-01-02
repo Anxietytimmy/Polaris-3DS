@@ -36,6 +36,8 @@ bool camRegsLight(float mul, u32 maxLines);
 enum { CAM_FINE, CAM_REWRITTEN, CAM_LOST };
 int  camRegsCheck(void);
 bool camRegsWrong(void);    
+// track whenever cameras reconfigured instead of being locked to manual control
+u32 camRegsResets(void);    
 // cached writes
 bool camRegsBusy(void);
 void camRegsService(int port);

@@ -10,6 +10,7 @@
 #include "livealign.h"
 #include "campump.h"
 #include "camgate.h"
+#include "video.h"
 
 #define LUMA_MAX (256 * 192)
 #define GPU_TMP_BYTES (640 * 480 * 2)
@@ -74,6 +75,7 @@ static void guardCheck(const char *name, void *buf, u32 used, u32 total)
 
 typedef struct {
     bool gpu;
+    const u16 *held[2];      // Frames waiting to be processed
     // Frame copies, CPU
     // gpu, shrink factor/size    
     // Both shrink luma in L/R
@@ -120,9 +122,51 @@ static int pickCore(void)
     return -1;
 }
 
+// Video recording basically hogs the entirety of C1, so to have live align still function we run on C0
+// Lower priority but still enough to align as we record
+#define SLOW_PRIO 0x3E
+static Thread slowThread;
+static LightEvent slowGo;
+static volatile bool slowBusy, slowQuit;
+static bool slowMode(void) { return !workersHasCore(2) && videoBusy(); }
+
+static void measureJob(void *arg);
+static void slowMain(void *arg)
+{
+    // Set C0 as running core
+    workersAllow(0);   
+    for (;;) {
+        LightEvent_Wait(&slowGo);
+        if (slowQuit) return;
+        measureJob(&job);
+        __atomic_store_n(&slowBusy, false, __ATOMIC_RELEASE);
+    }
+}
+static int startJob(int core)
+{
+    if (core) return workersStart(core, measureJob, &job);
+    if (!slowThread) {
+        LightEvent_Init(&slowGo, RESET_ONESHOT);
+        slowThread = threadCreate(slowMain, NULL, 16 * 1024, SLOW_PRIO, 0, false);
+        if (!slowThread) return -1;
+    }
+    __atomic_store_n(&slowBusy, true, __ATOMIC_RELEASE);
+    LightEvent_Signal(&slowGo);
+    return 0;
+}
+static bool jobBusy(void) { return jobCore ? workersBusy(jobCore) : __atomic_load_n(&slowBusy, __ATOMIC_ACQUIRE); }
+static void jobWait(void)
+{
+    if (jobCore) workersWait(jobCore);
+    else while (__atomic_load_n(&slowBusy, __ATOMIC_ACQUIRE)) svcSleepThread(1000000LL);
+}
+// Spead alignment workload over multiple frames
+#define GLIDE 8
+static int glide;
+
 bool liveAlignAvailable(void) { return pickCore() >= 0; }
 
-// Leave out a few rows at 58fps, or the GPU could not shrink it
+// At higher rates, leave out a few rows or use this as a fallback if the GPU couldn't shrink 
 static int alignRows(void) { int h = (int)view.camH; return isFast((int)view.camW, h) ? h & ~31 : h; }
 
 // Sizes the GPU can handle, shrink 2x or 4x with multiples of 8
@@ -219,6 +263,12 @@ static void measureJob(void *arg)
 {
     LiveJob *j = (LiveJob *)arg;
     u64 t0 = svcGetSystemTick();
+    for (int e = 0; e < 2; e++) if (j->held[e]) {
+        camInvalidate(j->held[e], (u32)j->w * j->h * 2);
+        alignDownsample(j->held[e], j->w, j->h, e ? lumaR : lumaL);
+        pumpDrop(j->held[e]);
+        j->held[e] = NULL;
+    }
     if (j->gpu) {
         rgbToLuma(gpuOut[0], j->ow, j->oh, j->flip, j->bgr, lumaL);
         rgbToLuma(gpuOut[1], j->ow, j->oh, j->flip, j->bgr, lumaR);
@@ -230,8 +280,9 @@ static void measureJob(void *arg)
 
 void liveAlignCancel(void)
 {
-    if (jobCore >= 0) workersWait(jobCore);
+    if (jobCore >= 0) jobWait();
     jobCore = -1;
+    glide = 0;
     if (gpuState == GPU_REQUESTED) gpuState = GPU_IDLE;
 }
 
@@ -257,15 +308,21 @@ static void setJobCommon(Settings *s, int w, int h)
 bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active, char *msg, size_t msgSize)
 {
     bool changed = false;
-
+    const bool slow = slowMode();
+    if (glide > 0 && active && slow) {
+        glide--;
+        layoutApplyAlign(s, &job.res, (float)job.w, true);
+        changed = true;
+    }
     
-    if (jobCore >= 0 && !workersBusy(jobCore)) {
-        workersWait(jobCore);   
+    if (jobCore >= 0 && !jobBusy()) {
+        jobWait();
         jobCore = -1;
         dbg("measure done in %d ms, ok %d", (int)job.ms, job.res.ok, 0);
         if (active && job.swapLR == s->swapLR) {
             if (job.res.ok) {
                 layoutApplyAlign(s, &job.res, (float)job.w, true);
+                glide = slow ? GLIDE : 0;
                 float dx = job.res.dx * view.camW / job.w;
                 if (dx > 0.5f) snprintf(msg, msgSize, " Live align: %.0fpx ~%.1fm %lums", dx,
                                         job.focal * job.baseline / job.res.dx / 1000.0f, (unsigned long)job.ms);
@@ -282,7 +339,7 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
         if (gpuState == GPU_REQUESTED || gpuState == GPU_READY) gpuState = GPU_IDLE;
         return changed;
     }
-    int core = pickCore();
+    int core = slow ? 0 : pickCore();
     if (core < 0 || jobCore >= 0) return changed;
 
     // GPU side done
@@ -295,14 +352,15 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
             job.flip = check.flip; job.bgr = check.bgr;
             setJobCommon(s, reqW, reqH);
             dbg("measure (GPU) on core %d, %dx%d", core, reqW, reqH);
-            jobCore = workersStart(core, measureJob, &job);
+            glide = 0;
+            jobCore = startJob(core);
         }
         return changed;
     }
     if (gpuState != GPU_IDLE || !left || !right) return changed;  
 
     u64 now = osGetTime();
-    if (now - lastStart < (core == 2 ? LIVE_ALIGN_MS_N3DS : LIVE_ALIGN_MS)) return changed;
+    if (now - lastStart < (slow ? LIVE_ALIGN_MS_VIDEO : core == 2 ? LIVE_ALIGN_MS_N3DS : LIVE_ALIGN_MS) || (slow && videoBehind())) return changed;
     lastStart = now;
     int w = (int)view.camW, h = alignRows(), ds;
 
@@ -329,22 +387,35 @@ bool liveAlignUpdate(Settings *s, const u16 *left, const u16 *right, bool active
 
     // Fallback on CPU if shrinks failed, use CPU instead
     size_t bytes = (size_t)w * h * 2;
-    GSPGPU_InvalidateDataCache(left, bytes);
-    GSPGPU_InvalidateDataCache(right, bytes);
     ds = alignDownsampleFactor(w, h);
-    alignDownsample(left, w, h, lumaL);
-    alignDownsample(right, w, h, lumaR);
+    glide = 0;
+    if (slow && pumpExtraHas(left) && pumpExtraHas(right)) {
+        // If frames took too long on main, hold them
+        pumpHold(left); pumpHold(right);
+        job.held[0] = left; job.held[1] = right;
+    } else {
+        GSPGPU_InvalidateDataCache(left, bytes);
+        GSPGPU_InvalidateDataCache(right, bytes);
+        alignDownsample(left, w, h, lumaL);
+        alignDownsample(right, w, h, lumaR);
+    }
     job.gpu = false;
     job.ds = ds; job.ow = w / ds; job.oh = h / ds;
     setJobCommon(s, w, h);
     dbg("measure (CPU) on core %d, %dx%d", core, w, h);
-    jobCore = workersStart(core, measureJob, &job);
+    jobCore = startJob(core);
+    if (jobCore < 0) for (int e = 0; e < 2; e++) if (job.held[e]) { pumpDrop(job.held[e]); job.held[e] = NULL; }
     return changed;
 }
 
 void liveAlignExit(void)
 {
     liveAlignCancel();
+    if (slowThread) {
+        slowQuit = true;
+        LightEvent_Signal(&slowGo);
+        threadEnd(&slowThread);
+    }
     for (int e = 0; e < 2; e++) {
         if (gpuOut[e]) linearFree(gpuOut[e]);
         gpuOut[e] = NULL;

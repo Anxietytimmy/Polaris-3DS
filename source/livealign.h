@@ -7,6 +7,8 @@
 // Realign at this value in ms
 #define LIVE_ALIGN_MS 33
 #define LIVE_ALIGN_MS_N3DS 33
+// Used on O3DS for alignment when recoding videos
+#define LIVE_ALIGN_MS_VIDEO 250   
 
 bool liveAlignAvailable(void);
 
